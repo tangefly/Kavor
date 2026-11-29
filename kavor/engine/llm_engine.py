@@ -23,6 +23,30 @@ WORKER_EXIT_TIMEOUT = 10.0
 WORKER_KILL_TIMEOUT = 5.0
 
 
+def validate_prompt_length(seq: Sequence, config: Config) -> None:
+    """Admission checks: multimodal prompts must fit in one step; text prompts may chunk.
+
+    Text prefill is split into chunks by ``max_num_batched_tokens`` in the
+    Scheduler, so it may exceed the per-step budget; multimodal prefill is not
+    chunked, so an oversized prompt would never be scheduled. Generation also
+    must not exceed the model's position limit, so ``max_tokens`` is clamped to
+    the remaining window.
+    """
+    prompt_len = seq.num_prompt_tokens
+    if seq.is_multimodal and prompt_len > config.max_num_batched_tokens:
+        raise ValueError(
+            f"multimodal prompt has {prompt_len} tokens, more than "
+            f"max_num_batched_tokens ({config.max_num_batched_tokens}): "
+            "multimodal prefill is not chunked, so an oversized prompt would "
+            "wait forever. Raise --max-num-batched-tokens, or use smaller "
+            "images / fewer frames")
+    if prompt_len >= config.max_model_len:
+        raise ValueError(
+            f"prompt has {prompt_len} tokens, which leaves no room for "
+            f"generation within max_model_len ({config.max_model_len})")
+    seq.max_tokens = min(seq.max_tokens, config.max_model_len - prompt_len)
+
+
 def _worker_entry(config: Config, rank: int, event):
     setup_logging(rank=rank)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -132,14 +156,8 @@ class LLMEngine:
         sampling_params: SamplingParams,
         request_id: str | None = None,
     ) -> int:
-        if len(inputs.token_ids) > self.config.max_num_batched_tokens:
-            raise ValueError(
-                f"prompt has {len(inputs.token_ids)} tokens, more than "
-                f"max_num_batched_tokens ({self.config.max_num_batched_tokens}): "
-                "multimodal prefill is not chunked, so an oversized prompt would "
-                "wait forever. Raise --max-num-batched-tokens, or use smaller "
-                "images / fewer frames")
         seq = Sequence(inputs, sampling_params)
+        validate_prompt_length(seq, self.config)
         seq.request_id = request_id
         self.scheduler.add(seq)
         return seq.seq_id

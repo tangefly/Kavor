@@ -40,7 +40,8 @@ class Parser(ABC):
     prompt 是这段输出对应的输入(同一段模板渲染结果),用来判断开头处在什么状态。
     """
 
-    # 切分用的标记。流式解析时这些标记可能被拆到多个 token,没收全前不能输出
+    # Markers used for splitting. During streaming they may be split across
+    # several tokens, so they must not be emitted before they are complete.
     markers: tuple[str, ...] = ()
 
     def __init__(self, tokenizer=None):
@@ -57,14 +58,17 @@ class Parser(ABC):
 
 
 class IncrementalParser:
-    """把流式文本增量喂给无状态的 ``Parser``。
+    """Feed streaming text incrementally into a stateless ``Parser``.
 
-    ``Parser.parse`` 每次吃“到目前为止的全部文本”;这里每来一段新文本就重解析,
-    和上次的结果做 diff,只把新增部分交给上层。这样流式和非流式的切分结果
-    天然一致(reasoning/content 的 strip、工具调用的容错都不用重写一套)。
+    ``Parser.parse`` always consumes "all text received so far"; here every new
+    chunk is re-parsed and diffed against the previous result, and only the new
+    part is returned. This keeps streaming and non-streaming splits naturally
+    consistent (reasoning/content stripping and tool-call error tolerance do
+    not need a second implementation).
 
-    结尾若是某个标记或特殊 token 的前缀(比如 ``"<thi"``),先压住不解析:
-    否则它会被当成正文发出去,等 ``<think>`` 收全后已经收不回来了。
+    If the text ends with a prefix of a marker or special token (e.g.
+    ``"<thi"``), hold it back: once emitted as content, it cannot be taken back
+    when ``<think>`` completes.
     """
 
     def __init__(self, parser: Parser, prompt: str = ""):
@@ -81,16 +85,18 @@ class IncrementalParser:
         self._max_prefix = max((len(prefix) for prefix in self._prefixes), default=0)
 
     def feed(self, text: str) -> ParsedOutput | None:
-        """喂入一段新文本,返回相对上次新增的解析结果(没有新增时返回 None)。"""
+        """Feed a new chunk and return only what was added since the last call
+        (None if nothing new)."""
         self.text += text
         return self._diff(self.parser.parse(self._stable_text(), self.prompt))
 
     def finish(self) -> ParsedOutput | None:
-        """流结束:把之前压住的尾巴也解析掉。"""
+        """End of stream: also parse the tail that was held back."""
         return self._diff(self.parser.parse(self.text, self.prompt))
 
     def _stable_text(self) -> str:
-        # 从长到短找最长的“是某个标记前缀”的后缀,整段压住
+        # Find the longest suffix that is a prefix of some marker, from longest
+        # to shortest, and hold the whole suffix back.
         for size in range(min(len(self.text), self._max_prefix), 0, -1):
             if self.text[-size:] in self._prefixes:
                 return self.text[:-size]
@@ -104,8 +110,9 @@ class IncrementalParser:
         if (not reasoning.startswith(self.reasoning)
                 or not content.startswith(self.content)
                 or len(tool_calls) < len(self.tool_calls)):
-            # 正常不会发生(解析结果是单调增长的)。真回退了的话已发出去的内容
-            # 也收不回来,保持已发部分不动,避免客户端拼出重复文本。
+            # This should never happen (parse results only grow). If it does,
+            # already-sent content cannot be taken back; keep the sent part
+            # unchanged rather than letting clients concatenate duplicated text.
             logger.warning("incremental parse went backwards: reasoning=%r content=%r",
                            self.reasoning[:40], self.content[:40])
             return None

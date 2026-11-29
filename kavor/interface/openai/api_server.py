@@ -104,15 +104,29 @@ def to_sampling_params(req: ChatCompletionRequest | GenerateRequest, args: argpa
 async def consume_all(queue: asyncio.Queue) -> tuple[list[int], str]:
     token_ids: list[int] = []
     finish_reason = "stop"
+    error: str | None = None
     while True:
         item = await queue.get()
         if item is None:
-            return token_ids, finish_reason
+            break
         kind, payload = item
         if kind == "delta":
             token_ids.extend(payload)
         elif kind == "finish":
             finish_reason = payload
+        elif kind == "error":
+            error = payload
+    # Failures inside the engine thread (e.g. an oversized prompt) happen after
+    # the HTTP layer has started responding; turn them into a real error
+    # response instead of an empty result with finish_reason=error.
+    if finish_reason == "error":
+        raise APIError(error or "failed to submit the request",
+                       status_code=400, code="invalid_request")
+    if finish_reason == "abort":
+        raise APIError(error or "engine aborted the request",
+                       status_code=500, type="server_error",
+                       code="internal_error")
+    return token_ids, finish_reason
 
 
 def build_app(args: argparse.Namespace, engine: AsyncEngine) -> FastAPI:
@@ -283,6 +297,7 @@ def run(args: argparse.Namespace):
         model_name=args.served_model_name,
         tensor_parallel_size=args.tensor_parallel_size,
         max_model_len=args.max_model_len,
+        max_num_batched_tokens=args.max_num_batched_tokens,
         max_num_seqs=args.max_num_seqs,
         gpu_memory_utilization=args.gpu_memory_utilization,
         enable_mm_cache=args.enable_mm_cache,

@@ -141,8 +141,9 @@ class AsyncEngine:
             try:
                 seq_id = self.engine.add_request(
                     inputs, sampling_params, request_id=request_id)
-            except BaseException:
+            except BaseException as e:
                 logger.exception("Failed to submit request %s", request_id)
+                self._push(q, ("error", f"{type(e).__name__}: {e}"))
                 self._push(q, ("finish", "error"))
                 self._push(q, None)
                 continue
@@ -179,7 +180,12 @@ class AsyncEngine:
             self._push(state.queue, None)
 
     def _fail_all_requests(self):
+        message = None
+        if self._exc is not None:
+            message = f"{type(self._exc).__name__}: {self._exc}"
         for state in self.tracker.values():
+            if message is not None:
+                self._push(state.queue, ("error", message))
             self._push(state.queue, ("finish", "abort"))
             self._push(state.queue, None)
         self.tracker.clear()

@@ -54,7 +54,7 @@ class ChatCompletionResponse(BaseModel):
 
 
 class DeltaFunctionCall(BaseModel):
-    """流式 tool call 的 function 片段;name 只在首块出现。"""
+    """Function fragment of a streamed tool call; name appears only in the first chunk."""
 
     name: str | None = None
     arguments: str | None = None
@@ -70,7 +70,7 @@ class DeltaToolCall(BaseModel):
 class DeltaMessage(BaseModel):
     role: Literal["assistant"] | None = None
     content: str | None = None
-    # Qwen/DeepSeek 系客户端从 delta.reasoning_content 读思考内容
+    # Qwen/DeepSeek clients read thinking content from delta.reasoning_content
     reasoning_content: str | None = None
     tool_calls: list[DeltaToolCall] | None = None
 

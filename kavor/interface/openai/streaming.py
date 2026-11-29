@@ -1,13 +1,15 @@
-"""OpenAI 兼容的流式输出。
+"""OpenAI-compatible streaming output.
 
-引擎按 step 把新 token 推到 ``asyncio.Queue``,这里负责三件事:
+The engine pushes newly generated tokens per step into an ``asyncio.Queue``.
+This module is responsible for three things:
 
-1. token -> 文本的增量解码(``IncrementalDecoder``);
-2. 文本 -> reasoning/content/tool_calls 的增量切分(``IncrementalParser``);
-3. 序列化成 SSE(``data: {...}\\n\\n``),最后以 ``data: [DONE]`` 收尾。
+1. incrementally decoding tokens into text (``IncrementalDecoder``);
+2. incrementally splitting text into reasoning/content/tool_calls
+   (``IncrementalParser``);
+3. serializing SSE lines (``data: {...}\\n\\n``), terminated by ``data: [DONE]``.
 
-``/v1/chat/completions`` 用标准的 ``chat.completion.chunk``;
-``/generate`` 保持原来的 ``{"text": ...}`` 自定义格式。
+``/v1/chat/completions`` emits standard ``chat.completion.chunk`` objects;
+``/generate`` keeps its original ``{"text": ...}`` format.
 """
 
 import asyncio
@@ -25,7 +27,8 @@ from .response import (
     Usage,
 )
 
-# 反向代理(nginx)默认会攒够缓冲区再转发,这两个头关掉它的缓存/缓冲
+# Reverse proxies such as nginx buffer responses until they fill up by default;
+# these headers disable caching and buffering.
 STREAM_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
 
@@ -38,13 +41,15 @@ def _json_sse(payload: dict) -> str:
 
 
 class IncrementalDecoder:
-    """把逐批到达的 token 增量解码成文本。
+    """Incrementally decode batches of tokens into text.
 
-    不能只 decode 新 token:byte-level BPE 的一个多字节字符会拆成几个 token,
-    单独解码前几个 token 得到的是替换符;空格清理也可能依赖前文。
-    整段重解码又太浪费,所以只解码 ``[prefix_offset:]`` 这一小段,
-    并用 ``[prefix_offset:read_offset]`` 的解码结果做前缀对齐。
-    窗口以 U+FFFD 结尾说明字符还没收全,等下一批 token。
+    Decoding only the new tokens is not enough: byte-level BPE can split one
+    multi-byte character across several tokens (decoding a prefix yields
+    U+FFFD), and space cleanup may depend on the preceding context. Re-decoding
+    the whole history is wasteful, so only the ``[prefix_offset:]`` window is
+    decoded and aligned against the decode of ``[prefix_offset:read_offset]``.
+    A window ending in U+FFFD means the character is not complete yet; wait for
+    the next batch of tokens.
     """
 
     def __init__(self, tokenizer, skip_special_tokens: bool = False):
@@ -64,7 +69,8 @@ class IncrementalDecoder:
         return text[len(prefix_text):]
 
     def flush(self) -> str:
-        """流结束:把因为字符没收全而压住的尾巴也吐出来(截断的字节就是 U+FFFD)。"""
+        """End of stream: emit the tail held back for an incomplete character
+        (truncated bytes remain U+FFFD)."""
         prefix_text = self._decode_window(self.prefix_offset, self.read_offset)
         text = self._decode_window(self.prefix_offset, len(self.token_ids))
         self.prefix_offset = self.read_offset = len(self.token_ids)
@@ -77,7 +83,7 @@ class IncrementalDecoder:
 
 
 class ChunkWriter:
-    """把增量内容序列化成 ``chat.completion.chunk`` 的 SSE 行。"""
+    """Serialize incremental content into ``chat.completion.chunk`` SSE lines."""
 
     def __init__(self, request_id: str, model: str):
         self.request_id = request_id
@@ -93,7 +99,8 @@ class ChunkWriter:
         ])
 
     def usage(self, usage: Usage) -> str:
-        # OpenAI 约定:include_usage 时在 [DONE] 前多发一个 choices 为空的块
+        # OpenAI convention: with include_usage, send one extra chunk with
+        # empty choices before [DONE].
         return self._dump([], usage=usage)
 
     def _dump(self, choices: list[StreamChoice],
@@ -110,7 +117,7 @@ class ChunkWriter:
 
 def _render(writer: ChunkWriter, parsed: ParsedOutput | None,
             tool_call_offset: int) -> tuple[list[str], int]:
-    """把一次增量解析结果转成若干 chunk,并推进 tool_call 的下标。"""
+    """Turn one incremental parse result into chunks and advance the tool_call index."""
     if parsed is None:
         return [], tool_call_offset
 
@@ -144,10 +151,10 @@ async def stream_chat_completion(
     prompt_tokens: int,
     include_usage: bool = False,
 ):
-    """``/v1/chat/completions`` 的 ``stream=true`` 分支。
+    """``stream=true`` branch of ``/v1/chat/completions``.
 
-    队列协议来自 AsyncEngine:``("delta", [token_id, ...])`` /
-    ``("finish", reason)`` / ``None``(结束)。
+    Queue protocol from AsyncEngine: ``("delta", [token_id, ...])`` /
+    ``("finish", reason)`` / ``("error", message)`` / ``None`` (end).
     """
     writer = ChunkWriter(request_id, model)
     decoder = IncrementalDecoder(tokenizer)
@@ -155,9 +162,11 @@ async def stream_chat_completion(
 
     completion_tokens = 0
     finish_reason = "stop"
+    error_message: str | None = None
     tool_call_offset = 0
 
-    # 先发 role:客户端收到第一块就能渲染 assistant 占位
+    # Send the role first so the client can render an assistant placeholder
+    # immediately.
     yield writer.delta(DeltaMessage(role="assistant", content=""))
 
     while True:
@@ -176,8 +185,11 @@ async def stream_chat_completion(
                 yield chunk
         elif kind == "finish":
             finish_reason = payload
+        elif kind == "error":
+            error_message = payload
 
-    # 收尾:解码器和解析器里都可能还压着最后几个字节/标记
+    # Drain the tail: the decoder and the parser may still hold the last bytes
+    # or markers.
     tail = decoder.flush()
     chunks, tool_call_offset = _render(
         writer, incremental.feed(tail) if tail else None, tool_call_offset)
@@ -189,17 +201,19 @@ async def stream_chat_completion(
         yield chunk
 
     if finish_reason in ("abort", "error"):
-        # 流已经开始,HTTP 状态码改不了了;OpenAI 生态里用一条 error data 收尾
+        # The stream has already started, so the HTTP status cannot change;
+        # emit an error data line, following the OpenAI ecosystem convention.
         yield _json_sse({"error": {
-            "message": f"generation {finish_reason}",
-            "type": "server_error",
+            "message": error_message or f"generation {finish_reason}",
+            "type": "server_error" if finish_reason == "abort" else "invalid_request_error",
             "code": finish_reason,
         }})
         yield _sse("[DONE]")
         return
 
     if tool_call_offset:
-        # 和 non-stream 的返回保持一致:只要解析出工具调用就以 tool_calls 结束
+        # Match the non-stream response: a parsed tool call ends the turn with
+        # finish_reason=tool_calls.
         finish_reason = "tool_calls"
 
     yield writer.finish(finish_reason)
@@ -213,10 +227,12 @@ async def stream_chat_completion(
 
 
 async def stream_generate(queue: asyncio.Queue, tokenizer):
-    """``/generate`` 的 ``stream=true`` 分支,保持原有 ``{"text": ...}`` 格式。"""
-    # /generate 不经过 Parser,没有剥特殊 token 的步骤,解码时直接跳过
+    """``stream=true`` branch of ``/generate``; keeps the original ``{"text": ...}`` format."""
+    # /generate does not go through Parser, so there is no special-token
+    # stripping step; skip them during decoding instead.
     decoder = IncrementalDecoder(tokenizer, skip_special_tokens=True)
     finish_reason = "stop"
+    error_message: str | None = None
 
     while True:
         item = await queue.get()
@@ -229,9 +245,13 @@ async def stream_generate(queue: asyncio.Queue, tokenizer):
                 yield _json_sse({"text": text})
         elif kind == "finish":
             finish_reason = payload
+        elif kind == "error":
+            error_message = payload
 
     tail = decoder.flush()
     if tail:
         yield _json_sse({"text": tail})
+    if error_message is not None:
+        yield _json_sse({"error": error_message})
     yield _json_sse({"finish_reason": finish_reason})
     yield _sse("[DONE]")

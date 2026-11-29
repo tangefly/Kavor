@@ -1,7 +1,8 @@
-"""流式输出:增量解码、增量解析、OpenAI chunk 序列化。
+"""Streaming output: incremental decoding, incremental parsing, OpenAI chunks.
 
-核心不变量:同一段文本无论切成多碎的块喂进去,流式拼出来的
-reasoning/content/tool_calls 都要和非流式 ``Parser.parse`` 完全一致。
+Core invariant: no matter how finely the same text is split into chunks, the
+streamed reasoning/content/tool_calls must exactly match non-streaming
+``Parser.parse``.
 """
 
 import asyncio
@@ -19,7 +20,7 @@ from kavor.interface.parser.qwen3 import Qwen3Paser
 
 
 # ---------------------------------------------------------------------------
-# 增量解析:任意切分下与非流式结果一致
+# Incremental parsing: matches non-streaming results under any chunking
 # ---------------------------------------------------------------------------
 
 def stream_parse(text, chunk_sizes, prompt="", parser=None):
@@ -59,9 +60,9 @@ SAMPLES = [
         "<parameter=command>\ncd /tmp\n  ls -la\n</parameter>"
         "</function></tool_call>"
     ),
-    "<tool_call><parameter=path>/tmp</parameter></tool_call>",  # 畸形块留正文
-    "a</think>b<tool_call>c</tool_call>d",                        # 游离标记
-    "结尾是半个标记<thi",                                        # 流结束时才收尾
+    "<tool_call><parameter=path>/tmp</parameter></tool_call>",  # malformed block stays in content
+    "a</think>b<tool_call>c</tool_call>d",                        # stray markers
+    "结尾是半个标记<thi",                                        # held until end of stream
 ]
 
 
@@ -84,7 +85,7 @@ def test_partial_marker_is_not_emitted_as_content():
     out = incremental.feed("你好<thi")
     assert out is not None
     assert out.content == "你好"
-    # 补全后进入 think,之前压住的 "<thi" 不会变成正文
+    # Once completed it enters think; the held-back "<thi" never becomes content
     out = incremental.feed("nk>思考</think>")
     assert out.reasoning == "思考"
     assert out.content == ""
@@ -105,11 +106,11 @@ def test_prompt_already_in_think_state():
 
 
 # ---------------------------------------------------------------------------
-# 增量解码:多字节字符被拆到多个 token 时不能吐替换符
+# Incremental decoding: no replacement chars when a multi-byte char spans tokens
 # ---------------------------------------------------------------------------
 
 class ByteTokenizer:
-    """每个 token 是一段原始字节,decode 按 UTF-8 拼接(模拟 byte-fallback)。"""
+    """Each token is a raw byte segment; decode joins them as UTF-8 (byte fallback)."""
 
     def __init__(self, pieces):
         self.pieces = pieces
@@ -123,7 +124,7 @@ def test_incremental_decoder_waits_for_complete_utf8():
     decoder = IncrementalDecoder(tokenizer)
 
     assert decoder.decode([0]) == "hi"
-    assert decoder.decode([1]) == ""      # 半个汉字,先压住
+    assert decoder.decode([1]) == ""      # half a CJK char: hold it back
     assert decoder.decode([2]) == ""
     assert decoder.decode([3]) == "你"
     assert decoder.decode([4]) == "!"
@@ -140,11 +141,11 @@ def test_incremental_decoder_flush_emits_truncated_tail():
 
 
 # ---------------------------------------------------------------------------
-# OpenAI chunk:形状、拼接、finish_reason、usage
+# OpenAI chunks: shape, concatenation, finish_reason, usage
 # ---------------------------------------------------------------------------
 
 class CharTokenizer:
-    """一个 token 一个字符;文本里的标记会被拆到多个 token。"""
+    """One token per character; markers in the text get split across tokens."""
 
     def __init__(self, text):
         self.vocab = dict(enumerate(text))
@@ -187,7 +188,7 @@ def test_chat_stream_content_chunks(run_chat_stream):
     assert chunks[0]["choices"][0]["delta"]["role"] == "assistant"
     assert all(c["object"] == "chat.completion.chunk" for c in chunks[:-1])
     assert all(c["id"] == "chatcmpl-test" for c in chunks[:-1])
-    # 同一批 chunk 的 created 必须一致
+    # All chunks of one response must share the same created timestamp
     assert len({c["created"] for c in chunks[:-1]}) == 1
 
     text = "".join(
@@ -257,12 +258,48 @@ def test_chat_stream_abort_is_reported_as_error():
     assert chunks[-1] == "data: [DONE]\n\n"
 
 
+def test_chat_stream_error_includes_engine_message():
+    tokenizer = CharTokenizer("x")
+
+    async def collect():
+        queue = asyncio.Queue()
+        queue.put_nowait(("error", "ValueError: prompt too long"))
+        queue.put_nowait(("finish", "error"))
+        queue.put_nowait(None)
+        return [chunk async for chunk in stream_chat_completion(
+            queue, tokenizer, Qwen3Paser(), "",
+            request_id="chatcmpl-test", model="m", prompt_tokens=1,
+        )]
+
+    chunks = asyncio.run(collect())
+    error = json.loads(chunks[-2][len("data: "):])["error"]
+    assert error["message"] == "ValueError: prompt too long"
+    assert error["type"] == "invalid_request_error"
+    assert chunks[-1] == "data: [DONE]\n\n"
+
+
+def test_consume_all_surfaces_engine_error():
+    from kavor.interface.openai.api_server import APIError, consume_all
+
+    async def collect():
+        queue = asyncio.Queue()
+        queue.put_nowait(("error", "ValueError: prompt too long"))
+        queue.put_nowait(("finish", "error"))
+        queue.put_nowait(None)
+        return await consume_all(queue)
+
+    with pytest.raises(APIError) as excinfo:
+        asyncio.run(collect())
+    assert "prompt too long" in excinfo.value.message
+    assert excinfo.value.status_code == 400
+
+
 # ---------------------------------------------------------------------------
-# /generate 的流式格式保持兼容
+# /generate streaming format stays backward compatible
 # ---------------------------------------------------------------------------
 
 class SpecialAwareTokenizer:
-    """像真实 tokenizer 一样,skip_special_tokens=True 时跳过 <eos>。"""
+    """Like a real tokenizer, skips <eos> when skip_special_tokens=True."""
 
     def __init__(self, pieces):
         self.pieces = pieces
