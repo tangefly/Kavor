@@ -19,6 +19,8 @@ class ChatMessage(BaseModel):
     name: str | None = None
     tool_call_id: str | None = None
     tool_calls: list[dict[str, Any]] | None = None
+    # Qwen 的 thinking 模板会把历史 assistant 的思考内容渲染回 <think> 里
+    reasoning_content: str | None = None
 
 
 class ChatCompletionRequest(BaseModel):

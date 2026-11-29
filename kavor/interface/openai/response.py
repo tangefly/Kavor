@@ -1,7 +1,15 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
+
+FinishReason = Literal[
+    "stop",
+    "length",
+    "tool_calls",
+    "content_filter",
+    "function_call",
+]
 
 
 class FunctionCall(BaseModel):
@@ -25,13 +33,7 @@ class ChatCompletionMessage(BaseModel):
 class Choice(BaseModel):
     index: int
     message: ChatCompletionMessage
-    finish_reason: Literal[
-        "stop",
-        "length",
-        "tool_calls",
-        "content_filter",
-        "function_call",
-    ] | None = None
+    finish_reason: FinishReason | None = None
     logprobs: dict[str, Any] | None = None
 
 
@@ -47,5 +49,44 @@ class ChatCompletionResponse(BaseModel):
     created: int
     model: str
     choices: list[Choice]
+    usage: Usage | None = None
+    system_fingerprint: str | None = None
+
+
+class DeltaFunctionCall(BaseModel):
+    """流式 tool call 的 function 片段;name 只在首块出现。"""
+
+    name: str | None = None
+    arguments: str | None = None
+
+
+class DeltaToolCall(BaseModel):
+    index: int
+    id: str | None = None
+    type: Literal["function"] | None = None
+    function: DeltaFunctionCall | None = None
+
+
+class DeltaMessage(BaseModel):
+    role: Literal["assistant"] | None = None
+    content: str | None = None
+    # Qwen/DeepSeek 系客户端从 delta.reasoning_content 读思考内容
+    reasoning_content: str | None = None
+    tool_calls: list[DeltaToolCall] | None = None
+
+
+class StreamChoice(BaseModel):
+    index: int
+    delta: DeltaMessage
+    finish_reason: FinishReason | None = None
+    logprobs: dict[str, Any] | None = None
+
+
+class ChatCompletionChunk(BaseModel):
+    id: str
+    object: Literal["chat.completion.chunk"] = "chat.completion.chunk"
+    created: int
+    model: str
+    choices: list[StreamChoice]
     usage: Usage | None = None
     system_fingerprint: str | None = None

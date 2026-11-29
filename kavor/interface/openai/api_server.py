@@ -18,6 +18,7 @@ from kavor.utils.banner import print_banner, runtime_info
 
 from .request import *
 from .response import *
+from .streaming import STREAM_HEADERS, stream_chat_completion, stream_generate
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -45,6 +46,51 @@ def model_not_found(requested: str, served: str) -> APIError:
         status_code=404, param="model", code="model_not_found")
 
 
+def normalize_tool_calls(tool_calls: list[dict]) -> list[dict]:
+    """OpenAI 客户端把 function.arguments 作为 JSON 字符串回传,而 Qwen 的
+    chat template 需要遍历 arguments 的键值对(mapping);这里统一转成 dict。"""
+    normalized = []
+    for raw in tool_calls:
+        call = dict(raw)
+        function = call.get("function")
+        if isinstance(function, dict):
+            function = dict(function)
+            arguments = function.get("arguments")
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments) if arguments.strip() else {}
+                except json.JSONDecodeError as exc:
+                    raise APIError(
+                        f"tool_calls function.arguments is not valid JSON: {exc}",
+                        param="messages",
+                    ) from exc
+            if arguments is None:
+                arguments = {}
+            if not isinstance(arguments, dict):
+                raise APIError(
+                    "tool_calls function.arguments must be a JSON object",
+                    param="messages",
+                )
+            function["arguments"] = arguments
+            call["function"] = function
+        normalized.append(call)
+    return normalized
+
+
+def to_template_message(item: ChatMessage) -> dict:
+    """消息转成 chat template 的输入形态,保留工具调用/思考等历史字段。"""
+    msg = {"role": item.role, "content": item.content}
+    if item.name is not None:
+        msg["name"] = item.name
+    if item.tool_call_id is not None:
+        msg["tool_call_id"] = item.tool_call_id
+    if item.tool_calls:
+        msg["tool_calls"] = normalize_tool_calls(item.tool_calls)
+    if item.reasoning_content is not None:
+        msg["reasoning_content"] = item.reasoning_content
+    return msg
+
+
 def to_sampling_params(req: ChatCompletionRequest | GenerateRequest, args: argparse.Namespace) -> SamplingParams:
     max_tokens = req.max_tokens or getattr(req, "max_completion_tokens", None) or args.max_model_len
     temperature = args.temperature if req.temperature is None else req.temperature
@@ -68,25 +114,6 @@ async def consume_all(queue: asyncio.Queue) -> tuple[list[int], str]:
         elif kind == "finish":
             finish_reason = payload
 
-
-async def stream_sse(queue: asyncio.Queue, tokenizer):
-    sent_text = ""
-    token_ids: list[int] = []
-    while True:
-        item = await queue.get()
-        if item is None:
-            yield "data: [DONE]\n\n"
-            return
-        kind, payload = item
-        if kind == "delta":
-            token_ids.extend(payload)
-            new_text = tokenizer.decode(token_ids, skip_special_tokens=True)
-            delta = new_text[len(sent_text):]
-            if delta:
-                sent_text = new_text
-                yield f"data: {json.dumps({'text': delta}, ensure_ascii=False)}\n\n"
-        elif kind == "finish":
-            yield f"data: {json.dumps({'finish_reason': payload}, ensure_ascii=False)}\n\n"
 
 def build_app(args: argparse.Namespace, engine: AsyncEngine) -> FastAPI:
     @asynccontextmanager
@@ -143,8 +170,9 @@ def build_app(args: argparse.Namespace, engine: AsyncEngine) -> FastAPI:
 
         if req.stream:
             return StreamingResponse(
-                stream_sse(queue, app.state.engine.tokenizer),
+                stream_generate(queue, app.state.engine.tokenizer),
                 media_type="text/event-stream",
+                headers=STREAM_HEADERS,
             )
 
         token_ids, finish_reason = await consume_all(queue)
@@ -161,14 +189,9 @@ def build_app(args: argparse.Namespace, engine: AsyncEngine) -> FastAPI:
         check_model(req.model)
 
         request_id = uuid.uuid4().hex
-        
-        messages = []
-        for item in req.messages:
-            msg = {"role": item.role, "content": item.content}
-            if item.tool_calls:
-                msg["tool_calls"] = item.tool_calls
-            messages.append(msg)
-        
+
+        messages = [to_template_message(item) for item in req.messages]
+
         template_kwargs = {
             **(getattr(app.state.args, "default_chat_template_kwargs", None) or {}),
             **(req.chat_template_kwargs or {}),
@@ -187,10 +210,31 @@ def build_app(args: argparse.Namespace, engine: AsyncEngine) -> FastAPI:
         queue = await app.state.engine.add_request(
             request_id, inputs, to_sampling_params(req, app.state.args))
 
+        if req.stream:
+            include_usage = bool((req.stream_options or {}).get("include_usage"))
+            return StreamingResponse(
+                stream_chat_completion(
+                    queue,
+                    app.state.engine.tokenizer,
+                    app.state.paser,
+                    parsed_prompt,
+                    request_id=f"chatcmpl-{uuid.uuid4().hex}",
+                    model=req.model,
+                    prompt_tokens=len(inputs.token_ids),
+                    include_usage=include_usage,
+                ),
+                media_type="text/event-stream",
+                headers=STREAM_HEADERS,
+            )
+
         token_ids, finish_reason = await consume_all(queue)
         parsed = app.state.paser.parse(
             app.state.engine.tokenizer.decode(token_ids), parsed_prompt)
+        if parsed.tool_calls:
+            # OpenAI 约定:本轮以工具调用结束时 finish_reason=tool_calls
+            finish_reason = "tool_calls"
 
+        prompt_tokens = len(inputs.token_ids)
         response = ChatCompletionResponse(
             id=f"chatcmpl-{uuid.uuid4().hex}",
             created=int(time.time()),
@@ -207,9 +251,9 @@ def build_app(args: argparse.Namespace, engine: AsyncEngine) -> FastAPI:
                 )
             ],
             usage=Usage(
-                prompt_tokens=0,
+                prompt_tokens=prompt_tokens,
                 completion_tokens=len(token_ids),
-                total_tokens=0,
+                total_tokens=prompt_tokens + len(token_ids),
             ),
         )
         
