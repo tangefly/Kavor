@@ -19,6 +19,8 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from kavor.kernels.activation import sigmoid_mul_add
+from kavor.kernels.moe import moe_topk_router
 from kavor.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from kavor.layers.linear import ReplicatedLinear
 from kavor.layers.quant.base import UnquantizedMoeMethod
@@ -32,6 +34,20 @@ from kavor.models.qwen3_5 import (
     Qwen3_5TextModel,
     Qwen3_5VisionModel,
 )
+
+# One side stream per device for the shared expert. Each block joins it before
+# the layer's reduce, so layers never overlap each other; keeping it shared
+# avoids one stream per MoE layer (which bloats the CUDA graph memory pools).
+_AUX_STREAMS = {}
+
+
+def _aux_stream(device):
+    ctx = _AUX_STREAMS.get(device.index)
+    if ctx is None:
+        ctx = (torch.cuda.Stream(device=device),
+               torch.cuda.Event(), torch.cuda.Event())
+        _AUX_STREAMS[device.index] = ctx
+    return ctx
 
 
 class Qwen3_5MoeTopKRouter(nn.Module):
@@ -51,11 +67,7 @@ class Qwen3_5MoeTopKRouter(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor):
         """(T, H) -> routing_weights (T, k) bf16, selected_experts (T, k) int32"""
-        router_logits = F.linear(hidden_states, self.weight)
-        router_probs = torch.softmax(router_logits.float(), dim=-1)
-        router_top_value, router_indices = torch.topk(router_probs, self.top_k, dim=-1)
-        router_top_value /= router_top_value.sum(dim=-1, keepdim=True)
-        return router_top_value.to(hidden_states.dtype), router_indices.to(torch.int32)
+        return moe_topk_router(F.linear(hidden_states, self.weight), self.top_k)
 
 
 class Qwen3_5MoeExperts(nn.Module):
@@ -154,10 +166,11 @@ class Qwen3_5MoeExperts(nn.Module):
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
+        reduce_results: bool = True,
     ) -> torch.Tensor:
         out = self.quant_method.apply(self, hidden_states, topk_ids, topk_weights)
         out = out.to(hidden_states.dtype)
-        if self.tp_size > 1:
+        if reduce_results and self.tp_size > 1:
             # 各 rank 只算了自己那片中间维,专家输出是线性的,一次 reduce 即可
             dist.all_reduce(out)
         return out
@@ -170,19 +183,44 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         super().__init__()
         self.gate = Qwen3_5MoeTopKRouter(config)
         self.experts = Qwen3_5MoeExperts(config, quant_config, f"{prefix}.experts")
+        # 局部和不做 all_reduce,和路由专家的 partial sum 合并成一次 reduce
         self.shared_expert = Qwen3_5MLP(
             config, config.shared_expert_intermediate_size,
-            quant_config, f"{prefix}.shared_expert")
+            quant_config, f"{prefix}.shared_expert", reduce_results=False)
         # 每 token 一个标量门(sigmoid),checkpoint 里是 [1, H] 的 bf16 权重
         self.shared_expert_gate = ReplicatedLinear(
             config.hidden_size, 1, bias=False, prefix=f"{prefix}.shared_expert_gate")
+        self.tp_size = dist.get_world_size()
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.tp_size == 1 or not hidden_states.is_cuda:
+            topk_weights, topk_ids = self.gate(hidden_states)
+            out = self.experts(hidden_states, topk_ids, topk_weights)
+            shared = self.shared_expert(hidden_states)
+            gate = self.shared_expert_gate(hidden_states)
+            # One fused pass for `out + shared * sigmoid(gate)`.
+            return sigmoid_mul_add(out, shared, gate)
+
+        # The shared expert only depends on the input, so run it on a side
+        # stream while the routed experts execute on the main stream; merge its
+        # partial sum into the routed one and reduce once.
+        stream, ready, done = _aux_stream(hidden_states.device)
+        main = torch.cuda.current_stream()
+        ready.record(main)
+        with torch.cuda.stream(stream):
+            stream.wait_event(ready)
+            shared = self.shared_expert(hidden_states)
+            done.record(stream)
+
+        # The gate is replicated across ranks, so it can be folded into each
+        # rank's partial sum before the all_reduce.
+        gate = self.shared_expert_gate(hidden_states)
         topk_weights, topk_ids = self.gate(hidden_states)
-        out = self.experts(hidden_states, topk_ids, topk_weights)
-        shared = self.shared_expert(hidden_states)
-        shared = shared * torch.sigmoid(self.shared_expert_gate(hidden_states))
-        return out + shared
+        out = self.experts(hidden_states, topk_ids, topk_weights, reduce_results=False)
+        main.wait_event(done)
+        out = sigmoid_mul_add(out, shared, gate)
+        dist.all_reduce(out)
+        return out
 
 
 class Qwen3_5MoeDecoderLayer(nn.Module):
@@ -208,25 +246,31 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
         position_ids: torch.LongTensor,
-    ) -> torch.Tensor:
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns ``(mlp_out, residual_stream)``: the next layer (or the final
+        norm) folds the residual add into its RMSNorm, so no standalone add
+        kernel runs per sublayer."""
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+
         if self.block_type == "linear_attention":
             hidden_states = self.linear_attn(hidden_states)
         else:
             hidden_states = self.self_attn(hidden_states, position_ids=position_ids)
-        hidden_states = residual + hidden_states
 
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         hidden_states = self.mlp(hidden_states)
-        hidden_states = residual + hidden_states
-        return hidden_states
+        return hidden_states, residual
 
 
 class Qwen3_5MoeTextModel(Qwen3_5TextModel):
-    """只换掉 decoder layer 类型,forward / 线性状态槽位逻辑全部继承。"""
+    """只换掉 decoder layer 类型;forward 额外把残差流跨层透传,让每个 RMSNorm
+    顺带完成上一子层的残差加法(见 :class:`Qwen3_5MoeDecoderLayer`)。"""
 
     def __init__(self, config, quant_config=None, prefix: str = "model.language_model"):
         nn.Module.__init__(self)
@@ -241,6 +285,32 @@ class Qwen3_5MoeTextModel(Qwen3_5TextModel):
         self.has_linear_attention = any(
             t == "linear_attention" for t in config.layer_types)
         self.linear_padding_slot: int | None = None
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+    ) -> torch.Tensor:
+        """Same as the dense model, but the residual stream is threaded across
+        layers: each RMSNorm fuses the previous sublayer's residual add."""
+        if (input_ids is None) ^ (inputs_embeds is not None):
+            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+
+        if inputs_embeds is None:
+            inputs_embeds = self.embed_tokens(input_ids)
+
+        hidden_states = inputs_embeds
+        residual = None
+        for decoder_layer in self.layers:
+            hidden_states, residual = decoder_layer(
+                hidden_states, residual, position_ids=position_ids)
+
+        if residual is None:
+            hidden_states = self.norm(hidden_states)
+        else:
+            hidden_states, _ = self.norm(hidden_states, residual)
+        return hidden_states
 
 
 class Qwen3_5MoeModel(Qwen3_5Model):

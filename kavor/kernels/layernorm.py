@@ -140,6 +140,40 @@ def _add_rmsnorm_kernel(
     tl.store(out_ptr + row * n_cols + cols, y.to(out_ptr.dtype.element_ty), mask=mask)
 
 
+@triton.jit
+def _add_rmsnorm_gemma_kernel(
+    x_ptr,
+    res_ptr,
+    out_ptr,
+    new_res_ptr,
+    w_ptr,
+    n_cols,
+    eps,
+    BLOCK: tl.constexpr,
+):
+    """Gemma 式 fused add + RMSNorm:
+    ``new_res = orig_dtype(x + residual); out = orig_dtype(fp32_norm(new_res) * (1 + w))``.
+
+    与 eager 的 `residual + x` 后接 rmsnorm_gemma 同数值路径:加法结果先按原
+    dtype 落盘(残差本身就是 bf16),norm 读回这个舍入后的值。``new_res_ptr``
+    可以就是 ``res_ptr``(原地更新残差流,调用点的旧残差随后即弃)。
+    """
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < n_cols
+    x = tl.load(x_ptr + row * n_cols + cols, mask=mask, other=0.0).to(tl.float32)
+    res = tl.load(res_ptr + row * n_cols + cols, mask=mask, other=0.0).to(tl.float32)
+    s = (x + res).to(new_res_ptr.dtype.element_ty)
+    tl.store(new_res_ptr + row * n_cols + cols, s, mask=mask)
+    sf = s.to(tl.float32)
+    var = tl.sum(sf * sf, axis=0) / n_cols
+    rstd = tl.math.rsqrt(var + eps)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    y = sf * rstd * (1.0 + w)
+    tl.store(out_ptr + row * n_cols + cols,
+             y.to(out_ptr.dtype.element_ty), mask=mask)
+
+
 # 单 kernel 单 block 能装下的最大列数;更大的 hidden(当前模型族没有)退回 eager
 _MAX_FUSED_COLS = 8192
 
@@ -171,6 +205,31 @@ def rmsnorm_gemma(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Te
         x, out, weight, n_cols, sx_t, sx_h, out.stride(0), out.stride(-2),
         eps, BLOCK=BLOCK, num_warps=_num_warps(BLOCK))
     return out
+
+
+def rmsnorm_gemma_add(
+    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gemma 式 fused add+RMSNorm:返回 ``(norm(x + residual), x + residual)``。
+
+    残差原地更新(``residual`` 的旧值随后即弃,与 decode 的残差流一致);
+    数值路径见 ``_add_rmsnorm_gemma_kernel``。
+    """
+    n_cols = x.shape[-1]
+    if (n_cols > _MAX_FUSED_COLS or x.dim() != 2 or x.stride(-1) != 1
+            or residual.shape != x.shape or residual.stride(-1) != 1
+            or x.dtype != residual.dtype):
+        residual = residual.add_(x)      # 原地 bf16 加法,舍入同 eager
+        xf = residual.float()
+        var = xf.pow(2).mean(dim=-1, keepdim=True)
+        out = (xf * torch.rsqrt(var + eps) * (1.0 + weight.float())).type_as(residual)
+        return out, residual
+    out = torch.empty_like(x)
+    BLOCK = max(triton.next_power_of_2(n_cols), 16)
+    _add_rmsnorm_gemma_kernel[(x.shape[0],)](
+        x, residual, out, residual, weight, n_cols, eps,
+        BLOCK=BLOCK, num_warps=_num_warps(BLOCK))
+    return out, residual
 
 
 class RMSNormGated(nn.Module):

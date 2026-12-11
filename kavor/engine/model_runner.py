@@ -24,6 +24,8 @@ class ModelRunner:
         hf_config = config.hf_config
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
+        # Set for real by capture_cudagraph(); stays False when graphs are off.
+        self.graph_captures_head = False
         self.world_size = config.tensor_parallel_size
         self.rank = rank
         self.event = event
@@ -256,7 +258,11 @@ class ModelRunner:
         finally:
             self.mm_assembler.release_pins()
         self.cache.record_linear_states(seqs)
-        if logits is None:    # the graph already includes lm_head + sampling
+        # ``logits is None`` alone does not mean the graph sampled: with TP > 1
+        # only rank 0 holds logits (ParallelLMHead gathers to rank 0), so the
+        # other ranks always return None. Only the head-in-graph capture (TP=1,
+        # graphs enabled) yields tokens without going through compute_logits.
+        if logits is None and self.graph_captures_head:
             bs = input_ids.size(0)
             token_ids = self.graph_vars["sampled_tokens"][:bs].tolist()
         else:

@@ -26,7 +26,12 @@ from kavor.kernels.attention.causal_conv1d import (
 )
 from kavor.kernels.attention.flash_attention_kvcache import Attention
 from kavor.kernels.attention.gated_delta_rule import fused_recurrent_gdn_decode
-from kavor.kernels.layernorm import RMSNorm, RMSNormGated, rmsnorm_gemma
+from kavor.kernels.layernorm import (
+    RMSNorm,
+    RMSNormGated,
+    rmsnorm_gemma,
+    rmsnorm_gemma_add,
+)
 from kavor.kernels.rotary_embedding import apply_mrope_partial
 from kavor.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from kavor.layers.linear import (
@@ -671,7 +676,7 @@ class Qwen3_5Attention(nn.Module):
 
 class Qwen3_5MLP(nn.Module):
     def __init__(self, config: Qwen3_5TextConfig, intermediate_size: int,
-                 quant_config=None, prefix: str = ""):
+                 quant_config=None, prefix: str = "", reduce_results: bool = True):
         super().__init__()
 
         self.config = config
@@ -689,6 +694,7 @@ class Qwen3_5MLP(nn.Module):
             self.hidden_size,
             bias=False,
             quant_config=quant_config, prefix=f"{prefix}.down_proj",
+            reduce_results=reduce_results,
         )
         self.act_fn = SiluAndMul()
 
@@ -711,8 +717,11 @@ class Qwen3_5RMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.zeros(dim))
 
-    def forward(self, x):
-        return rmsnorm_gemma(x, self.weight, self.eps)
+    def forward(self, x, residual=None):
+        if residual is None:
+            return rmsnorm_gemma(x, self.weight, self.eps)
+        # Fused residual add + norm: returns (normalized, updated residual).
+        return rmsnorm_gemma_add(x, residual, self.weight, self.eps)
 
     def extra_repr(self):
         return f"{tuple(self.weight.shape)}, eps={self.eps}"

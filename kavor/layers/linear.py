@@ -167,7 +167,11 @@ class QKVParallelLinear(ColumnParallelLinear):
 
 
 class RowParallelLinear(LinearBase):
-    """Sharded on the input dim (dim 1); partial outputs are summed with ``all_reduce``."""
+    """Sharded on the input dim (dim 1); partial outputs are summed with ``all_reduce``.
+
+    ``reduce_results=False`` keeps the partial sum local so a caller can fold it
+    into another reduce (used by the MoE shared expert).
+    """
 
     def __init__(
         self,
@@ -176,10 +180,12 @@ class RowParallelLinear(LinearBase):
         bias: bool = False,
         quant_config=None,
         prefix: str = "",
+        reduce_results: bool = True,
     ):
         tp_size = dist.get_world_size()
         super().__init__(divide(input_size, tp_size), output_size, bias, 1,
                          quant_config=quant_config, prefix=prefix)
+        self.reduce_results = reduce_results
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         param_data = param.data
@@ -194,6 +200,6 @@ class RowParallelLinear(LinearBase):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y = self.quant_method.apply(self, x, self.bias if self.tp_rank == 0 else None)
-        if self.tp_size > 1:
+        if self.reduce_results and self.tp_size > 1:
             dist.all_reduce(y)
         return y
