@@ -178,6 +178,22 @@ def test_may_append_block_grows_only_at_boundary(make_seq):
     assert len(seq.block_table) == 2
 
 
+def test_disable_cache_disables_prefix_reuse(make_seq):
+    """disable_cache=True 时块不登记哈希,新请求不会复用旧前缀。"""
+    bm = BlockManager(num_blocks=16, block_size=TEST_BLOCK_SIZE, disable_cache=True)
+    seq1 = make_seq(list(range(12)))            # 3 个整块
+    _prefill(bm, seq1)
+    assert bm.hash_to_block_id == {}
+    assert all(bm.blocks[bid].hash == -1 for bid in seq1.block_table)
+    bm.deallocate(seq1)
+
+    seq2 = make_seq(list(range(12)))
+    assert bm.can_allocate_prefill(seq2) == (0, None)
+    bm.allocate_prefill(seq2, 0, None)
+    assert seq2.num_cached_tokens == 0
+    assert bm.prefix_cache_hit_tokens == 0
+
+
 # ---------------------------------------------------------------- linear attention chunk state
 
 def _linear_bm(num_blocks: int = 24) -> BlockManager:
@@ -260,6 +276,21 @@ def test_step_ending_inside_a_chunk_leaves_no_snapshot(make_seq):
     assert bm.linear_hash_to_block_id == {} and bm.linear_state_cached == 0
     assert seq.state_copy_src is None
     assert len(bm.hash_to_block_id) == 2        # KV 整块照常登记
+
+
+def test_disable_cache_skips_linear_state_snapshots(make_seq):
+    """关缓存时线性状态的 chunk 快照也不做:序列一直在自己的状态块里续算。"""
+    bm = BlockManager(num_blocks=24, block_size=TEST_BLOCK_SIZE,
+                      has_linear_attention=True, num_state_groups=2,
+                      disable_cache=True)
+    seq = make_seq(list(range(12)))
+    bm.allocate_prefill(seq, 0, None)
+    working = list(seq.state_block_ids)
+    _run_step(bm, seq, 4)                       # 正好停在第一个 chunk 边界
+    assert bm.linear_hash_to_block_id == {}
+    assert bm.linear_state_cached == 0
+    assert seq.state_copy_src is None
+    assert seq.state_block_ids == working       # 不换块,状态原地累积
 
 
 def test_repeated_prompt_resumes_on_the_chunk_boundary(make_seq):

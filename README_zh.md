@@ -116,6 +116,7 @@ curl http://localhost:8000/v1/chat/completions \
 | `--max-model-len` | 4096 | 最大上下文长度；超过模型自身的 `max_position_embeddings` 时会被截断到后者 |
 | `--max-num-seqs` | 512 | 单步最大并发序列数 |
 | `--gpu-memory-utilization` | 0.9 | 可用于 KV cache 的显存比例 |
+| `--disable-cache` | 关 | 完全关闭缓存:不做跨请求的 prefix cache 复用(每个请求都从头 prefill),`--enable-mm-cache` 也会被忽略 |
 | `--enforce-eager` | 关 | 关闭 CUDA Graph，全部走 eager 执行 |
 | `--temperature` | 0.0 | 服务端默认采样温度，0 表示 greedy |
 

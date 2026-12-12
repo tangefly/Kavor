@@ -52,6 +52,7 @@ def make_config():
         values = dict(
             max_num_seqs=8,
             max_num_batched_tokens=256,
+            max_model_len=256,
             eos=0,
             kvcache_block_size=TEST_BLOCK_SIZE,
             num_kvcache_blocks=64,

@@ -41,6 +41,18 @@ class ModelRunner:
         Sequence.block_size = config.kvcache_block_size
         self.model = AutoModelForCausalLM.from_pretrained(
             hf_config, use_tqdm=self.enable_log)
+        # 模型自己声明"我的注意力表达不成 分页KV+causal kernel"时,引擎走无 KV cache
+        # 的全量重算模式:不建页池、不做 chunked prefill、每个 step 重算整段序列。
+        self.config.disable_kv_cache = not getattr(self.model, "requires_kv_cache", True)
+        if self.config.disable_kv_cache:
+            # 图捕获要求形状固定,而这个模式每步的 token 数都随序列增长
+            self.enforce_eager = True
+            self.config.enforce_eager = True
+            if self.enable_log:
+                logger.info(
+                    "This model has no KV cache: every step re-runs the whole sequence "
+                    "(no page pool, no chunked prefill, no CUDA graph). "
+                    "--gpu-memory-utilization / --kvcache-block-size are ignored.")
         self.sampler = Sampler()
         self.mm_cache = None
         self.allocate_kv_cache()
@@ -122,6 +134,8 @@ class ModelRunner:
         return seq_len, num_seqs
 
     def _padding_slot_ids(self, bs: int) -> torch.Tensor | None:
+        if self.cache is None:
+            return None
         slot = self.cache.linear_padding_slot
         if slot is None:
             return None
@@ -257,7 +271,8 @@ class ModelRunner:
             logits = self.run_model(input_ids, positions, is_prefill, mm_kwargs, temperatures)
         finally:
             self.mm_assembler.release_pins()
-        self.cache.record_linear_states(seqs)
+        if self.cache is not None:
+            self.cache.record_linear_states(seqs)
         # ``logits is None`` alone does not mean the graph sampled: with TP > 1
         # only rank 0 holds logits (ParallelLMHead gathers to rank 0), so the
         # other ranks always return None. Only the head-in-graph capture (TP=1,
@@ -343,6 +358,15 @@ class ModelRunner:
         the pool size itself moves that peak (its largest term is the batch-sized
         linear-attention state), so plan optimistically, profile, then plan again.
         """
+        if self.config.disable_kv_cache:
+            # 无 KV cache 模式:不要页池,线性注意力的状态也不复用(每步重算整段)。
+            # self.cache = None 是后续所有"有页池才做的事"的开关。
+            self.cache = None
+            self.mm_cache = None
+            self.config.num_kvcache_blocks = 0
+            self.config.has_linear_attention = False
+            self.config.num_linear_state_groups = 0
+            return
         # the mm pool must come first: the KV budget is derived from mem_get_info,
         # so a live mm pool is subtracted automatically
         self.mm_cache = MMCache.from_config(self.config)
@@ -401,7 +425,8 @@ class ModelRunner:
     def prepare_prefill(self, seqs: list[Sequence]):
         # sequences that hit a prefix snapshot or just crossed a chunk boundary:
         # copy the frozen state into their own mutable blocks first
-        self.cache.copy_linear_states(seqs)
+        if self.cache is not None:
+            self.cache.copy_linear_states(seqs)
         input_ids = []
         positions = []
         cu_seqlens_q = [0]
@@ -448,7 +473,8 @@ class ModelRunner:
         cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        linear_slot_ids = self.cache.prepare_linear_slot_ids(seqs)
+        linear_slot_ids = (None if self.cache is None
+                           else self.cache.prepare_linear_slot_ids(seqs))
         set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables, linear_slot_ids)
         return input_ids, positions
 

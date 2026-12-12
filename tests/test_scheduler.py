@@ -443,3 +443,67 @@ def test_clamp_tokens_unit(make_seq, make_config):
     seq.num_cached_tokens = 4
     assert sched.clamp_tokens(seq, 2, 10) == 2
     assert sched.clamp_tokens(seq, 9, 1) == 1
+
+
+# ---------------------------------------------------------------- disable_cache
+
+def test_disable_cache_propagates_to_block_manager(make_config):
+    sched = Scheduler(make_config(disable_cache=True))
+    assert sched.block_manager.enable_prefix_cache is False
+
+
+def test_disable_cache_reruns_prefill_for_repeated_prompt(make_seq, make_config):
+    """关缓存后,相同 prompt 的第二个请求不会命中前缀,仍从 0 开始 prefill。"""
+    sched = Scheduler(make_config(disable_cache=True))
+    for _ in range(2):
+        seq = make_seq(list(range(8)), max_tokens=2)
+        sched.add(seq)
+        assert prefill(sched, seq) == [8]        # 没有可复用的 cache,整段一次算完
+        assert seq.num_cached_tokens == 8
+        assert drive(sched)
+        assert seq.is_finished
+
+
+# ---------------------------------------------------------------- disable_kv_cache
+
+def test_cacheless_raises_token_budget_to_model_len(make_config):
+    """无 KV cache 时 prompt 不能切块,单步预算必须装得下整条序列。"""
+    sched = Scheduler(make_config(
+        disable_kv_cache=True, max_num_batched_tokens=4, max_model_len=16))
+    assert sched.max_num_batched_tokens == 16
+    assert sched.block_manager is None          # 没有页池,也就没有块管理
+
+
+def test_cacheless_schedules_whole_sequence_every_step(make_seq, make_config):
+    """无 KV cache:每步都把整条序列当 prefill 重算,``num_cached_tokens`` 恒为 0。"""
+    sched = Scheduler(make_config(disable_kv_cache=True))
+    seq = make_seq(list(range(6)), max_tokens=3)
+    sched.add(seq)
+
+    for expected_len in (6, 7, 8):
+        batch, is_prefill = sched.schedule()
+        assert is_prefill and batch == [seq]
+        assert seq.num_scheduled_tokens == expected_len
+        assert seq.num_cached_tokens == 0
+        assert seq.is_prefill                    # 每步都是 prefill(TP worker 要整段 token)
+        sched.postprocess(batch, [5], True)
+        assert seq.num_cached_tokens == 0
+    assert seq.is_finished
+    assert list(sched.running) == [] and list(sched.waiting) == []
+
+
+def test_cacheless_budget_admits_one_sequence_at_a_time(make_seq, make_config):
+    sched = Scheduler(make_config(
+        disable_kv_cache=True, max_num_batched_tokens=8, max_model_len=8))
+    first = make_seq(list(range(6)), max_tokens=1)
+    second = make_seq(list(range(7)), max_tokens=1)
+    sched.add(first)
+    sched.add(second)
+
+    batch, _ = sched.schedule()
+    assert batch == [first]                     # 6 + 7 > 8,后一条得等
+    sched.postprocess(batch, [5], True)
+    assert first.is_finished
+
+    batch, _ = sched.schedule()
+    assert batch == [second]

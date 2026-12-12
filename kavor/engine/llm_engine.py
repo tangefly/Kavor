@@ -167,7 +167,10 @@ class LLMEngine:
         token_ids = self.model_runner.call("run", scheduled_seqs, is_prefill)
         if is_prefill:
             for seq in scheduled_seqs:
-                seq.stats.first_token_time = perf_counter()
+                # 无 KV cache 模式下每步都是 prefill,首 token 时间只记第一次
+                if (seq.stats.first_token_time is None
+                        or not self.config.disable_kv_cache):
+                    seq.stats.first_token_time = perf_counter()
         self.scheduler.postprocess(scheduled_seqs, token_ids, is_prefill)
         for seq in scheduled_seqs:
             if seq.is_finished:
@@ -242,7 +245,9 @@ class LLMEngine:
         forward_time = perf_counter() - forward
         if is_prefill:
             for seq in scheduled_seqs:
-                seq.stats.first_token_time = perf_counter()
+                if (seq.stats.first_token_time is None
+                        or not self.config.disable_kv_cache):
+                    seq.stats.first_token_time = perf_counter()
         self.scheduler.postprocess(scheduled_seqs, token_ids, is_prefill)
         now = perf_counter()
         self.step_stats.append({

@@ -9,6 +9,16 @@ from kavor.layers.quant.base import (
 )
 
 
+# 融合层名 → checkpoint 里的原始子模块名。
+# HF 的 ``modules_to_not_convert`` 写的是原始名字(q/k/v_proj、gate/up_proj),而这里
+# 把它们融合成了 qkv_proj / gate_up_proj,所以判断"这一层要不要量化"时必须按子模块名
+# 回查,否则 bf16 权重会被灌进 fp8 参数里(值被静默截断)。
+_PACKED_SUBMODULES = {
+    "qkv_proj": ("q_proj", "k_proj", "v_proj"),
+    "gate_up_proj": ("gate_proj", "up_proj"),
+}
+
+
 class Fp8BlockLinearMethod:
     """FP8 E4M3 weights with 128x128 blockwise scales.
 
@@ -164,7 +174,8 @@ class Fp8Config:
             return None
         method = quantization_config.get("quant_method")
         assert method == "fp8", f"only fp8 quantization is implemented, got {method!r}"
-        assert quantization_config.get("fmt") == "e4m3", "only e4m3 is supported"
+        # 有些 FP8 checkpoint(Qwen4 这一版)不带 fmt 字段,缺省就是 e4m3
+        assert quantization_config.get("fmt", "e4m3") == "e4m3", "only e4m3 is supported"
         block_size = tuple(quantization_config["weight_block_size"])
         assert block_size == (128, 128), f"only 128x128 blocks are supported, got {block_size}"
         return cls(block_size, quantization_config.get("modules_to_not_convert"),
@@ -172,9 +183,17 @@ class Fp8Config:
 
     def is_layer_skipped(self, prefix: str) -> bool:
         """Matches full paths (model.layers.0.xxx) or leaf names (xxx); unmatched layers are quantized."""
+        def listed(name: str) -> bool:
+            return any(name == entry or name.endswith(f".{entry}")
+                       for entry in self.modules_to_not_convert)
+
+        if listed(prefix):
+            return True
+        # 融合层(qkv_proj / gate_up_proj)要按 checkpoint 里的原始子模块名再查一遍
+        head, _, leaf = prefix.rpartition(".")
         return any(
-            prefix == name or prefix.endswith(f".{name}")
-            for name in self.modules_to_not_convert
+            listed(f"{head}.{part}" if head else part)
+            for part in _PACKED_SUBMODULES.get(leaf, ())
         )
 
     def get_linear_method(self, prefix: str):

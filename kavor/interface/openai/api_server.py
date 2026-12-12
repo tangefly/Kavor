@@ -284,7 +284,8 @@ def banner_info(args: argparse.Namespace) -> dict[str, str]:
     info["runtime"] = " · ".join(f"{k} {v}" for k, v in runtime_info().items())
     info["engine"] = (
         f"TP={args.tensor_parallel_size} · max_model_len={args.max_model_len}"
-        f" · eager={'on' if args.enforce_eager else 'off'}")
+        f" · eager={'on' if args.enforce_eager else 'off'}"
+        f" · cache={'off' if getattr(args, 'disable_cache', False) else 'on'}")
     info["api"] = f"http://{args.host}:{args.port}"
     return info
 
@@ -300,6 +301,7 @@ def run(args: argparse.Namespace):
         max_num_batched_tokens=args.max_num_batched_tokens,
         max_num_seqs=args.max_num_seqs,
         gpu_memory_utilization=args.gpu_memory_utilization,
+        disable_cache=getattr(args, "disable_cache", False),
         enable_mm_cache=args.enable_mm_cache,
         mm_cache_size_gb=args.mm_cache_size_gb,
         enforce_eager=args.enforce_eager,

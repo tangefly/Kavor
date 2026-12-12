@@ -17,6 +17,10 @@ def add_server_args(parser: argparse.ArgumentParser):
     parser.add_argument("--max-num-seqs", type=int, default=512)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     parser.add_argument(
+        "--disable-cache", action="store_true",
+        help="完全关闭缓存:不做跨请求的 prefix cache 复用(每个请求都从头 prefill),"
+             "同时忽略 --enable-mm-cache")
+    parser.add_argument(
         "--enable-mm-cache", action="store_true",
         help="启用多模态 embedding 缓存:同一张图/同一段视频跨请求复用视觉塔输出")
     parser.add_argument(

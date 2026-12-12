@@ -10,7 +10,8 @@ MODEL_MAPPING_NAMES = OrderedDict(
         ("qwen3", "Qwen3ForCausalLM"),
         ("qwen3_vl", "Qwen3VLForCausalLM"),
         ("qwen3_5", "Qwen3_5ForCausalLM"),
-        ("qwen3_5_moe", "Qwen3_5MoeForCausalLM")
+        ("qwen3_5_moe", "Qwen3_5MoeForCausalLM"),
+        ("qwen4_moe", "Qwen4MoeForCausalLM")
     ]
 )
 

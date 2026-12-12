@@ -116,6 +116,7 @@ Common flags:
 | `--max-model-len` | 4096 | Max context length; clamped to the model's own `max_position_embeddings` |
 | `--max-num-seqs` | 512 | Max sequences batched per step |
 | `--gpu-memory-utilization` | 0.9 | Fraction of GPU memory available for KV cache |
+| `--disable-cache` | off | Disable all caching: no cross-request prefix-cache reuse (every request prefills from scratch), and `--enable-mm-cache` is ignored |
 | `--enforce-eager` | off | Disable CUDA Graph and run in eager mode |
 | `--temperature` | 0.0 | Server-side default sampling temperature; 0 means greedy |
 

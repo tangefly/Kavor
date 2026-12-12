@@ -38,6 +38,7 @@ class BlockManager:
         block_size: int,
         has_linear_attention: bool = False,
         num_state_groups: int = 0,
+        disable_cache: bool = False,
     ):
         self.block_size = block_size
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
@@ -45,8 +46,7 @@ class BlockManager:
         self.linear_hash_to_block_id: dict[int, list[int]] = dict()
         self.has_linear_attention = has_linear_attention
         self.num_state_groups = num_state_groups if has_linear_attention else 0
-        # self.enable_prefix_cache = not has_linear_attention
-        self.enable_prefix_cache = True
+        self.enable_prefix_cache = not disable_cache
         self.padding_block_id = num_blocks - 1 if has_linear_attention else None
         free_end = num_blocks - 1 if has_linear_attention else num_blocks
         assert free_end > 0, (
@@ -170,7 +170,9 @@ class BlockManager:
             self.prefix_cache_prompt_tokens += seq.num_tokens
 
     def cache_linear_state(self, seq: Sequence, rotate: bool = True):
-        if not self.has_linear_attention or seq.num_cached_tokens % self.block_size:
+        if not self.has_linear_attention or not self.enable_prefix_cache:
+            return
+        if seq.num_cached_tokens % self.block_size:
             return
         parent_hash = self.blocks[seq.block_table[seq.num_cached_tokens // self.block_size - 1]].hash
         if parent_hash in self.linear_hash_to_block_id:

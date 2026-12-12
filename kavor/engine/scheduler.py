@@ -14,10 +14,18 @@ class Scheduler:
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
         self.snapshot_decode_states = getattr(config, "snapshot_decode_states", False)
-        self.block_manager = BlockManager(
-            config.num_kvcache_blocks, config.kvcache_block_size,
-            has_linear_attention=config.has_linear_attention,
-            num_state_groups=config.num_linear_state_groups)
+        self.disable_kv_cache = getattr(config, "disable_kv_cache", False)
+        if self.disable_kv_cache:
+            # 无 KV cache:没有页池,也就没有块管理;每步都要装下整条序列
+            self.block_manager = None
+            self.max_num_batched_tokens = max(
+                self.max_num_batched_tokens, config.max_model_len)
+        else:
+            self.block_manager = BlockManager(
+                config.num_kvcache_blocks, config.kvcache_block_size,
+                has_linear_attention=config.has_linear_attention,
+                num_state_groups=config.num_linear_state_groups,
+                disable_cache=getattr(config, "disable_cache", False))
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
 
@@ -28,10 +36,51 @@ class Scheduler:
         self.waiting.append(seq)
         
     def schedule(self) -> tuple[list[Sequence], bool]:
+        if self.disable_kv_cache:
+            return self.schedule_cacheless()
         if self.config.has_linear_attention:
             return self.schedule_linear_attention()
         else:
             return self.schedule_full_attention()
+
+    def schedule_cacheless(self) -> tuple[list[Sequence], bool]:
+        """无 KV cache 模式:每个 step 都把整段序列当 prefill 重算。
+
+        没有页池,所以没有块分配、前缀复用和抢占;``num_cached_tokens`` 恒为 0,
+        调度单位是"整条序列"。``max_num_batched_tokens`` 在 ``__init__`` 里已经抬到
+        ≥ ``max_model_len``,否则一条序列都放不下。
+        """
+        scheduled_seqs: list[Sequence] = []
+        num_batched_tokens = 0
+
+        while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
+            seq = self.waiting[0]
+            if num_batched_tokens + len(seq) > self.max_num_batched_tokens:
+                break
+            self.waiting.popleft()
+            num_batched_tokens += len(seq)
+            seq.status = SequenceStatus.RUNNING
+            seq.stats.mark_prefill_start()
+            scheduled_seqs.append(seq)
+
+        while self.running and len(scheduled_seqs) < self.max_num_seqs:
+            seq = self.running.popleft()
+            if num_batched_tokens + len(seq) > self.max_num_batched_tokens:
+                self.running.appendleft(seq)
+                break
+            num_batched_tokens += len(seq)
+            scheduled_seqs.append(seq)
+
+        assert scheduled_seqs, (
+            "没有序列能塞进单步预算(max_num_batched_tokens="
+            f"{self.max_num_batched_tokens}):无 KV cache 模式要求它不小于最长上下文")
+        for seq in scheduled_seqs:
+            seq.num_cached_tokens = 0
+            seq.num_scheduled_tokens = len(seq)
+            seq.is_prefill = True
+        # postprocess 里完成的序列要从 running 摘掉,所以先全部挂回 running
+        self.running.extendleft(reversed(scheduled_seqs))
+        return scheduled_seqs, True
     
     def schedule_linear_attention(self) -> tuple[list[Sequence], bool]:
             scheduled_seqs = []
@@ -157,6 +206,9 @@ class Scheduler:
         self.waiting.appendleft(seq)
 
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
+        if self.disable_kv_cache:
+            self.postprocess_cacheless(seqs, token_ids)
+            return
         for seq, token_id in zip(seqs, token_ids):
             self.block_manager.hash_blocks(seq)
             self.block_manager.release_state_copy(seq)    # 这一步 forward 前该发的 copy 已经发过
@@ -176,6 +228,17 @@ class Scheduler:
                 self.block_manager.deallocate(seq)
                 self.running.remove(seq)
 
+    def postprocess_cacheless(self, seqs: list[Sequence], token_ids: list[int]):
+        """无 KV cache:没有块要回收,``num_cached_tokens`` 永远是 0(每步重算整段)。"""
+        for seq, token_id in zip(seqs, token_ids):
+            seq.num_cached_tokens = 0
+            seq.num_scheduled_tokens = 0
+            seq.append_token(token_id)
+            finished = ((not seq.ignore_eos and token_id == self.eos)
+                        or seq.num_completion_tokens == seq.max_tokens)
+            if finished:
+                seq.status = SequenceStatus.FINISHED
+                self.running.remove(seq)
 
     def clamp_tokens(self, seq: Sequence, num_tokens: int, remaining: int):
         """把一段 prefill 截在最后一个完整 block 的边界上。"""

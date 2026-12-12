@@ -327,7 +327,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         context = get_context()
         cu_q_t = context.cu_seqlens_q
         cu_k_t = context.cu_seqlens_k
-        slots_t = self.get_linear_slot_ids()                       # [N](任意 stride)
+        # 没有绑定状态页池(无 KV cache 的执行模式)时,一切序列都按 fresh 处理:
+        # 不从池里读历史、也不写回,等价于每步重算整段。
+        slots_t = (None if context.linear_slot_ids is None
+                   else self.get_linear_slot_ids())               # [N](任意 stride)
         kernel_size = self.conv_kernel_size - 1
         num_seqs = cu_q_t.numel() - 1
         total_tokens = hidden_states.shape[0]
@@ -343,7 +346,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         #    prefix/max_len 全部从 ctx 的 cu 张量在 GPU 上派生,避免每层 host->device 拷贝
         prefix = (cu_k_t[1:] - cu_k_t[:-1]) > (cu_q_t[1:] - cu_q_t[:-1])
         conv_states = mixed_qkv.new_zeros(num_seqs, self.conv_dim, kernel_size)
-        if prefix.any():
+        if prefix.any() and slots_t is not None:
             conv_states[prefix] = self.conv_pool[slots_t[prefix]]
         max_len = int((cu_q_t[1:] - cu_q_t[:-1]).max())
         conv_out = varlen_causal_conv1d(
@@ -377,8 +380,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         # 5) 状态落池(tensor 索引,无 host 同步)。这块页之后由 BlockManager 决定去向:
         #    跨过 chunk 边界就冻结成前缀快照,序列换新块接着算(见 CachePool.copy_linear_states)
-        self.conv_pool[slots_t] = new_conv_states
-        self.recurrent_pool[slots_t] = last_state
+        if slots_t is not None:
+            self.conv_pool[slots_t] = new_conv_states
+            self.recurrent_pool[slots_t] = last_state
 
         return self._finalize(
             core_attn_out, z.view(1, total_tokens, -1, self.head_v_dim), 1, total_tokens)[0]
@@ -401,12 +405,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     def _prefill_loop(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """FLA 缺失时的逐序列 eager 路径(慢,仅保底)。"""
         context = get_context()
-        slot_ids = self.get_linear_slot_ids().tolist()
+        slot_ids = (None if context.linear_slot_ids is None
+                    else self.get_linear_slot_ids().tolist())
         cu_seqlens_q = context.cu_seqlens_q.tolist()
         cu_seqlens_k = context.cu_seqlens_k.tolist()
         kernel_size = self.conv_kernel_size - 1
         outputs = []
-        for i, slot in enumerate(slot_ids):
+        for i, slot in enumerate(slot_ids if slot_ids is not None else [None] * (len(cu_seqlens_q) - 1)):
             q_start, q_end = cu_seqlens_q[i], cu_seqlens_q[i + 1]
             seq_len = q_end - q_start
             # 本段 query 之前已缓存的 token 数:prefix cache 命中(chunk 边界上的状态快照)或切块续算。
@@ -415,7 +420,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
             x = hidden_states[q_start:q_end].unsqueeze(0)                    # [1, T, hidden]
             mixed_qkv = self.in_proj_qkv(x).transpose(1, 2)                  # [1, conv_dim, T],卷积前的值
-            if num_cached > 0:
+            if num_cached > 0 and slot is not None:
                 # 前缀卷积状态拼在本段输入前面,无 padding 卷积后输出长度正好是 T
                 conv_inputs = torch.cat([self.conv_pool[slot].unsqueeze(0), mixed_qkv], dim=-1)
                 conv_state = conv_inputs[:, :, -kernel_size:]
@@ -452,8 +457,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 output_final_state=True,
                 use_qk_l2norm_in_kernel=True,
             )
-            self.conv_pool[slot] = conv_state[0]
-            self.recurrent_pool[slot] = last_recurrent_state[0]
+            if slot is not None:
+                self.conv_pool[slot] = conv_state[0]
+                self.recurrent_pool[slot] = last_recurrent_state[0]
             outputs.append(self._finalize(core_attn_out, z, 1, seq_len)[0])
 
         return torch.cat(outputs, dim=0)

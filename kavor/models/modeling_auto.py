@@ -123,14 +123,23 @@ class AutoModelForCausalLM:
                 if stacked_name is not None:
                     loaded.add(stacked_name)
                     continue
-            for k in packed_modules_mapping:
-                if k in weight_name:
-                    v, shard_id = packed_modules_mapping[k]
-                    param_name = weight_name.replace(k, v)
-                    param = model.get_parameter(param_name)
-                    getattr(param, "weight_loader")(param, loaded_weight, shard_id)
-                    loaded.add(param_name)
-                    break
+            # Match the pack key as a whole *path segment*: a plain substring test
+            # would also hit unrelated names such as Qwen4's `indexer.index_qk_proj`
+            # (it contains `k_proj`), which then looks like `index_qqkv_proj`.
+            for k, (v, shard_id) in packed_modules_mapping.items():
+                needle = f".{k}."
+                position = weight_name.find(needle)
+                if position >= 0:
+                    param_name = (f"{weight_name[:position]}.{v}."
+                                  f"{weight_name[position + len(needle):]}")
+                elif weight_name.startswith(f"{k}."):
+                    param_name = f"{v}.{weight_name[len(k) + 1:]}"
+                else:
+                    continue
+                param = model.get_parameter(param_name)
+                getattr(param, "weight_loader")(param, loaded_weight, shard_id)
+                loaded.add(param_name)
+                break
             else:
                 param = model.get_parameter(weight_name)
                 weight_loader = getattr(param, "weight_loader", cls.default_weight_loader)
