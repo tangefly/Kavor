@@ -648,33 +648,16 @@ class Qwen4MoeTextPLELayer(nn.Module):
     def _short_conv_decode(self, hidden_states: torch.Tensor,
                            slot_ids: torch.Tensor) -> torch.Tensor:
         """decode 整批 depthwise conv:跨序列一次读写,状态按 slot 原地前移。"""
-        import os
-        dbg = os.environ.get("KAVOR_DBG_LAYER")
         weight = self.conv1d.weight                              # (C, 1, K)
         kernel_size = weight.shape[-1]
-        if dbg:
-            print(f"[dbg-conv] x={tuple(hidden_states.shape)} ctg={hidden_states.is_contiguous()} "
-                  f"slots={slot_ids.tolist()} pool={tuple(self.conv_pool.shape)} "
-                  f"stride={self.conv_pool.stride()} off={self.conv_pool.storage_offset()} "
-                  f"size={self.conv_pool.untyped_storage().size()} L={self.short_conv_state_len} "
-                  f"K={kernel_size} d={self.conv_dilation}", flush=True)
-            torch.cuda.synchronize()
         state = self.conv_pool[slot_ids]                         # (T, C, L)
-        if dbg:
-            print(f"[dbg-conv] gather ok {tuple(state.shape)}", flush=True)
         window = torch.cat((state, hidden_states.unsqueeze(-1)), dim=-1)  # (T, C, L+1)
-        if dbg:
-            torch.cuda.synchronize(); print(f"[dbg-conv] cat ok {tuple(window.shape)}", flush=True)
         acc = None
         for tap in range(kernel_size):                           # dilation 抽头
             term = (window[..., tap * self.conv_dilation].float()
                     * weight[:, 0, tap].float())
             acc = term if acc is None else acc + term
-        if dbg:
-            torch.cuda.synchronize(); print("[dbg-conv] taps ok", flush=True)
         self.conv_pool[slot_ids] = window[..., 1:]               # 整体前移一格
-        if dbg:
-            torch.cuda.synchronize(); print("[dbg-conv] store ok", flush=True)
         return F.silu(acc).to(hidden_states.dtype)
 
     # ---------------- 前向 ----------------
@@ -1110,17 +1093,12 @@ class Qwen4MoeTextModel(nn.Module):
         # Kavor 侧没有 batch 维:(T, H) -> (T, hc_count * H)。
         # 注意不能写 repeat(1, 1, hc),那会在前面补一维变成 (1, T, hc*H)。
         hidden_states = inputs_embeds.repeat(1, self.hc_count)
-        import os
-        dbg_layer = os.environ.get("KAVOR_DBG_LAYER")
-        for _idx, decoder_layer in enumerate(self.layers):
+        for decoder_layer in self.layers:
             hidden_states = decoder_layer(
                 hidden_states,
                 position_ids=position_ids,
                 ple_input_ids=input_ids,
             )
-            if dbg_layer:
-                torch.cuda.synchronize()
-                print(f"[dbg-layer] {_idx} ok", flush=True)
 
         return self.hyper_connection_mixer(hidden_states)
 
