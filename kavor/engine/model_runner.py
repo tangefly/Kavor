@@ -232,11 +232,8 @@ class ModelRunner:
             torch.cuda.synchronize()
             return torch.cuda.memory_stats()["allocated_bytes.all.peak"] - base
 
-        print(f"[dbg r{self.rank}] warmup start", flush=True)
         prefill_peak = measure(self.warmup_model)
-        print(f"[dbg r{self.rank}] warmup done", flush=True)
         decode_peak = measure(lambda: self._profile_decode(max_bs))
-        print(f"[dbg r{self.rank}] prof_decode done", flush=True)
         graph_pool = 0 if self.enforce_eager else decode_peak
         reserve = graph_pool + max(prefill_peak, decode_peak)
         if self.enable_log:
@@ -435,7 +432,6 @@ class ModelRunner:
                 logger.warning("mm cache disabled: enable_mm_cache is on but %s", reason)
 
         self.cache = CachePool(self.model, self.config, self.world_size)
-        print(f"[dbg r{self.rank}] cache created", flush=True)
 
         # 1) optimistic plan without an activation reserve; real capacity never
         #    exceeds it, so it caps the batch size used for profiling
@@ -449,7 +445,6 @@ class ModelRunner:
         profile_blocks = ((seq_len * num_seqs + self.cache.block_size - 1) // self.cache.block_size
                           + self.cache.num_state_groups)
         self.cache.allocate(num_blocks=profile_blocks)
-        print(f"[dbg r{self.rank}] temp pool allocated ({profile_blocks} blocks)", flush=True)
 
         # 3) measure the peak, then build the real pool (allocate frees the temp one)
         reserve = self.profile_activation_peak(probe_bs)
