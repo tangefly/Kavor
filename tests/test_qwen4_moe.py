@@ -5,8 +5,13 @@ QSA 的可见集合语义是这一段最容易写错的地方,单独覆盖:
 """
 
 import torch
+import pytest
 
-from kavor.models.qwen4_moe import build_qsa_mask
+from kavor.kernels.attention.qsa import (
+    build_mask as build_qsa_mask,
+    expand_block_indices,
+    selection_width as qsa_selection_width,
+)
 
 
 def _select_all_blocks(seq_len: int, ratio: int) -> torch.Tensor:
@@ -52,3 +57,129 @@ def test_qsa_mask_handles_incomplete_last_block():
     mask = build_qsa_mask(block_ids, seq_len, ratio)
     assert not mask[12, 8] and not mask[12, 11]
     assert mask[12, 12] and mask[13, 12] and mask[13, 13]
+
+
+def test_qsa_mask_has_no_tail_for_a_complete_own_block():
+    """query 正好是完整块的最后一个 token 时,这个块没有"尾巴":没被选中就看不见。
+
+    和 HF ``select_compression_indices`` 的 ``tail`` 定义一致(``num_complete_blocks``
+    之后的那一段),也是 FlashInfer QSA kernel 的选 token 语义。
+    """
+    ratio, seq_len = 4, 16
+    block_ids = _select_all_blocks(seq_len, ratio)
+    block_ids[block_ids == 1] = -1              # 所有 query 都不选块 1(token 4..7)
+    mask = build_qsa_mask(block_ids, seq_len, ratio)
+    # 位置 7 在块 1 的末尾,块 1 完整且未选中 → 4..7 不可见
+    assert not mask[7, 4] and not mask[7, 7]
+    # 位置 5 所在块未满 → 4..5 作为尾巴可见
+    assert mask[5, 4] and mask[5, 5]
+
+
+def _expand_reference(seq_len: int, ratio: int, block_topk: int, keep_fn) -> torch.Tensor:
+    """逐 query 的 (selected blocks[:block_topk], tail) 参考集合。"""
+    selected = torch.full((seq_len, max(seq_len // ratio, 1)), -1, dtype=torch.long)
+    for position in range(seq_len):
+        visible = (position + 1) // ratio
+        ids = [b for b in range(visible) if keep_fn(b)][:block_topk]
+        selected[position, :len(ids)] = torch.tensor(ids, dtype=torch.long)
+    return selected
+
+
+def _check_expansion(seq_len: int, ratio: int, block_topk: int, keep_fn) -> None:
+    selected = _expand_reference(seq_len, ratio, block_topk, keep_fn)
+    padded = torch.full((seq_len, block_topk), -1, dtype=torch.long)
+    width = min(selected.shape[1], block_topk)
+    padded[:, :width] = selected[:, :width]
+    positions = torch.arange(seq_len, dtype=torch.long)
+
+    logical, counts = expand_block_indices(padded, positions, block_topk, ratio)
+    assert logical.shape == (seq_len, qsa_selection_width(block_topk, ratio))
+    reference = build_qsa_mask(selected[:, :seq_len // ratio], seq_len, ratio)
+
+    for query in range(seq_len):
+        got = {int(t) for t in logical[query] if t >= 0}
+        want = set(reference[query].nonzero().flatten().tolist())
+        assert got == want, f"query {query}: expanded {sorted(got)} != mask {sorted(want)}"
+        assert int(counts[query]) == len(got)
+
+
+def test_expand_matches_mask_semantics_with_full_budget():
+    _check_expansion(16, 4, 512, lambda block: True)
+
+
+def test_expand_matches_mask_when_a_block_is_dropped():
+    _check_expansion(16, 4, 512, lambda block: block != 1)
+    _check_expansion(14, 4, 512, lambda block: block != 2)
+
+
+def test_expand_respects_the_budget_and_orders_selected_blocks_first():
+    # 只选偶数块,budget 只够 4 个块
+    _check_expansion(64, 4, 4, lambda block: block % 2 == 0)
+    _check_expansion(9, 4, 512, lambda block: True)      # 2 个完整块 + 1 个尾巴 token
+
+
+def test_expand_tail_is_empty_for_a_complete_own_block():
+    # 位置 7 所在的块完整且未被选中:展开结果里不应出现 4..7
+    _check_expansion(7, 4, 512, lambda block: block != 0)
+
+
+# ---------------------------------------------------------------------------
+# PLE 的 decode host 前处理(码表常驻 CPU,查表在 CUDA graph 外)
+# ---------------------------------------------------------------------------
+
+def _reference_decode_history(past: list[int], current: int, eos: int,
+                              ngram_size: int) -> list[int]:
+    """逐位复刻 ``Qwen4MoeTextPLELayer.token_history`` 在 decode(单 token 段)上的语义。"""
+    tokens = torch.tensor(list(past) + [current])
+    positions = torch.arange(tokens.numel())
+    eos_positions = torch.where(tokens == eos, positions, -1)
+    previous_eos = torch.nn.functional.pad(
+        eos_positions.cummax(0).values[:-1], (1, 0), value=-1)
+    position_in_segment = positions - (previous_eos + 1)
+    history = []
+    for shift in range(ngram_size):
+        source = positions - shift
+        value = tokens[source.clamp_min(0)]
+        valid = (position_in_segment >= shift) & (source >= 0)
+        history.append(int(torch.where(valid, value, eos)[-1]))
+    return history
+
+
+def test_ple_decode_history_matches_eager_token_history():
+    pytest.importorskip("flash_attn")
+    from kavor.models.qwen4_moe import Qwen4MoeTextPLELayer
+
+    eos = 7
+    cases = [
+        ([1, 2], 3), ([eos, 2], 3), ([1, eos], 3),
+        ([1, 2], eos), ([eos, eos], eos), ([eos, eos], 3),
+    ]
+    for past, current in cases:
+        got = Qwen4MoeTextPLELayer._decode_history(past, current, eos)
+        assert got == _reference_decode_history(past, current, eos, len(past) + 1), (
+            past, current, got)
+
+
+def test_ple_ngram_ids_match_reference_formula():
+    pytest.importorskip("flash_attn")
+    from kavor.models.qwen4_moe import ngram_ids_from_history
+
+    ngram_size, heads_per_ngram = 3, 4
+    num_heads = (ngram_size - 1) * heads_per_ngram
+    multipliers = torch.tensor([101, 103, 107])
+    vocab_sizes = torch.tensor([1009 + 13 * i for i in range(num_heads)])
+    offsets = torch.tensor([0] + [1000 * (i + 1) for i in range(num_heads - 1)])
+    history = torch.tensor([[1, 2, 3], [0, 0, 0], [999, 5, 7], [4, 4, 4]])
+
+    got = ngram_ids_from_history(
+        history, ngram_size, heads_per_ngram, multipliers, vocab_sizes, offsets)
+    assert got.shape == (history.shape[0], num_heads)
+
+    for row in range(history.shape[0]):
+        for index in range(num_heads):
+            ngram = 2 + index // heads_per_ngram
+            mixed = int(history[row, 0]) * int(multipliers[0])
+            for position in range(1, ngram):
+                mixed ^= int(history[row, position]) * int(multipliers[position])
+            expected = mixed % int(vocab_sizes[index]) + int(offsets[index])
+            assert int(got[row, index]) == expected, (row, index)

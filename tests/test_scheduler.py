@@ -210,7 +210,7 @@ def test_linear_full_prefill_and_state_blocks(make_seq, make_config):
     assert drive(sched) == [False]
     assert seq.is_finished
     assert seq.state_block_ids is None and seq.state_copy_src is None
-    assert len(sched.block_manager.free_block_ids) == 31   # 占位块除外全部归还
+    assert len(sched.block_manager.free_block_ids) == 30   # 两组占位块除外全部归还
 
 
 def test_linear_prefill_stops_at_the_last_complete_block(make_seq, make_config):
@@ -223,7 +223,7 @@ def test_linear_prefill_stops_at_the_last_complete_block(make_seq, make_config):
     assert prefill(sched, seq) == [8, 1]         # 一个整段到最后一个完整块 + prompt 尾巴
     assert seq.is_finished
     assert len(bm.linear_hash_to_block_id) == 1  # 只有 8 这一处快照
-    assert len(bm.free_block_ids) == 63
+    assert len(bm.free_block_ids) == 62
 
 
 def test_linear_prefill_snapshots_only_at_segment_ends(make_seq, make_config):
@@ -243,7 +243,7 @@ def test_linear_prefill_snapshots_only_at_segment_ends(make_seq, make_config):
     assert prefill(sched, seq) == [8]
     assert seq.is_finished
     assert len(bm.linear_hash_to_block_id) == 2  # 16 和 24 两处段尾
-    assert len(bm.free_block_ids) == 63
+    assert len(bm.free_block_ids) == 62
 
 
 def test_linear_prefill_realigns_to_the_boundary_on_a_small_budget(make_seq, make_config):
@@ -282,7 +282,7 @@ def test_repeated_prompt_resumes_from_the_last_chunk_boundary(make_seq, make_con
     assert seq2.stats.prefix_cache_hit_tokens == 12
     assert seq2.num_scheduled_tokens == 4        # 只算 12..16
     assert drive(sched) and seq2.is_finished
-    assert len(bm.free_block_ids) == 63
+    assert len(bm.free_block_ids) == 62
 
 
 def test_decode_boundary_freezes_state_and_swaps_in_a_new_block(make_seq, make_config):
@@ -317,7 +317,7 @@ def test_decode_boundary_freezes_state_and_swaps_in_a_new_block(make_seq, make_c
     assert bm.linear_hash_to_block_id[bm.blocks[seq.block_table[1]].hash] == working
 
     assert drive(sched) and seq.is_finished
-    assert len(bm.free_block_ids) == 63
+    assert len(bm.free_block_ids) == 62
 
 
 def test_next_turn_hits_the_state_frozen_during_decode(make_seq, make_config):
@@ -361,27 +361,27 @@ def test_decode_does_not_snapshot_states_by_default(make_seq, make_config):
     assert len(bm.linear_hash_to_block_id) == 1    # decode 没有新增快照
 
     assert drive(sched) and seq.is_finished
-    assert len(bm.free_block_ids) == 63
+    assert len(bm.free_block_ids) == 62
 
 
 def test_preempt_with_a_pending_copy_frees_every_block(make_seq, make_config):
     """刚冻结、copy 还没发时被抢占:冻结的页留给缓存,其余全部归还,重新准入时照常命中。"""
-    sched = linear_scheduler(make_config, num_kvcache_blocks=10)   # 9 个可用块
+    sched = linear_scheduler(make_config, num_kvcache_blocks=10)   # 8 个可用块
     bm = sched.block_manager
     seq = make_seq(list(range(8)), max_tokens=6)
     sched.add(seq)
     assert prefill(sched, seq) == [8]             # prompt 正好在边界上,一段算完
     snapshot = list(seq.state_copy_src)           # 8 处的快照;copy 要到下一步 decode 的 forward 前才发
     assert snapshot is not None
-    assert len(bm.free_block_ids) == 3            # 2 KV + 2 状态 + 2 待 copy 的快照
+    assert len(bm.free_block_ids) == 2            # 2 KV + 2 状态 + 2 待 copy 的快照
 
     # 这一步还没轮到它就被抢占(调度器只对 running 里的序列调用 preempt)
     sched.running.remove(seq)
     sched.preempt(seq)
     assert seq.state_copy_src is None and seq.state_block_ids is None
     assert seq.block_table == []
-    assert all(bm.blocks[b].ref_count == 0 for b in range(9))
-    assert len(bm.free_block_ids) == 9
+    assert all(bm.blocks[b].ref_count == 0 for b in range(8))
+    assert len(bm.free_block_ids) == 8         # 快照也已还给缓存,登记还在
     assert len(bm.linear_hash_to_block_id) == 1   # 快照留给缓存
 
     # 重新准入:它已经有 9 个 token,前两个整块的 KV 和 8 处的状态快照都还在缓存里,
@@ -390,12 +390,12 @@ def test_preempt_with_a_pending_copy_frees_every_block(make_seq, make_config):
     assert is_prefill and batch == [seq]
     assert seq.num_cached_tokens == 8 and seq.state_copy_src == snapshot
     assert drive(sched) and seq.is_finished
-    assert len(bm.free_block_ids) == 9
+    assert len(bm.free_block_ids) == 8
 
 
 def test_linear_decode_holds_only_resident_blocks(make_seq, make_config):
     """无快照符的负载:每条序列只占 1 个 KV 块 + num_state_groups 个状态块。"""
-    sched = linear_scheduler(make_config, num_kvcache_blocks=16, max_num_batched_tokens=256)
+    sched = linear_scheduler(make_config, num_kvcache_blocks=17, max_num_batched_tokens=256)
     seqs = [make_seq([3 * i, 3 * i + 1, 3 * i + 2], max_tokens=2) for i in range(5)]
     for seq in seqs:
         sched.add(seq)
@@ -403,7 +403,7 @@ def test_linear_decode_holds_only_resident_blocks(make_seq, make_config):
     batch, is_prefill = sched.schedule()
     assert is_prefill and batch == seqs
     assert all(seq.state_copy_src is None for seq in seqs)
-    # 15 个可用块(16 减占位块)/ 3 = 5,正好装下,没有为快照多留一倍
+    # 15 个可用块(17 减两组占位块)/ 3 = 5,正好装下,没有为快照多留一倍
     assert not sched.block_manager.free_block_ids
     assert drive(sched)
     assert all(seq.is_finished for seq in seqs)
@@ -412,7 +412,7 @@ def test_linear_decode_holds_only_resident_blocks(make_seq, make_config):
 
 def test_full_pool_skips_the_snapshot_but_sequences_still_finish(make_seq, make_config):
     """池满时边界不留快照,序列在原块上原地继续,不会被卡住。"""
-    sched = linear_scheduler(make_config, num_kvcache_blocks=7)   # 6 个可用块
+    sched = linear_scheduler(make_config, num_kvcache_blocks=8)   # 6 个可用块
     bm = sched.block_manager
     # 3 个 KV 块 + 2 个状态块,只剩 1 个空闲:凑不出下一组状态块(要 2 个)
     # 12 + 4 = 16 个 token,正好是 4 个 KV 块,decode 时还能拿到第 4 个 KV 块

@@ -27,11 +27,12 @@ def llm():
     from kavor import LLM
 
     tp = int(os.environ.get("KAVOR_TEST_TP", "1"))
-    # eager + TP>1 现在跑不通:非 0 号 rank 没有 logits,ModelRunner.run 却会去读 graph_vars,
-    # worker 直接崩、0 号 rank 卡在通信里。多卡默认开 CUDA graph,除非显式要求 eager。
+    # TP>1 默认开 CUDA graph(逐 token 的 eager 路径也可用,只是慢得多)。
     default_eager = "0" if tp > 1 else "1"
+    # snapshot_decode_states 默认关;这组用例覆盖 decode 阶段跨 chunk 边界的快照
+    # (test_linear_next_turn_resumes_from_a_decode_boundary),这里显式打开。
     engine = LLM(MODEL_PATH, enforce_eager=os.environ.get("KAVOR_TEST_EAGER", default_eager) != "0",
-                 tensor_parallel_size=tp)
+                 tensor_parallel_size=tp, snapshot_decode_states=True)
     yield engine
     engine.exit()
 

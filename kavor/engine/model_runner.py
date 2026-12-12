@@ -53,8 +53,25 @@ class ModelRunner:
                     "This model has no KV cache: every step re-runs the whole sequence "
                     "(no page pool, no chunked prefill, no CUDA graph). "
                     "--gpu-memory-utilization / --kvcache-block-size are ignored.")
-        self.sampler = Sampler()
+        elif not getattr(self.model, "supports_cuda_graph", True):
+            # 前向里还有 host 侧同步(例如 PLE 的 .tolist()),图捕获会把它固化
+            self.enforce_eager = True
+            self.config.enforce_eager = True
+            if self.enable_log:
+                logger.info(
+                    "This model disables CUDA graphs: its forward still has host-side "
+                    "synchronization. KV cache / chunked prefill are unaffected.")
+        self.sampler = self._build_sampler()
         self.mm_cache = None
+        # 码表常驻 CPU 的模型(例如 Qwen4 的 PLE)把 decode 查表放在图外:模型自己提供
+        # prepare_ple_step(input_ids_host, bs),这里只负责建静态 buffer 和每步调用。
+        self.prepare_ple_step = getattr(self.model, "prepare_ple_step", None)
+        if self.prepare_ple_step is not None:
+            if self.config.disable_kv_cache:
+                # 没有页池就没有 linear 状态槽,PLE 的 host 前处理无法寻址
+                self.prepare_ple_step = None
+            else:
+                self.model.setup_graph_ple(max(1, self.config.max_num_seqs))
         self.allocate_kv_cache()
         self.mm_assembler = MMInputAssembler(
             self.model, config, self.mm_cache, self.rank, self.world_size, self.enable_log)
@@ -136,11 +153,11 @@ class ModelRunner:
     def _padding_slot_ids(self, bs: int) -> torch.Tensor | None:
         if self.cache is None:
             return None
-        slot = self.cache.linear_padding_slot
-        if slot is None:
+        slots = self.cache.linear_padding_slots
+        if slots is None:
             return None
-        return torch.full((bs, self.cache.num_state_groups), slot,
-                          dtype=torch.int64, device="cuda")
+        row = torch.tensor(slots, dtype=torch.int64, device="cuda")
+        return row.unsqueeze(0).expand(bs, -1).contiguous()
 
     @torch.inference_mode()
     def warmup_model(self):
@@ -156,14 +173,20 @@ class ModelRunner:
         cu_seqlens = torch.arange(0, total + 1, seq_len, dtype=torch.int32, device="cuda")
         # the temporary profiling pool is sized for ``total`` tokens, so these slots are valid
         slot_mapping = torch.arange(total, dtype=torch.int32, device="cuda")
+        block_tables = None
+        if getattr(self.model, "needs_prefill_block_table", False):
+            # QSA 的压缩缓存按 block table 寻址;预热也给一张合法表,让稀疏路径进 profile
+            block_size = self.cache.block_size
+            num_blocks = (total + block_size - 1) // block_size
+            block_tables = torch.arange(
+                num_blocks, dtype=torch.int32, device="cuda").repeat(num_seqs, 1)
         set_context(True, cu_seqlens, cu_seqlens, seq_len, seq_len,
-                    slot_mapping, None, None, self._padding_slot_ids(num_seqs))
+                    slot_mapping, None, block_tables, self._padding_slot_ids(num_seqs))
         try:
             logits = self.model.compute_logits(self.model(input_ids, positions))
-            # only rank 0 holds logits after the gather (see ParallelLMHead), and
-            # sampling runs on rank 0 anyway
-            if self.rank == 0:
-                self.sampler(logits, torch.ones(num_seqs, dtype=torch.float32, device="cuda"))
+            # TP 下每个 rank 只持有自己的词表分片,sampler 内部 all_gather 合并
+            # 候选,所以每个 rank 都要参与(峰值里要算上这段 scratch)
+            self.sampler(logits, torch.ones(num_seqs, dtype=torch.float32, device="cuda"))
         finally:
             reset_context()
 
@@ -179,9 +202,8 @@ class ModelRunner:
             input_ids = torch.zeros(bs, dtype=torch.int64, device="cuda")
             positions = torch.zeros(bs, dtype=torch.int64, device="cuda")
             logits = self.model.compute_logits(self.model(input_ids, positions))
-            # as in warmup_model: non-zero ranks have no logits, sampling is rank-0 only
-            if self.rank == 0:
-                self.sampler(logits, torch.ones(bs, dtype=torch.float32, device="cuda"))
+            # 同 warmup_model:sampler 是 vocab-parallel 的,每个 rank 都要调用
+            self.sampler(logits, torch.ones(bs, dtype=torch.float32, device="cuda"))
         finally:
             reset_context()
 
@@ -210,8 +232,11 @@ class ModelRunner:
             torch.cuda.synchronize()
             return torch.cuda.memory_stats()["allocated_bytes.all.peak"] - base
 
+        print(f"[dbg r{self.rank}] warmup start", flush=True)
         prefill_peak = measure(self.warmup_model)
+        print(f"[dbg r{self.rank}] warmup done", flush=True)
         decode_peak = measure(lambda: self._profile_decode(max_bs))
+        print(f"[dbg r{self.rank}] prof_decode done", flush=True)
         graph_pool = 0 if self.enforce_eager else decode_peak
         reserve = graph_pool + max(prefill_peak, decode_peak)
         if self.enable_log:
@@ -221,6 +246,22 @@ class ModelRunner:
                 reserve / 2**30, prefill_peak / 2**30,
                 decode_peak / 2**30, max_bs, graph_pool / 2**30)
         return reserve
+
+    def _build_sampler(self) -> Sampler:
+        """按输出头的词表切分配置 sampler;TP=1 时就是普通全词表采样。
+
+        ``ParallelLMHead`` 只返回本 rank 的词表分片,采样器需要知道分片起点和整张
+        词表宽度(Gumbel 噪声按全局列号算,结果与单卡逐位一致)。
+        """
+        head = getattr(self.model, "lm_head", None)
+        if (self.world_size > 1 and head is not None
+                and hasattr(head, "vocab_start_idx")
+                and hasattr(head, "num_embeddings")):
+            return Sampler(
+                tp_size=self.world_size,
+                vocab_start=head.vocab_start_idx,
+                total_vocab_size=head.num_embeddings)
+        return Sampler()
 
     def prepare_sample(self, seqs: list[Sequence]):
         temperatures = [seq.temperature for seq in seqs]
@@ -252,7 +293,8 @@ class ModelRunner:
             graph_vars["context_lens"][:bs] = context.context_lens
             graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
             if graph_vars["linear_slot_ids"] is not None:
-                graph_vars["linear_slot_ids"].fill_(self.cache.linear_padding_slot)
+                # padding 行按组填各自的预留块;真实行随后覆盖。
+                graph_vars["linear_slot_ids"].copy_(self.padding_slot_row)
                 graph_vars["linear_slot_ids"][:bs] = context.linear_slot_ids
             if self.graph_captures_head:
                 # lm_head + sampling live in the graph: temperatures go to a
@@ -267,21 +309,25 @@ class ModelRunner:
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
         try:
             mm_kwargs = self.mm_assembler.prepare(seqs) if is_prefill else {}
-            temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
+            # TP>1 时 sampler 也要在每个 rank 上跑(本地取候选 + all_gather 合并)
+            temperatures = self.prepare_sample(seqs)
             logits = self.run_model(input_ids, positions, is_prefill, mm_kwargs, temperatures)
         finally:
             self.mm_assembler.release_pins()
         if self.cache is not None:
             self.cache.record_linear_states(seqs)
-        # ``logits is None`` alone does not mean the graph sampled: with TP > 1
-        # only rank 0 holds logits (ParallelLMHead gathers to rank 0), so the
-        # other ranks always return None. Only the head-in-graph capture (TP=1,
-        # graphs enabled) yields tokens without going through compute_logits.
+        # ``logits is None`` 只出现在 head 被捕获进 CUDA graph 的路径:此时图内已经
+        # 采完样,tokens 在静态 buffer 里。其余情况每个 rank 都持有自己的词表分片
+        # logits,并在本地参与采样。
         if logits is None and self.graph_captures_head:
             bs = input_ids.size(0)
-            token_ids = self.graph_vars["sampled_tokens"][:bs].tolist()
+            # 只有 rank 0 需要 tolist(一次 D2H 同步);其余 rank 直接进入下一步,
+            # 由 shm event 与 rank 0 对齐。
+            token_ids = (self.graph_vars["sampled_tokens"][:bs].tolist()
+                         if self.rank == 0 else None)
         else:
-            token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+            tokens = self.sampler(logits, temperatures)
+            token_ids = tokens.tolist() if self.rank == 0 else None
         reset_context()
         return token_ids
 
@@ -299,12 +345,16 @@ class ModelRunner:
         outputs = torch.zeros(max_bs, text_config.hidden_size)
         temperatures = torch.ones(max_bs, dtype=torch.float32)
         sampled_tokens = torch.zeros(max_bs, dtype=torch.int64)
-        # With TP>1 the dist.gather in ParallelLMHead can hang when captured, so
-        # keep lm_head + sampling eager
-        self.graph_captures_head = self.world_size == 1
-        linear_slot_ids = (None if self.cache.linear_padding_slot is None else
-                           torch.full((max_bs, self.cache.num_state_groups),
-                                      self.cache.linear_padding_slot, dtype=torch.int64))
+        # vocab-parallel 采样后 head 只剩一次 [rows, TP] 的候选 all_gather(NCCL
+        # 采集进图是引擎已有的能力),head + 采样整体进图:decode 每步只有一次
+        # graph replay,不再有 eager 的通信调用(和图的 NCCL 流混用会偶发毫秒级停顿)。
+        self.graph_captures_head = True
+        padding_slots = self.cache.linear_padding_slots
+        linear_slot_ids = (None if padding_slots is None else
+                           torch.tensor(padding_slots, dtype=torch.int64)
+                           .unsqueeze(0).expand(max_bs, -1).contiguous())
+        self.padding_slot_row = (None if padding_slots is None else
+                                 torch.tensor(padding_slots, dtype=torch.int64))
         self.graph_bs = [bs for bs in (1, 2, 4, 8) if bs <= max_bs]
         self.graph_bs += list(range(16, max_bs + 1, 16))
         if self.graph_bs[-1] != max_bs:
@@ -385,6 +435,7 @@ class ModelRunner:
                 logger.warning("mm cache disabled: enable_mm_cache is on but %s", reason)
 
         self.cache = CachePool(self.model, self.config, self.world_size)
+        print(f"[dbg r{self.rank}] cache created", flush=True)
 
         # 1) optimistic plan without an activation reserve; real capacity never
         #    exceeds it, so it caps the batch size used for profiling
@@ -392,10 +443,13 @@ class ModelRunner:
         probe_bs = min(self.config.max_num_seqs, 512, self.cache.max_concurrent())
 
         # 2) temporary pool just big enough for the prefill profiling pass, since
-        #    prefill slot_mapping must land inside the pool
+        #    prefill slot_mapping must land inside the pool. The probe forwards
+        #    also address one padding block per state group, so reserve those.
         seq_len, num_seqs = self.profile_prefill_shape()
-        profile_blocks = (seq_len * num_seqs + self.cache.block_size - 1) // self.cache.block_size + 2
+        profile_blocks = ((seq_len * num_seqs + self.cache.block_size - 1) // self.cache.block_size
+                          + self.cache.num_state_groups)
         self.cache.allocate(num_blocks=profile_blocks)
+        print(f"[dbg r{self.rank}] temp pool allocated ({profile_blocks} blocks)", flush=True)
 
         # 3) measure the peak, then build the real pool (allocate frees the temp one)
         reserve = self.profile_activation_peak(probe_bs)
@@ -463,7 +517,9 @@ class ModelRunner:
                 else:
                     slot_end = seq.block_table[i] * self.block_size + end - i * self.block_size
                 slot_mapping.extend(range(slot_start, slot_end))
-        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
+        if (cu_seqlens_k[-1] > cu_seqlens_q[-1]     # prefix cache
+                or getattr(self.model, "needs_prefill_block_table", False)):
+            # QSA 层即使没有 prefix cache 也要用 block table 寻址压缩缓存
             block_tables = self.prepare_block_tables(seqs)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         if has_mm:
@@ -483,6 +539,7 @@ class ModelRunner:
         # into the new block, then decode in place on it
         self.cache.copy_linear_states(seqs)
         self.cache.check_linear_states(seqs)
+        input_ids_host = [seq.last_token for seq in seqs]
         input_ids = []
         positions = []
         slot_mapping = []
@@ -500,6 +557,9 @@ class ModelRunner:
         linear_slot_ids = self.cache.prepare_linear_slot_ids(seqs)
         set_context(False, slot_mapping=slot_mapping, context_lens=context_lens,
                     block_tables=block_tables, linear_slot_ids=linear_slot_ids)
+        if self.prepare_ple_step is not None:
+            # 码表在 CPU 上的模型:图外的 host 查表,结果写进静态 buffer
+            self.prepare_ple_step(input_ids_host, len(seqs))
         return input_ids, positions
 
     def prepare_block_tables(self, seqs: list[Sequence]):

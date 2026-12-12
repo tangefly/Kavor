@@ -47,11 +47,16 @@ class BlockManager:
         self.has_linear_attention = has_linear_attention
         self.num_state_groups = num_state_groups if has_linear_attention else 0
         self.enable_prefix_cache = not disable_cache
-        self.padding_block_id = num_blocks - 1 if has_linear_attention else None
-        free_end = num_blocks - 1 if has_linear_attention else num_blocks
+        # 每个状态组独占一个 padding 块。各组若共用同一块,同一个 pool 里不同组的
+        # 状态区域就会互相覆盖:profiling / CUDA graph 的补齐行会读到别的组写下的
+        # 字节(PLE 读到 GDN 的 fp32 状态),产生 NaN 和越界专家号。
+        self.padding_block_ids = (
+            list(range(num_blocks - self.num_state_groups, num_blocks))
+            if self.num_state_groups else [])
+        free_end = num_blocks - self.num_state_groups
         assert free_end > 0, (
-            f"页池只有 {num_blocks} 块,不够给线性注意力留一个占位块:"
-            "调大 gpu_memory_utilization 或减小 max_model_len")
+            f"页池只有 {num_blocks} 块,不够给 {self.num_state_groups} 个线性状态组"
+            "各留一个占位块:调大 gpu_memory_utilization 或减小 max_model_len")
         self.free_block_ids: deque[int] = deque(range(free_end))
         self.used_block_ids: set[int] = set()
         # prefix cache 命中统计:每个请求开始 prefill 时累计一次

@@ -118,6 +118,7 @@ curl http://localhost:8000/v1/chat/completions \
 | `--gpu-memory-utilization` | 0.9 | 可用于 KV cache 的显存比例 |
 | `--disable-cache` | 关 | 完全关闭缓存:不做跨请求的 prefix cache 复用(每个请求都从头 prefill),`--enable-mm-cache` 也会被忽略 |
 | `--enforce-eager` | 关 | 关闭 CUDA Graph，全部走 eager 执行 |
+| `--trust-remote-code` | 开 | 加载 config/tokenizer/processor 时允许执行模型目录里的自定义代码;用 `--no-trust-remote-code` 关闭 |
 | `--temperature` | 0.0 | 服务端默认采样温度，0 表示 greedy |
 
 ### Python API 调用

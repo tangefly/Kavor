@@ -38,8 +38,9 @@ class Config:
     kvcache_block_size: int = 256
     num_kvcache_blocks: int = -1
     # 由 ModelRunner 装完模型后按模型能力置位:如果全注意力层表达不成"分页 KV +
-    # causal kernel"(例如 Qwen4 的 QSA 选块),就不建页池、不做 chunked prefill,
-    # 每个 step 把整段序列重算一遍(模型侧声明 requires_kv_cache = False)。
+    # causal kernel",就不建页池、不做 chunked prefill,每个 step 把整段序列重算
+    # 一遍(模型侧声明 requires_kv_cache = False)。Qwen4 的 QSA 现在走分页 KV +
+    # FlashInfer 稀疏 kernel,不再使用这条路径。
     disable_kv_cache: bool = False
 
     # Linear attention state cache.
@@ -55,8 +56,9 @@ class Config:
     enforce_eager: bool = False
     profile: bool = False
 
-    # Model loading.
-    trust_remote_code: bool = False
+    # Model loading. 默认允许模型目录里的自定义 config / tokenizer 代码;
+    # 只加载可信来源的本地模型,--no-trust-remote-code 可以关掉。
+    trust_remote_code: bool = True
 
     def __post_init__(self):
         if not os.path.isdir(self.model):
@@ -71,7 +73,8 @@ class Config:
             # 全局关缓存:prefix cache 由 BlockManager 按此开关关闭,这里顺带
             # 关掉多模态 embedding 缓存,避免"关缓存"的语义只覆盖一半
             self.enable_mm_cache = False
-        self.hf_config = AutoConfig.from_pretrained(self.model)
+        self.hf_config = AutoConfig.from_pretrained(
+            self.model, trust_remote_code=self.trust_remote_code)
         
         if getattr(self.hf_config, "vision_config", None):
             self.text_config = self.hf_config.text_config

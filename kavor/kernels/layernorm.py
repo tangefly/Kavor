@@ -85,13 +85,15 @@ def _rmsnorm_gated_kernel(
     stride_o_t,
     stride_o_h,
     eps,
+    ACTIVATION: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Qwen3_5RMSNormGated: out = orig_dtype( orig(norm(x)) · w) · silu_f32(gate) )。
+    """Qwen3_5/Qwen4RMSNormGated: out = orig_dtype( orig(norm(x)) · w) · act_f32(gate)。
 
+    ``ACTIVATION``: 0 = silu(Qwen3.5),1 = sigmoid(Qwen4 的 ``output_gate_type``)。
     复刻 eager 的混合精度路径:norm 在 fp32 → cast 回原 dtype;与 w 的乘积
     先舍入回原 dtype(torch 对 bf16 逐元素乘以 fp32 opmath 计算后落回 bf16),
-    再乘 fp32 silu(gate),最后 cast 一次。逐 (token, head) 一格。
+    再乘 fp32 act(gate),最后 cast 一次。逐 (token, head) 一格。
     """
     t = tl.program_id(0)
     h = tl.program_id(1)
@@ -106,7 +108,10 @@ def _rmsnorm_gated_kernel(
     y = (xn.to(tl.float32) * w.to(tl.float32)).to(x_ptr.dtype.element_ty).to(tl.float32)
     g = tl.load(gate_ptr + t * stride_g_t + h * stride_g_h + cols,
                 mask=mask, other=0.0).to(tl.float32)
-    g = g * tl.sigmoid(g)
+    if ACTIVATION == 0:
+        g = g * tl.sigmoid(g)
+    else:
+        g = tl.sigmoid(g)
     tl.store(out_ptr + t * stride_o_t + h * stride_o_h + cols,
              (y * g).to(out_ptr.dtype.element_ty), mask=mask)
 
@@ -174,6 +179,35 @@ def _add_rmsnorm_gemma_kernel(
              y.to(out_ptr.dtype.element_ty), mask=mask)
 
 
+@triton.jit
+def _rmsnorm_gemma_grouped_kernel(
+    x_ptr,
+    out_ptr,
+    w_ptr,
+    n_cols,
+    stride_x_t,
+    stride_o_t,
+    eps,
+    BLOCK: tl.constexpr,
+):
+    """Gemma 式分组 RMSNorm:每 (token, group) 一格,fp32 全程、末尾一次 cast。
+
+    ``n_cols`` 是组宽;``weight`` 是整行宽度,所以按 ``g * n_cols`` 偏移取。
+    """
+    t = tl.program_id(0)
+    g = tl.program_id(1)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < n_cols
+    p = t * stride_x_t + g * n_cols + cols
+    x = tl.load(x_ptr + p, mask=mask, other=0.0).to(tl.float32)
+    var = tl.sum(x * x, axis=0) / n_cols
+    rstd = tl.math.rsqrt(var + eps)
+    w = tl.load(w_ptr + g * n_cols + cols, mask=mask, other=0.0).to(tl.float32)
+    y = x * rstd * (1.0 + w)
+    tl.store(out_ptr + t * stride_o_t + g * n_cols + cols,
+             y.to(out_ptr.dtype.element_ty), mask=mask)
+
+
 # 单 kernel 单 block 能装下的最大列数;更大的 hidden(当前模型族没有)退回 eager
 _MAX_FUSED_COLS = 8192
 
@@ -207,6 +241,33 @@ def rmsnorm_gemma(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Te
     return out
 
 
+def rmsnorm_gemma_grouped(
+    x: torch.Tensor, weight: torch.Tensor, eps: float, group_size: int,
+) -> torch.Tensor:
+    """Gemma 式 (1+w) RMSNorm,最后一维按 ``group_size`` 分组各自归一化。
+
+    hyper-connection 的 4 条残差流、PLE 的 key/query/conv norm 都用它:一条
+    ``[T, groups * group_size]`` 的行里每 ``group_size`` 列独立求 RMS,但乘的是
+    整行的 ``1+w``(和 eager 的分组实现一致)。非 CUDA/不连续/超宽时退回 eager。
+    """
+    n_cols = x.shape[-1]
+    if (n_cols % group_size or group_size > _MAX_FUSED_COLS
+            or x.stride(-1) != 1 or not x.is_cuda):
+        xf = x.float().reshape(*x.shape[:-1], n_cols // group_size, group_size)
+        var = xf.pow(2).mean(dim=-1, keepdim=True)
+        out = xf * torch.rsqrt(var + eps)
+        out = out.reshape(*x.shape) * (1.0 + weight.float())
+        return out.type_as(x)
+    n_groups = n_cols // group_size
+    flat = x.reshape(-1, n_cols)
+    out = torch.empty_like(flat)
+    BLOCK = max(triton.next_power_of_2(group_size), 16)
+    _rmsnorm_gemma_grouped_kernel[(flat.shape[0], n_groups)](
+        flat, out, weight, group_size, flat.stride(0), out.stride(0), eps,
+        BLOCK=BLOCK, num_warps=_num_warps(BLOCK))
+    return out.view_as(x)
+
+
 def rmsnorm_gemma_add(
     x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -233,29 +294,37 @@ def rmsnorm_gemma_add(
 
 
 class RMSNormGated(nn.Module):
-    """norm + silu(gate) 单 kernel(Qwen3_5 线性注意力的 output norm)。
+    """norm + act(gate) 单 kernel(线性注意力的 output norm)。
 
-    数值路径复刻 Qwen3_5RMSNormGated eager(见 _rmsnorm_gated_kernel docstring)。
-    x/gate 形状相同,支持 [T, D] 与 [T, H, D]。
+    ``activation`` 支持 ``"silu"``(Qwen3.5)和 ``"sigmoid"``(Qwen4 的
+    ``output_gate_type``);数值路径复刻对应 eager(见
+    ``_rmsnorm_gated_kernel`` docstring)。x/gate 形状相同,支持 [T, D] 与 [T, H, D]。
     """
 
-    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+    def __init__(self, hidden_size: int, eps: float = 1e-6,
+                 activation: str = "silu") -> None:
         super().__init__()
+        if activation not in ("silu", "sigmoid"):
+            raise ValueError(f"未知的 gate activation={activation!r}")
         self.eps = eps
+        self.activation = activation
         self.weight = nn.Parameter(torch.ones(hidden_size))
+
+    def act(self, gate: torch.Tensor) -> torch.Tensor:
+        return F.silu(gate) if self.activation == "silu" else torch.sigmoid(gate)
 
     def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         n_cols = x.shape[-1]
         if x.dim() != gate.dim():
             x = x.reshape(*gate.shape)
         if (n_cols > _MAX_FUSED_COLS or x.stride(-1) != 1 or gate.stride(-1) != 1
-                or x.shape != gate.shape):
+                or x.shape != gate.shape or not x.is_cuda):
             input_dtype = x.dtype
             h = x.float()
             var = h.pow(2).mean(dim=-1, keepdim=True)
             h = h * torch.rsqrt(var + self.eps)
             h = self.weight * h.to(input_dtype)
-            return (h * F.silu(gate.float())).to(input_dtype)
+            return (h * self.act(gate.float())).to(input_dtype)
         out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
         if x.dim() == 3:
             tokens, heads = x.shape[0], x.shape[1]
@@ -268,7 +337,8 @@ class RMSNormGated(nn.Module):
         _rmsnorm_gated_kernel[(tokens, heads)](
             x, gate, out, self.weight, n_cols,
             sx_t, sx_h, sg_t, sg_h, out.stride(0), out.stride(-2),
-            self.eps, BLOCK=BLOCK, num_warps=_num_warps(BLOCK))
+            self.eps, ACTIVATION=1 if self.activation == "sigmoid" else 0,
+            BLOCK=BLOCK, num_warps=_num_warps(BLOCK))
         return out
 
 

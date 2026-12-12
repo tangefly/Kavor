@@ -128,6 +128,91 @@ def test_sampler_reproducible_for_same_seed():
     assert torch.equal(a, b)
 
 
+def _shard_candidates(logits, temps, seed, col_start, total_vocab):
+    """一个 rank 的 (value, 全局列号) 候选,即 Sampler 的 partial + reduce 两阶段。"""
+    import triton
+
+    from kavor.kernels.sampler import (
+        _CHUNK, _sample_partial_kernel, _sample_reduce_kernel)
+
+    rows, local_vocab = logits.shape
+    num_chunks = (local_vocab + _CHUNK - 1) // _CHUNK
+    vals = torch.empty((rows, num_chunks), dtype=torch.float32, device=logits.device)
+    idxs = torch.empty((rows, num_chunks), dtype=torch.int32, device=logits.device)
+    _sample_partial_kernel[(rows, num_chunks)](
+        logits, temps, seed, vals, idxs,
+        local_vocab, num_chunks, col_start, total_vocab,
+        CHUNK=_CHUNK, num_warps=4)
+    best_val = torch.empty(rows, dtype=torch.float32, device=logits.device)
+    best_idx = torch.empty(rows, dtype=torch.int32, device=logits.device)
+    _sample_reduce_kernel[(rows,)](
+        vals, idxs, best_idx, best_val, num_chunks,
+        BLOCK_R=triton.next_power_of_2(num_chunks), num_warps=1)
+    return best_val, best_idx
+
+
+def _merge_candidates(cands, rows):
+    """模拟 all_gather + 第三阶段 reduce:rank 按列号顺序拼接。"""
+    import triton
+
+    from kavor.kernels.sampler import _sample_tp_reduce_kernel
+
+    all_val = torch.stack([c[0] for c in cands], 0).reshape(-1)
+    all_idx = torch.stack([c[1] for c in cands], 0).reshape(-1)
+    out = torch.empty(rows, dtype=torch.int64, device=all_val.device)
+    _sample_tp_reduce_kernel[(rows,)](
+        all_val, all_idx, out, rows,
+        TP=len(cands), BLOCK_TP=triton.next_power_of_2(len(cands)), num_warps=1)
+    return out
+
+
+def test_sampler_vocab_shards_match_full_vocab():
+    """TP 分片采样必须和不分片逐位一致(Gumbel 噪声按全局列号算,平局取最小下标)。"""
+    torch.manual_seed(0)
+    cases = [
+        (32, 8192, 2, "mixed"),
+        (32, 8192, 4, "mixed"),
+        (64, 248320, 2, "mixed"),
+        (16, 8192, 8, 0.0),
+        (200, 248320, 4, 0.0),
+    ]
+    for rows, vocab, tp, temp in cases:
+        logits = (torch.randn(rows, vocab, dtype=torch.float32, device=DEV)
+                  * 3).to(torch.bfloat16)
+        if temp == "mixed":
+            temps = torch.rand(rows, device=DEV) * 1.5
+            temps[::7] = 0.0
+        else:
+            temps = torch.full((rows,), temp, device=DEV)
+
+        sampler = Sampler()
+        sampler.seed.zero_()
+        ref = sampler(logits, temps).clone()
+
+        width = vocab // tp
+        seed = torch.ones((), dtype=torch.int32, device=DEV)  # Sampler 首调用后 seed=1
+        cands = [
+            _shard_candidates(logits[:, r * width:(r + 1) * width].contiguous(),
+                              temps, seed, r * width, vocab)
+            for r in range(tp)
+        ]
+        got = _merge_candidates(cands, rows)
+        assert torch.equal(ref, got), f"rows={rows} vocab={vocab} tp={tp} temp={temp}"
+
+    # 反例:分片起点传错时必须改变结果,否则上面的对拍没有意义
+    logits = (torch.randn(64, 4096, dtype=torch.float32, device=DEV) * 3).to(torch.bfloat16)
+    temps = torch.rand(64, device=DEV) * 1.5
+    sampler = Sampler()
+    sampler.seed.zero_()
+    ref = sampler(logits, temps).clone()
+    seed = torch.ones((), dtype=torch.int32, device=DEV)
+    cands = [
+        _shard_candidates(logits[:, :2048].contiguous(), temps, seed, 0, 4096),
+        _shard_candidates(logits[:, 2048:].contiguous(), temps, seed, 0, 4096),
+    ]
+    assert not torch.equal(_merge_candidates(cands, 64), ref)
+
+
 # ---------------------------------------------------------------------------
 # GDN decode: 状态池原地更新 kernel vs 旧路径(gather -> fla kernel -> scatter)
 #

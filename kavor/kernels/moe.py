@@ -68,7 +68,7 @@ def moe_align_block_size_torch(topk_ids, num_experts, block_m):
     num_slots = num_tokens * top_k
     device = topk_ids.device
 
-    flat = topk_ids.reshape(-1).to(torch.int64)
+    flat = topk_ids.reshape(-1).clamp(0, num_experts - 1).to(torch.int64)
     # Stable sort keeps slot order within each expert (reproducible for diffing).
     sorted_experts, order = torch.sort(flat, stable=True)
     # Do not use torch.bincount: its output length depends on max(element) and
@@ -143,6 +143,12 @@ def moe_topk_norm_kernel(tmp_ptr, weights_ptr, TOP_K: tl.constexpr):
 def moe_topk_router(logits: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Routing weights (bf16) and expert ids (int32) from (T, E) logits."""
     num_tokens, num_experts = logits.shape
+    # Non-finite logits (e.g. a padding row reading a stale state) make every
+    # comparison below false, so the kernel would emit ``num_experts`` as the
+    # expert id. Clamp them to a finite floor first: the router then picks a
+    # real expert (the lowest index on an all-invalid row) instead of handing
+    # an out-of-range id to the alignment kernels.
+    logits = torch.nan_to_num(logits, nan=-1e30, posinf=-1e30, neginf=-1e30)
     if not (HAS_TRITON and logits.is_cuda):
         probs = torch.softmax(logits.float(), dim=-1)
         values, ids = torch.topk(probs, top_k, dim=-1)
@@ -243,7 +249,7 @@ def moe_align_block_size_triton(topk_ids, num_experts, block_m):
     num_blocks = aligned_num_blocks(num_slots, num_experts, block_m)
     grid = ((num_slots + 1023) // 1024,)
 
-    flat = topk_ids.reshape(-1).to(torch.int32)
+    flat = topk_ids.reshape(-1).clamp(0, num_experts - 1).to(torch.int32)
     counts = torch.zeros(num_experts, dtype=torch.int32, device=device)
     pos = torch.empty(num_slots, dtype=torch.int32, device=device)
     moe_rank_kernel[grid](flat, counts, pos, num_slots, BLOCK=1024)
@@ -506,7 +512,8 @@ def moe_forward_triton(
         local_inter, hidden_size, has_scale)
     down_block_n, down_block_k = pick_block_sizes(
         local_inter, hidden_size, has_scale)
-    # 4 warps suits the small/narrow tiles; larger prefill blocks use 8.
+    # gate/up 只开 4 warps:实测 16k prefill(BLOCK_M=64)改 8 warps 反而慢 ~5%
+    # (N 方向只有 32 宽,多出来的 warp 吃不满 tile)。down 的 N 是 128,宽 tile 用 8。
     num_warps = 4 if block_m <= 16 else 8
 
     act = torch.empty(

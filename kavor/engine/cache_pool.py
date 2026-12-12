@@ -23,6 +23,7 @@ class CacheLayout:
     dtype_size: int
     num_state_groups: int                           # number of state block groups for linear layers
     max_state_bytes: int                            # bytes used by the heaviest linear state
+    extra_bytes: int = 0                            # per-block bytes for module-owned side caches (QSA)
 
 
 class CachePool:
@@ -62,9 +63,19 @@ class CachePool:
         num_pools = len(attn_slots)
         num_state_groups = ((len(linear_modules) + num_pools - 1) // num_pools
                             if linear_modules else 0)
-        num_blocks = (self._probe_num_blocks(num_pools, page_bytes, reserve)
+        # Side caches that follow the KV block lifecycle but live in their own
+        # tensors (Qwen4's paged compressed index keys). They are budgeted per
+        # block here so ``_probe_num_blocks`` keeps the pool honest.
+        extra_modules = self._collect_extra_cache_modules()
+        extra_bytes = sum(m.extra_cache_bytes(block_size) for m in extra_modules)
+        num_blocks = (self._probe_num_blocks(num_pools, page_bytes, reserve, extra_bytes)
                       if num_blocks is None
                       else self._all_reduce_int(num_blocks, dist.ReduceOp.MIN))
+        if num_state_groups:
+            assert num_blocks > num_state_groups, (
+                f"Page pool has only {num_blocks} blocks but needs "
+                f"{num_state_groups} reserved padding blocks plus at least one "
+                "for requests; raise gpu_memory_utilization or lower max_model_len")
 
         self.layout = CacheLayout(
             attn_slots=attn_slots,
@@ -79,6 +90,7 @@ class CachePool:
             dtype_size=dtype_size,
             num_state_groups=num_state_groups,
             max_state_bytes=max_state_bytes,
+            extra_bytes=extra_bytes,
         )
         return self.layout
 
@@ -90,6 +102,8 @@ class CachePool:
 
         self._bind_attention_pages(layout)
         self._bind_linear_state_pages(layout)
+        for module in self._collect_extra_cache_modules():
+            module.bind_extra_cache(layout)
         self._init_linear_state(layout)
         return layout
 
@@ -100,9 +114,11 @@ class CachePool:
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
                 module.k_cache = [torch.empty(0, device="cuda") for _ in module.k_cache]
                 module.v_cache = [torch.empty(0, device="cuda") for _ in module.v_cache]
-            if hasattr(module, "conv_pool") and hasattr(module, "recurrent_pool"):
-                module.conv_pool = torch.empty(0, device="cuda")
-                module.recurrent_pool = torch.empty(0, device="cuda")
+            if hasattr(module, "state_shapes"):
+                for name in self._state_attr_names(module):
+                    setattr(module, name, torch.empty(0, device="cuda"))
+            if hasattr(module, "release_extra_cache"):
+                module.release_extra_cache()
         self.pools = None
         self.layout = None
         self.linear_state_len = []
@@ -113,7 +129,8 @@ class CachePool:
         
         layout = self.layout
         assert layout is not None, "page pool has not been planned yet"
-        usable = layout.num_blocks - (1 if layout.linear_modules else 0)   # last block: CUDA graph padding
+        # 每组线性状态各占一个 padding 块,不能分给请求。
+        usable = layout.num_blocks - layout.num_state_groups
         return max(1, usable // resident_blocks_per_seq(1, layout.num_state_groups))
 
     @property
@@ -137,9 +154,16 @@ class CachePool:
         return bool(self.layout.linear_modules)
 
     @property
-    def linear_padding_slot(self) -> int | None:
-        """Padding row for CUDA graphs (the last row of the pool); None without linear layers."""
-        return self.num_blocks - 1 if self.has_linear_attention else None
+    def linear_padding_slots(self) -> list[int] | None:
+        """每个状态组一个 padding 块;None 表示模型没有线性注意力层。
+
+        不同组必须指向不同的块:同一个 pool 的同一页会被不同组的状态区域复用,
+        共用一块时 padding 行就会读到别的组写的字节。
+        """
+        if not self.has_linear_attention:
+            return None
+        start = self.num_blocks - self.num_state_groups
+        return list(range(start, self.num_blocks))
 
     def copy_blocks(self, src_ids: list[int], dst_ids: list[int]):
         """Whole-page D2D copy across all layer pools; currently only the linear
@@ -159,24 +183,25 @@ class CachePool:
         Like block_table, this is batch metadata: the model only uses it for indexing,
         with no dict lookups and no GPU->CPU sync.
         """
-        if self.linear_padding_slot is None:
+        if self.linear_padding_slots is None:
             return None
         rows = []
         for seq in seqs:
             ids = seq.state_block_ids
             if ids is None:
-                # Warmup builds fake sequences without the scheduler, so point them at the padding block
+                # Warmup builds fake sequences without the scheduler, so point them at the padding blocks
                 assert not seq.block_table, (
                     f"Sequence {seq.seq_id} is about to run without state blocks: "
                     "they are allocated during prefill scheduling")
-                rows.append([self.linear_padding_slot] * self.num_state_groups)
+                rows.append(list(self.linear_padding_slots))
                 continue
             assert len(ids) == self.num_state_groups, (
                 f"Sequence {seq.seq_id} has {len(ids)} state blocks, "
                 f"but the model needs {self.num_state_groups}")
-            assert all(0 <= i < self.linear_padding_slot for i in ids), (
-                f"State block ids out of range ({ids}): valid range is [0, {self.linear_padding_slot}); "
-                "the last block is reserved for CUDA graphs")
+            first_padding = self.num_blocks - self.num_state_groups
+            assert all(0 <= i < first_padding for i in ids), (
+                f"State block ids out of range ({ids}): valid range is [0, {first_padding}); "
+                f"the last {self.num_state_groups} blocks are reserved for CUDA graphs")
             assert len(set(ids)) == len(ids), (
                 f"Duplicate state blocks in one sequence ({ids}): "
                 "block groups sharing a page would overwrite each other")
@@ -210,7 +235,7 @@ class CachePool:
         Block ids come from BlockManager; reuse or misalignment fails loudly here instead of
         silently producing garbage.
         """
-        if self.linear_padding_slot is None:
+        if self.linear_padding_slots is None:
             return
         for seq in seqs:
             assert seq.state_block_ids is not None, (
@@ -227,7 +252,7 @@ class CachePool:
 
         Pure host-side bookkeeping: no GPU work and no synchronization.
         """
-        if self.linear_padding_slot is None:
+        if self.linear_padding_slots is None:
             return
         for seq in seqs:
             if seq.state_block_ids is None:
@@ -247,13 +272,31 @@ class CachePool:
         return tuple(reversed(strides))
 
     @staticmethod
-    def _linear_state_nbytes(module) -> int:
-        """Bytes a linear-attention layer's state page needs (conv_state first, recurrent_state after)."""
-        conv_shape, rec_shape = module.state_shapes
-        conv_dtype, rec_dtype = module.state_dtypes
-        conv_bytes = math.prod(conv_shape) * conv_dtype.itemsize
-        rec_offset = (conv_bytes + rec_dtype.itemsize - 1) // rec_dtype.itemsize
-        return rec_offset * rec_dtype.itemsize + math.prod(rec_shape) * rec_dtype.itemsize
+    def _state_attr_names(module) -> tuple[str, ...]:
+        """Names of a module's packed state buffers; defaults to the GDN conv/recurrent pair."""
+        return tuple(getattr(module, "state_attr_names", ("conv_pool", "recurrent_pool")))
+
+    @classmethod
+    def _state_regions(cls, module) -> tuple[list[tuple[str, tuple[int, ...], torch.dtype, int]], int]:
+        """``[(attr, shape, dtype, offset_bytes)]`` packed at the head of a state page."""
+        names = cls._state_attr_names(module)
+        assert len(names) == len(module.state_shapes) == len(module.state_dtypes), (
+            f"{type(module).__name__}: state_attr_names ({names}) must match state_shapes")
+        regions = []
+        offset = 0
+        for name, shape, dtype in zip(names, module.state_shapes, module.state_dtypes):
+            offset = (offset + dtype.itemsize - 1) // dtype.itemsize * dtype.itemsize
+            regions.append((name, tuple(shape), dtype, offset))
+            offset += math.prod(shape) * dtype.itemsize
+        return regions, offset
+
+    @classmethod
+    def _linear_state_nbytes(cls, module) -> int:
+        """Bytes a linear-attention layer's state page needs (regions packed in order)."""
+        return cls._state_regions(module)[1]
+
+    def _collect_extra_cache_modules(self) -> list[torch.nn.Module]:
+        return [m for m in self.model.modules() if hasattr(m, "extra_cache_bytes")]
 
     def _all_reduce_int(self, value: int, op) -> int:
         """All ranks must agree on block_size/num_blocks, otherwise the block tables will not line up."""
@@ -288,7 +331,8 @@ class CachePool:
         block_size = max(block_size, ((need + 255) // 256) * 256)
         return self._all_reduce_int(block_size, dist.ReduceOp.MAX)
 
-    def _probe_num_blocks(self, num_pools: int, page_bytes: int, reserve: int = 0) -> int:
+    def _probe_num_blocks(self, num_pools: int, page_bytes: int, reserve: int = 0,
+                          extra_bytes: int = 0) -> int:
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()      # peak == current from here on
@@ -296,11 +340,11 @@ class CachePool:
         used = total - free                       # weights + CUDA context/NCCL, i.e. not page pool
         budget = int(total * self.config.gpu_memory_utilization - used) - reserve
         num_blocks = self._all_reduce_int(
-            budget // (num_pools * page_bytes), dist.ReduceOp.MIN)
+            budget // (num_pools * page_bytes + extra_bytes), dist.ReduceOp.MIN)
         assert num_blocks >= 2, (
             f"Page pool fits only {num_blocks} blocks, below the minimum of 2 "
-            f"(1 for requests, 1 reserved for CUDA graph padding). The activation "
-            f"reserve is {reserve / 2**20:.0f} MB and the memory budget "
+            "(at least 1 for requests plus one padding block per linear state group). "
+            f"The activation reserve is {reserve / 2**20:.0f} MB and the memory budget "
             f"(total * gpu_memory_utilization - used) is "
             f"{(total * self.config.gpu_memory_utilization - used) / 2**30:.2f} GiB; "
             "lower --max-num-seqs / --max-model-len / --gpu-memory-utilization")
@@ -328,33 +372,29 @@ class CachePool:
             self._bind_state_page(module, self.pools[j % layout.num_pools], layout)
 
     def _bind_state_page(self, module, pool: torch.Tensor, layout: CacheLayout):
-        conv_shape, rec_shape = module.state_shapes
-        conv_dtype, rec_dtype = module.state_dtypes
-        conv_bytes = math.prod(conv_shape) * conv_dtype.itemsize
-        rec_offset = (conv_bytes + rec_dtype.itemsize - 1) // rec_dtype.itemsize
-        state_bytes = rec_offset * rec_dtype.itemsize + math.prod(rec_shape) * rec_dtype.itemsize
+        regions, state_bytes = self._state_regions(module)
         assert state_bytes <= layout.page_bytes, (
             f"Linear state ({state_bytes} B) does not fit in one page ({layout.page_bytes} B)")
-        assert (layout.page_bytes % conv_dtype.itemsize == 0
-                and layout.page_bytes % rec_dtype.itemsize == 0)
+        for _, _, dtype, _ in regions:
+            assert layout.page_bytes % dtype.itemsize == 0, (
+                f"page size {layout.page_bytes} is not a multiple of {dtype}")
 
-        conv_flat = pool.view(conv_dtype)
-        rec_flat = pool.view(rec_dtype)
-        module.conv_pool = conv_flat.as_strided(
-            (layout.num_blocks, *conv_shape),
-            (layout.page_bytes // conv_dtype.itemsize, *self._contiguous_strides(conv_shape)),
-            conv_flat.storage_offset())
-        module.recurrent_pool = rec_flat.as_strided(
-            (layout.num_blocks, *rec_shape),
-            (layout.page_bytes // rec_dtype.itemsize, *self._contiguous_strides(rec_shape)),
-            rec_flat.storage_offset() + rec_offset)
+        for name, shape, dtype, offset in regions:
+            assert offset % dtype.itemsize == 0
+            flat = pool.view(dtype)
+            view = flat.as_strided(
+                (layout.num_blocks, *shape),
+                (layout.page_bytes // dtype.itemsize, *self._contiguous_strides(shape)),
+                flat.storage_offset() + offset // dtype.itemsize,
+            )
+            setattr(module, name, view)
 
     def _init_linear_state(self, layout: CacheLayout):
-        """Initialize the state ledger; zero the padding block so CUDA graph padding rows are harmless."""
+        """Initialize the state ledger; zero every padding block so padding rows are harmless."""
         self.linear_state_len = [-1] * layout.num_blocks
         if not layout.linear_modules:
             return
-        self.pools[:, self.linear_padding_slot].zero_()
+        self.pools[:, self.linear_padding_slots] = 0
 
     def log_summary(self):
         layout = self.layout
@@ -373,4 +413,10 @@ class CachePool:
                 layout.max_state_bytes / 2**20, len(layout.linear_modules),
                 layout.num_state_groups, layout.num_pools,
                 (layout.page_bytes - layout.max_state_bytes) / 2**20,
+            )
+        if layout.extra_bytes:
+            logger.info(
+                "Module-owned side caches (QSA indexer): %.2f MB per block, %.2f GB total",
+                layout.extra_bytes / 2**20,
+                layout.extra_bytes * layout.num_blocks / 2**30,
             )

@@ -33,8 +33,9 @@ def add_server_args(parser: argparse.ArgumentParser):
              "原样复用时才有收益(非 thinking 模式、agent 回灌完整输出);"
              "think 模型剥掉历史推理内容时开了也命中不到")
     parser.add_argument(
-        "--trust-remote-code", action="store_true",
-        help="允许加载 tokenizer 时执行模型目录里的自定义代码。模型 config 由 Kavor 自己解析,不受此开关影响")
+        "--trust-remote-code", action=argparse.BooleanOptionalAction, default=True,
+        help="允许加载 config / tokenizer / processor 时执行模型目录里的自定义代码(默认开启);"
+             "只加载可信来源的模型,不信任时用 --no-trust-remote-code 关闭")
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument(
         "--mm-max-pixels", type=int, default=1280 * 28 * 28,

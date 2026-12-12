@@ -51,7 +51,7 @@ class KavorConfig:
 class AutoConfig:
 
     @classmethod
-    def from_pretrained(cls, model_dir: str, **kwargs):
+    def from_pretrained(cls, model_dir: str, trust_remote_code: bool = True, **kwargs):
         config_dict = read_model_config(model_dir)
         model_type = config_dict.get("model_type")
 
@@ -61,7 +61,8 @@ class AutoConfig:
 
         from transformers import AutoConfig as HFAutoConfig
         try:
-            return HFAutoConfig.from_pretrained(model_dir, trust_remote_code=False, **kwargs)
+            return HFAutoConfig.from_pretrained(
+                model_dir, trust_remote_code=trust_remote_code, **kwargs)
         except Exception as e:
             raise ValueError(
                 f"model_type {model_type!r} is neither registered in Kavor nor "

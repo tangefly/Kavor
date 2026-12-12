@@ -118,6 +118,7 @@ Common flags:
 | `--gpu-memory-utilization` | 0.9 | Fraction of GPU memory available for KV cache |
 | `--disable-cache` | off | Disable all caching: no cross-request prefix-cache reuse (every request prefills from scratch), and `--enable-mm-cache` is ignored |
 | `--enforce-eager` | off | Disable CUDA Graph and run in eager mode |
+| `--trust-remote-code` | on | Allow custom code in the model directory when loading config/tokenizer/processor; disable with `--no-trust-remote-code` |
 | `--temperature` | 0.0 | Server-side default sampling temperature; 0 means greedy |
 
 ### Call it from Python

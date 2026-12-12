@@ -25,6 +25,19 @@ from torch import nn
 
 from kavor.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from kavor.layers.linear import QKVParallelLinear, ReplicatedLinear, RowParallelLinear
+from kavor.kernels.attention.flash_attention_kvcache import store_kvcache
+from kavor.kernels.attention.qsa import (
+    QSAIndexerState,
+    apply_rotary_pos_emb,
+    sparse_attention,
+)
+from kavor.kernels.hyperconnection import (
+    hc_fused_mix,
+    hc_fused_supported,
+    hc_inject,
+    hc_mix_mean,
+)
+from kavor.kernels.layernorm import RMSNormGated, rmsnorm_gemma_grouped
 from kavor.models.configuration_auto import KavorConfig, register_config, resolve_dtype
 from kavor.models.qwen3_5 import (
     Qwen3_5GatedDeltaNet,
@@ -142,6 +155,9 @@ class Qwen4MoeTextRMSNorm(nn.Module):
         return out.flatten(-2) if self.group_size is not None else out
 
     def forward(self, x):
+        # 分组版走 Triton(Triton 的 grid 加一维,weight 按流偏移);其余退回 eager
+        if self.group_size is not None:
+            return rmsnorm_gemma_grouped(x, self.weight, self.eps, self.group_size)
         output = self._norm(x.float())
         # (x * w).to(float16) 而不是 x.to(float16) * w,和 Qwen 的参考实现一致
         output = output * (1.0 + self.weight.float())
@@ -151,35 +167,15 @@ class Qwen4MoeTextRMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.eps}"
 
 
-class Qwen4MoeTextRMSNormGated(nn.Module):
+class Qwen4MoeTextRMSNormGated(RMSNormGated):
     """GDN 的输出门控 norm:``norm(x) * act(gate)``。
 
-    Qwen4 的 ``output_gate_type`` 是 sigmoid(Qwen3.5 是 silu),所以不能直接用
-    ``kernels/layernorm.RMSNormGated`` 那个 silu 融合 kernel。
+    Qwen4 的 ``output_gate_type`` 是 sigmoid(Qwen3.5 是 silu);融合 kernel 现在
+    两种激活都支持,直接复用 ``kernels/layernorm.RMSNormGated``。
     """
 
     def __init__(self, hidden_size: int, eps: float = 1e-6, activation: str = "sigmoid") -> None:
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(hidden_size))
-        self.eps = eps
-        self.activation = activation
-
-    def act(self, gate: torch.Tensor) -> torch.Tensor:
-        if self.activation == "sigmoid":
-            return torch.sigmoid(gate)
-        if self.activation == "silu":
-            return F.silu(gate)
-        raise ValueError(f"未知的 output_gate_type={self.activation!r}")
-
-    def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        input_dtype = hidden_states.dtype
-        h = hidden_states.float()
-        h = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + self.eps)
-        h = self.weight * h.to(input_dtype)
-        return (h * self.act(gate.float())).to(input_dtype)
-
-    def extra_repr(self):
-        return f"{tuple(self.weight.shape)}, eps={self.eps}, act={self.activation}"
+        super().__init__(hidden_size, eps, activation=activation)
 
 
 class Qwen4MoeTextGatedDeltaNet(Qwen3_5GatedDeltaNet):
@@ -304,6 +300,45 @@ class NgramEmbeddingTable(nn.Module):
             dist.all_reduce(out)
         return out
 
+    def lookup_host(self, ids: torch.Tensor) -> torch.Tensor:
+        """``ids`` 在 CPU 上;(T, heads) → (T, heads, dim) bf16(只有本 rank 的行区间)。
+
+        CUDA graph 的 decode 前处理用:查表完全在 host 上做,不碰 GPU,也不做
+        all_reduce(调用方把各 rank 的分片搬上去后统一 reduce 一次),所以图里
+        不会出现任何 host 同步。
+        """
+        with torch.no_grad():
+            mask = None
+            if self.tp_size > 1:
+                mask = (ids >= self.vocab_start_index) & (ids < self.vocab_end_index)
+                ids = mask * (ids - self.vocab_start_index)
+            out = F.embedding(ids, self.weight).to(torch.bfloat16) * self.weight_scale
+            if mask is not None:
+                out = mask.unsqueeze(-1) * out
+            return out
+
+
+def ngram_ids_from_history(history: torch.Tensor, ngram_size: int, heads_per_ngram: int,
+                           multipliers: torch.Tensor, vocab_sizes: torch.Tensor,
+                           offsets: torch.Tensor) -> torch.Tensor:
+    """``history`` (T, ngram_size) → (T, ngram_heads) 的行号(整张 n-gram 表里的下标)。
+
+    GPU(prefill)和 CPU(decode 前处理)两条路径共用这一份算术,避免 device/host
+    两份实现漂移。所有参数都跟随 ``history`` 的 device/dtype。
+    """
+    blocks = []
+    for ngram in range(2, ngram_size + 1):
+        start_idx = (ngram - 2) * heads_per_ngram
+        end_idx = start_idx + heads_per_ngram
+        mixed_ids = history[:, 0] * multipliers[0]
+        for position in range(1, ngram):
+            mixed_ids = torch.bitwise_xor(
+                mixed_ids, history[:, position] * multipliers[position])
+        ngram_ids = torch.remainder(
+            mixed_ids.unsqueeze(-1), vocab_sizes[start_idx:end_idx].view(1, -1))
+        blocks.append(ngram_ids + offsets[start_idx:end_idx].view(1, -1))
+    return torch.cat(blocks, dim=-1)
+
 
 class Qwen4MoeTextNGramEmbedding(nn.Module):
     """把 token history 哈希成 n-gram id,再查表得到 ``ple_embed_dim`` 维特征。
@@ -319,6 +354,7 @@ class Qwen4MoeTextNGramEmbedding(nn.Module):
         self.context_len = self.ngram_size - 1
         self.heads_per_ngram = config.heads_per_ngram
         self.ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
+        self.embedding_dim = embedding_dim
         self.ple_layer_index = ple_layer_index
         self.unigram_vocab_size = config.vocab_size
         self.ngram_vocab_size_base = config.ngram_vocab_size_base
@@ -352,26 +388,41 @@ class Qwen4MoeTextNGramEmbedding(nn.Module):
         self.ngram_heads_offsets = nn.Parameter(
             torch.tensor(head_offsets, dtype=torch.long), requires_grad=False)
 
+        # decode 的 CUDA graph 前处理在 host 上算 n-gram id,这里留一份小的 CPU 副本
+        # (只有几 MB;真正大的 n-gram 码表本来就在 CPU 上)。权重加载完再取,
+        # 避免 checkpoint 里的值和构造时算出来的不一致。
+        self._host_params: tuple | None = None
+
+    def _host_tables(self):
+        if self._host_params is None:
+            self._host_params = (
+                self.layer_multipliers.detach().to("cpu", copy=True),
+                self.ngram_heads_vocab_sizes.detach().to("cpu", copy=True),
+                self.ngram_heads_offsets.detach().to("cpu", copy=True),
+            )
+        return self._host_params
+
     def forward(self, token_history: torch.Tensor) -> torch.Tensor:
         """``token_history``: ``(T, ngram_size)``,第 s 列是往前第 s 个 token。
 
         返回 ``(T, ple_embed_dim)``。
         """
-        blocks = []
-        for ngram in range(2, self.ngram_size + 1):
-            start_idx = (ngram - 2) * self.heads_per_ngram
-            end_idx = start_idx + self.heads_per_ngram
-            mixed_ids = token_history[:, 0] * self.layer_multipliers[0]
-            for position in range(1, ngram):
-                mixed_ids = torch.bitwise_xor(
-                    mixed_ids, token_history[:, position] * self.layer_multipliers[position])
-            head_vocab_sizes = self.ngram_heads_vocab_sizes[start_idx:end_idx]
-            head_offsets = self.ngram_heads_offsets[start_idx:end_idx]
-            ngram_ids = torch.remainder(mixed_ids.unsqueeze(-1), head_vocab_sizes.view(1, -1))
-            blocks.append(ngram_ids + head_offsets.view(1, -1))
-
-        ngram_ids = torch.cat(blocks, dim=-1)
+        ngram_ids = ngram_ids_from_history(
+            token_history, self.ngram_size, self.heads_per_ngram,
+            self.layer_multipliers, self.ngram_heads_vocab_sizes,
+            self.ngram_heads_offsets)
         return self.ngram_embedding(ngram_ids).flatten(-2)
+
+    def embed_host(self, token_history: torch.Tensor) -> torch.Tensor:
+        """host 版(参数/表都在 CPU):``(T, ngram_size)`` → ``(T, ple_embed_dim)`` bf16。
+
+        只含本 rank 的行分片;调用方负责 H2D 和跨 rank all_reduce。
+        """
+        multipliers, vocab_sizes, offsets = self._host_tables()
+        ngram_ids = ngram_ids_from_history(
+            token_history, self.ngram_size, self.heads_per_ngram,
+            multipliers, vocab_sizes, offsets)
+        return self.ngram_embedding.lookup_host(ngram_ids).flatten(-2)
 
 
 class Qwen4MoeTextPLELayer(nn.Module):
@@ -429,6 +480,68 @@ class Qwen4MoeTextPLELayer(nn.Module):
         self.state_group = 0
         self.register_buffer("conv_pool", torch.empty(0), persistent=False)
         self.register_buffer("recurrent_pool", torch.empty(0), persistent=False)
+
+        # CUDA graph 的 decode 路径:host 侧查表的结果写进这个静态 buffer,图里只读它。
+        # `_pinned_embed` 是 H2D 的暂存(必须 pinned,否则 copy_ 不是异步的)。
+        self._graph_embed: torch.Tensor | None = None
+        self._pinned_embed: torch.Tensor | None = None
+
+    # ---------------- CUDA graph 的 host 前处理 ----------------
+
+    def bind_graph_embed(self, buffer: torch.Tensor) -> None:
+        """绑定每步 PLE embedding 的静态 buffer(shape ``[max_bs, ple_embed_dim]``)。"""
+        assert buffer.dim() == 2 and buffer.shape[-1] == self.ple_embedding.embedding_dim
+        self._graph_embed = buffer
+
+    @staticmethod
+    def _decode_history(prev_row, current: int, eos: int) -> list[int]:
+        """单条序列 decode 的 history,和 :meth:`token_history` 的 eos 分段逐位一致。
+
+        ``prev_row`` 是 token ring 里的 ``context_len`` 个 id(可能不足,左侧补 eos)。
+        """
+        tokens = list(prev_row) + [current]
+        last = len(tokens) - 1
+        previous_eos = -1
+        for position in range(last):           # cummax 到当前位置的**前一位**
+            if tokens[position] == eos:
+                previous_eos = position
+        position_in_segment = last - (previous_eos + 1)
+        return [tokens[last - shift] if position_in_segment >= shift else eos
+                for shift in range(len(tokens))]
+
+    def prepare_step(self, input_ids_host: list[int], bs: int) -> None:
+        """graph 外的前处理:用 CPU 上的码表算好本步 PLE embedding。
+
+        只做一次小的 D2H(读 token ring)和一次 H2D;查表的随机读都在 host,
+        所以图里既没有 host 同步,也不会为 19 GiB 的码表挤占 KV cache。
+        """
+        embed = self._graph_embed
+        assert embed is not None, "prepare_step 之前要先 bind_graph_embed"
+        slot_ids = self._state_slot_ids()
+        assert slot_ids is not None, "PLE 需要线性状态块(linear_slot_ids),调度器没分配"
+
+        prev = self.recurrent_pool[slot_ids[:bs]].cpu().tolist()    # (bs, context_len)
+        eos = self.ple_embedding.eos_token_id
+        history = torch.tensor(
+            [self._decode_history(prev[row], input_ids_host[row], eos) for row in range(bs)],
+            dtype=torch.long, device="cpu")
+        emb = self.ple_embedding.embed_host(history)                # (bs, ple_embed_dim)
+        if self._pinned_embed is None or self._pinned_embed.shape[0] < bs:
+            self._pinned_embed = torch.empty(
+                (bs, emb.shape[-1]), dtype=emb.dtype, device="cpu", pin_memory=True)
+        self._pinned_embed[:bs].copy_(emb)
+        embed[:bs].copy_(self._pinned_embed[:bs], non_blocking=True)
+        if self.ple_embedding.ngram_embedding.tp_size > 1:
+            dist.all_reduce(embed[:bs])
+
+    def _advance_recurrent_state(self, slot_ids: torch.Tensor | None,
+                                 input_ids: torch.Tensor | None) -> None:
+        """图内推进 token ring:下一步的 host 前处理要读它(decode 不再走 token_history)。"""
+        if slot_ids is None or input_ids is None:
+            return
+        prev = self.recurrent_pool[slot_ids]                        # (T, context_len)
+        self.recurrent_pool[slot_ids] = torch.cat(
+            (prev[:, 1:], input_ids.reshape(-1, 1).to(prev.dtype)), dim=1)
 
     # ---------------- 状态 ----------------
 
@@ -509,6 +622,11 @@ class Qwen4MoeTextPLELayer(nn.Module):
     def short_conv(self, hidden_states: torch.Tensor,
                    slot_ids: torch.Tensor | None) -> torch.Tensor:
         """dilated depthwise conv + silu,历史长度 ``short_conv_state_len``。"""
+        # decode 每条序列只有一个 token,而且一定接着 prefill(状态有效):整批一次算,
+        # 无逐序列 Python 循环、无 host 同步,可以进 CUDA graph。
+        if slot_ids is not None and not get_context().is_prefill:
+            return self._short_conv_decode(hidden_states, slot_ids)
+
         bounds = self.sequence_bounds()
         weight = self.conv1d.weight
         out = torch.empty_like(hidden_states)
@@ -527,11 +645,49 @@ class Qwen4MoeTextPLELayer(nn.Module):
                 self.conv_pool[slot_ids[row]] = window[:, -self.short_conv_state_len:]
         return out
 
+    def _short_conv_decode(self, hidden_states: torch.Tensor,
+                           slot_ids: torch.Tensor) -> torch.Tensor:
+        """decode 整批 depthwise conv:跨序列一次读写,状态按 slot 原地前移。"""
+        import os
+        dbg = os.environ.get("KAVOR_DBG_LAYER")
+        weight = self.conv1d.weight                              # (C, 1, K)
+        kernel_size = weight.shape[-1]
+        if dbg:
+            print(f"[dbg-conv] x={tuple(hidden_states.shape)} ctg={hidden_states.is_contiguous()} "
+                  f"slots={slot_ids.tolist()} pool={tuple(self.conv_pool.shape)} "
+                  f"stride={self.conv_pool.stride()} off={self.conv_pool.storage_offset()} "
+                  f"size={self.conv_pool.untyped_storage().size()} L={self.short_conv_state_len} "
+                  f"K={kernel_size} d={self.conv_dilation}", flush=True)
+            torch.cuda.synchronize()
+        state = self.conv_pool[slot_ids]                         # (T, C, L)
+        if dbg:
+            print(f"[dbg-conv] gather ok {tuple(state.shape)}", flush=True)
+        window = torch.cat((state, hidden_states.unsqueeze(-1)), dim=-1)  # (T, C, L+1)
+        if dbg:
+            torch.cuda.synchronize(); print(f"[dbg-conv] cat ok {tuple(window.shape)}", flush=True)
+        acc = None
+        for tap in range(kernel_size):                           # dilation 抽头
+            term = (window[..., tap * self.conv_dilation].float()
+                    * weight[:, 0, tap].float())
+            acc = term if acc is None else acc + term
+        if dbg:
+            torch.cuda.synchronize(); print("[dbg-conv] taps ok", flush=True)
+        self.conv_pool[slot_ids] = window[..., 1:]               # 整体前移一格
+        if dbg:
+            torch.cuda.synchronize(); print("[dbg-conv] store ok", flush=True)
+        return F.silu(acc).to(hidden_states.dtype)
+
     # ---------------- 前向 ----------------
 
     def forward(self, hidden_states: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
         slot_ids = self._state_slot_ids()
-        embeddings = self.ple_embedding(self.token_history(input_ids, slot_ids))
+        # decode 用 graph 外算好的 embedding(prefill 永远是 eager,走真实查表)
+        graph_embed = None if get_context().is_prefill else self._graph_embed
+        if graph_embed is not None:
+            embeddings = graph_embed[: hidden_states.shape[0]]
+            self._advance_recurrent_state(slot_ids, input_ids)
+        else:
+            embeddings = self.ple_embedding(self.token_history(input_ids, slot_ids))
 
         key_normed = self.norm_key(self.key_proj(embeddings)).unflatten(-1, (self.hc_count, self.hidden_size))
         value = self.value_proj(embeddings)
@@ -545,122 +701,15 @@ class Qwen4MoeTextPLELayer(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# QSA indexer + attention
+# QSA indexer + attention(设备侧算子与缓存在 kavor/kernels/attention/qsa.py)
 # ---------------------------------------------------------------------------
 
-def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
-    """Select the highest-scoring entries, returning -1 for masked selections."""
-    k = min(budget, scores.shape[-1])
-    if deterministic:
-        top_scores, indices = scores.sort(dim=-1, descending=True, stable=True)
-        top_scores, indices = top_scores[..., :k], indices[..., :k]
-    else:
-        top_scores, indices = scores.topk(k, dim=-1)
-
-    return indices.masked_fill(top_scores == float("-inf"), -1)
-
-
-def rotate_half(x):
-    """Rotates half the hidden dims of the input."""
-    x1 = x[..., : x.shape[-1] // 2]
-    x2 = x[..., x.shape[-1] // 2 :]
-    return torch.cat((-x2, x1), dim=-1)
-
-
-def apply_rotary_pos_emb(q, k=None, cos=None, sin=None, unsqueeze_dim=1):
-    """对 q(以及可选的 k)做 partial RoPE:只转前 ``cos.shape[-1]`` 列。"""
-    cos = cos.unsqueeze(unsqueeze_dim)
-    sin = sin.unsqueeze(unsqueeze_dim)
-    rotary_dim = cos.shape[-1]
-
-    q_rope, q_nope = q[..., :rotary_dim], q[..., rotary_dim:]
-    q_rotated = torch.cat([(q_rope * cos) + (rotate_half(q_rope) * sin), q_nope], dim=-1)
-
-    if k is None:
-        return q_rotated
-    k_rope, k_nope = k[..., :rotary_dim], k[..., rotary_dim:]
-    k_rotated = torch.cat([(k_rope * cos) + (rotate_half(k_rope) * sin), k_nope], dim=-1)
-    return q_rotated, k_rotated
-
-
-def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
-    """(B, kv_heads, T, D) -> (B, kv_heads * n_rep, T, D)"""
-    batch, num_key_value_heads, slen, head_dim = hidden_states.shape
-    if n_rep == 1:
-        return hidden_states
-    hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)
-    return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
-
-
-def eager_attention_forward(
-    module: nn.Module,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    attention_mask: torch.Tensor | None,
-    scaling: float,
-    dropout: float = 0.0,
-):
-    """eager attention:``(B, H, T, D)`` 进、``(B, T, H, D)`` 出(和 HF 一致)。
-
-    只在 QSA 的稀疏路径上用(序列超过 ``indexer_budget`` 时),所以没有分页 KV,
-    mask 就是一张 ``(T, K)`` 的加性矩阵。
-    """
-    key_states = repeat_kv(key, module.num_key_value_groups)
-    value_states = repeat_kv(value, module.num_key_value_groups)
-
-    attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
-    if attention_mask is not None:
-        attn_weights = attn_weights + attention_mask
-
-    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
-    attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
-    attn_output = torch.matmul(attn_weights, value_states)
-    attn_output = attn_output.transpose(1, 2).contiguous()
-
-    return attn_output, attn_weights
-
-
-def build_qsa_mask(block_ids: torch.Tensor, seq_len: int, compress_ratio: int) -> torch.Tensor:
-    """把 indexer 选出的块号拼成 ``(seq_len, seq_len)`` 的 bool 可见矩阵。
-
-    和 HF 的 ``select_compression_indices(include_tail=True)`` 同语义:每个 query 能看
-
-    * 选中的**完整块**里的 token;
-    * 自己所在那个**未满块**里、位置不晚于自己的 token(尾巴,不受 budget 限制)。
-
-    这里额外再与一次 causal,选块逻辑错时也不会看到未来。
-    """
-    device = block_ids.device
-    positions = torch.arange(seq_len, device=device)
-    token_block = positions // compress_ratio
-    num_blocks = seq_len // compress_ratio
-    # 第二维按**块号**索引(不是 budget):没选满的 -1 和落在未满块里的 token 都丢到
-    # 最后一列"垃圾桶",这样既不会越界,也不会被误判成可见。
-    keep = torch.zeros(seq_len, num_blocks + 1, dtype=torch.bool, device=device)
-    keep[positions[:, None],
-         torch.where(block_ids >= 0, block_ids, num_blocks)] = True
-    visible = keep[:, token_block.clamp_max(num_blocks)]
-    visible &= (token_block < num_blocks)[None, :]
-    block_start = token_block * compress_ratio
-    visible |= ((positions[None, :] >= block_start[:, None])
-                & (positions[None, :] <= positions[:, None]))
-    return visible & (positions[None, :] <= positions[:, None])
-
-
 class Qwen4MoeTextQSAIndexer(nn.Module):
-    """QSA indexer:把 KV 压成块后,给 full attention 挑出真正要计算的 token 块。
+    """QSA indexer 的权重 + 压缩/选块状态。
 
-    分数只用于排序(不进输出),所以这个小模块全程按输入的 dtype 算就够。
-    流程:``index_qk_proj`` 出一份 q(4 个 index head)和一份 k(1 个 head)→ q 走
-    q_layernorm + partial MRoPE → k 不做 token 级 rope,而是先按
-    ``indexer_compress_ratio``(=4)压块取均值、再在**块起点**位置做 partial MRoPE
-    → q·k 打分、relu、按 head 求和 → 每层取 ``indexer_budget``(=2048)个 token
-    对应的块。
-
-    注意:压缩键的跨步携带(上一轮未满一块的尾巴、块起点的 cos/sin)还没接进
-    Kavor 的页池,现在只按当前这批 token 自己算——够单轮 prefill 用,decode 需要
-    等状态池和稀疏 kernel。
+    投影、norm、rope 在这里;压缩键 paged cache、每序列 raw key 环、top-k 选块和
+    token 展开都在 :class:`kavor.kernels.attention.qsa.QSAIndexerState` 里,
+    和模型层解耦。
     """
 
     def __init__(self, config, layer_idx: int, quant_config=None, prefix: str = ""):
@@ -669,9 +718,11 @@ class Qwen4MoeTextQSAIndexer(nn.Module):
         self.index_n_heads = config.indexer_n_heads            # 4
         self.index_kv_heads = config.indexer_kv_heads          # 1
         self.index_head_dim = config.indexer_head_dim          # 128
-        self.token_budget = config.indexer_budget              # 2048
-        self.compress_ratio = config.indexer_compress_ratio    # 4
-        self.block_budget = self.token_budget // self.compress_ratio
+        self.token_topk = int(config.indexer_budget)           # 2048
+        self.compress_ratio = int(config.indexer_compress_ratio)   # 4
+        assert self.token_topk % self.compress_ratio == 0
+        self.block_topk = self.token_topk // self.compress_ratio    # 512
+        self.cache_dtype = getattr(config, "dtype", torch.bfloat16)
 
         # checkpoint 里是 bf16(不在 quantization_config 里),不用量化方法
         self.index_qk_proj = ReplicatedLinear(
@@ -692,12 +743,18 @@ class Qwen4MoeTextQSAIndexer(nn.Module):
         )
         self.rotary_dim = self.rotary_emb.rotary_dim
 
+        # 压缩键 paged cache + 每序列 raw key 环:CachePool 通过这个子模块的
+        # state_shapes / extra_cache_bytes 协议绑定页池
+        self.state = QSAIndexerState(
+            self.compress_ratio, self.index_kv_heads, self.index_head_dim,
+            self.block_topk, self.cache_dtype,
+        )
+
     def rope(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         """(T, H, D) 上只转前 ``rotary_dim`` 列。
 
-        Kavor 主干没有现成的 cos/sin(走 ``apply_mrope_partial`` 那个 Triton kernel,
-        只持有 inv_freq/freq_row),所以这里按 mrope 位置算出 cos/sin,旋转本身交给
-        现成的 :func:`apply_rotary_pos_emb`(它按 cos 的宽度自动做 partial)。
+        ``positions`` 可以是 (T,) 的逻辑位置(纯文本),也可以是 (3, T) 的 MRoPE
+        三轴位置;后者的每个频率维走自己的位置流。
         """
         inv_freq = self.rotary_emb.inv_freq
         if positions.dim() == 1:      # 纯文本:三条 mrope 流相同
@@ -709,68 +766,40 @@ class Qwen4MoeTextQSAIndexer(nn.Module):
 
         return apply_rotary_pos_emb(x, cos=cos, sin=sin, unsqueeze_dim=1)
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        position_ids: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """返回选中块的块号 ``(T, block_budget)``,没选满的位置填 -1。
+    def _compress(self, mean_keys: torch.Tensor, group_positions: torch.Tensor) -> torch.Tensor:
+        """块均值 → k_layernorm → 块起点 rope;``QSAIndexerState`` 的回调。"""
+        normed = self.k_layernorm(
+            mean_keys.reshape(-1, self.index_head_dim)
+        ).view(-1, self.index_kv_heads, self.index_head_dim)
+        return self.rope(group_positions, normed)
 
-        Kavor 侧没有 batch 维:``hidden_states`` 是 ``(T, hidden)`` 的打包 token。
-        """
-        seq_len = hidden_states.shape[0]
-        head_dim = self.index_head_dim
+    def forward(self, hidden_states: torch.Tensor,
+                position_ids: torch.Tensor | None = None) -> torch.Tensor | None:
+        """返回 ``[T, selection_width + 1]`` 的 token 选择(末列是有效数)。"""
+        num_tokens = hidden_states.shape[0]
+        if num_tokens == 0 or position_ids is None:
+            return None
 
         qk = self.index_qk_proj(hidden_states)
-        q, k = qk.split(
-            [self.index_n_heads * head_dim, self.index_kv_heads * head_dim], dim=-1)
-        q = self.q_layernorm(q.view(seq_len, self.index_n_heads, head_dim))
-        # token 级 k 不做 rope:rope 是在压缩后的块起点上做的(见下)
-        keys = k.view(seq_len, self.index_kv_heads, head_dim)
-
-        # 1) 按 compress_ratio 压块:块内均值;不足一块的尾巴丢掉(和 HF 一致)
-        num_blocks = seq_len // self.compress_ratio
-        if num_blocks == 0:
-            return hidden_states.new_zeros(seq_len, 0, dtype=torch.long)
-        keys = keys[: num_blocks * self.compress_ratio].view(
-            num_blocks, self.compress_ratio, head_dim).mean(dim=1)
-        keys = self.k_layernorm(keys.view(num_blocks, self.index_kv_heads, head_dim))
-
-        # 2) 块起点位置的 partial mrope(跨步时这些位置要跟着压缩键一起缓存)
-        if position_ids is not None:
-            group_positions = position_ids[..., : num_blocks * self.compress_ratio : self.compress_ratio]
-            keys = self.rope(group_positions, keys)
-            q = self.rope(position_ids, q)
-
-        # 3) 打分:每个 query 对每个块
-        #    scores 是 (q, head, block),对 **head** 维求和(dim=-2)按 head 累加分数;
-        #    HF 里是 (b, q, h, k) 上的 sum(dim=-2),同一个维度。
-        scores = torch.einsum("qhd,bd->qhb", q.float(), keys.float().squeeze(1))
-        scores = scores.relu().sum(dim=-2) / math.sqrt(head_dim)
-
-        # 4) causal:第 i 个 query 只能看自己所在块之前的完整块
-        complete_blocks = (torch.arange(seq_len, device=scores.device) + 1) // self.compress_ratio
-        block_ids = torch.arange(num_blocks, device=scores.device)
-        scores = scores.masked_fill(block_ids[None, :] >= complete_blocks[:, None], float("-inf"))
-
-        return select_topk_indices(scores, self.block_budget)
+        q, raw_keys = qk.split(
+            (self.index_n_heads * self.index_head_dim,
+             self.index_kv_heads * self.index_head_dim), dim=-1)
+        q = self.q_layernorm(q.view(num_tokens, self.index_n_heads, self.index_head_dim))
+        q = self.rope(position_ids, q)
+        raw_keys = raw_keys.view(num_tokens, self.index_kv_heads, self.index_head_dim)
+        return self.state.update_and_select(q, raw_keys, position_ids, self._compress)
 
 
 class Qwen4MoeTextAttention(nn.Module):
-    """Qwen4 的 full attention:gated qkv + partial MRoPE + QSA indexer。
+    """Qwen4 的 full attention:分页 KV + QSA 稀疏消费端。
 
-    q_proj 仍然把 q 和门控拼成一份宽权重(``q_gate=True``),q_norm/k_norm、partial
-    MRoPE 和 sigmoid 输出门与 Qwen3.5 相同;但这一层**不能**套 ``Qwen3_5Attention``:
-    QSA 选块之后要按 query 各自的可见集合算注意力,而 Kavor 的 ``Attention``
-    (flash-attn varlen / kvcache)只支持 causal。所以这里自己持有投影,按序列处理:
+    K/V 和其它 attention 层一样写进统一页池(``store_kvcache``),然后 QSA indexer
+    为每个 query 选出 ``block_topk`` 个压缩块;FlashInfer 的
+    ``qsa_sparse_paged_attention`` 只 gather 这些块的 token(外加当前未满组的
+    causal tail),并把 sigmoid 输出门融在 kernel 里。
 
-    * 序列长度 ≤ ``indexer_budget``(=2048):完整块数不超过 budget,QSA 选块等价于
-      causal,直接走 flash-attn 的 packed varlen(快、省显存);
-    * 超过 budget:逐序列跑 indexer 选块 → :func:`build_qsa_mask` 拼 mask →
-      :func:`eager_attention_forward`(和 HF eager 路径同语义,只是慢)。
-
-    这条路径**不需要 KV cache**(每步都要看整段序列),所以引擎侧对应的执行模式是
-    "无 KV cache 的全量重算",见 :attr:`Qwen4MoeForCausalLM.requires_kv_cache`。
+    没有页池/块表时(预热或空 batch)退回 packed causal flash,保证 profile 路径
+    仍然能跑。
     """
 
     def __init__(self, config, layer_idx: int, quant_config=None, prefix: str = ""):
@@ -826,6 +855,48 @@ class Qwen4MoeTextAttention(nn.Module):
         # (不在 quantization_config 里),所以只需要名字对上,不需要量化方法。
         self.indexer = Qwen4MoeTextQSAIndexer(config, layer_idx, quant_config, f"{prefix}.indexer")
 
+        # CachePool 按 k_cache/v_cache 发现并绑定每个 attention 层的主 KV 页
+        self.num_kv_slots = 1
+        self.k_cache = [torch.tensor([]) for _ in range(self.num_kv_slots)]
+        self.v_cache = [torch.tensor([]) for _ in range(self.num_kv_slots)]
+
+    def _attend_varlen(self, query: torch.Tensor, key: torch.Tensor,
+                       value: torch.Tensor) -> torch.Tensor:
+        """无页池时的 packed causal fallback(预热 / 空块表)。"""
+        context = get_context()
+        assert context.is_prefill, (
+            "Qwen4 的 attention 需要页池;decode 走 flashinfer QSA kernel,"
+            "走到这里说明 KV cache 没绑定")
+        return flash_attn_varlen_func(
+            query, key, value,
+            cu_seqlens_q=context.cu_seqlens_q,
+            cu_seqlens_k=context.cu_seqlens_k,
+            max_seqlen_q=context.max_seqlen_q,
+            max_seqlen_k=context.max_seqlen_k,
+            softmax_scale=self.scaling,
+            causal=True,
+        )
+
+    def _qsa_attend(self, query: torch.Tensor, gate: torch.Tensor,
+                    selected: torch.Tensor) -> torch.Tensor:
+        """只对 indexer 选中的 token 做 gated GQA(分页 KV)。"""
+        context = get_context()
+        num_tokens = query.shape[0]
+        if context.is_prefill:
+            cu_q = context.cu_seqlens_q
+            lengths = (cu_q[1:] - cu_q[:-1]).to(torch.int64)
+            token_to_req = torch.repeat_interleave(
+                torch.arange(cu_q.numel() - 1, dtype=torch.int32, device=query.device),
+                lengths)
+        else:
+            token_to_req = torch.arange(
+                num_tokens, dtype=torch.int32, device=query.device)
+
+        return sparse_attention(
+            query, self.k_cache[0], self.v_cache[0], selected,
+            context.block_tables, token_to_req, context.is_prefill, gate,
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -839,7 +910,7 @@ class Qwen4MoeTextAttention(nn.Module):
             [2 * self.q_size, self.kv_size, self.kv_size], dim=-1)
         query_states, gate = query_gate.view(
             *input_shape, -1, self.head_dim * 2).chunk(2, dim=-1)
-        gate = gate.reshape(*input_shape, -1)
+        gate = gate.contiguous()
 
         query_states = self.q_norm(query_states.view(hidden_shape))
         key_states = self.k_norm(key_states.view(hidden_shape))
@@ -848,69 +919,24 @@ class Qwen4MoeTextAttention(nn.Module):
         # 原地 partial mrope:kernel 只旋转前 rotary_dim 列,无需切片/拼接
         self.rotary_emb(position_ids, query_states, key_states)
 
-        attn_output = self.attend(
-            query_states, key_states, value_states, hidden_states, position_ids)
-        attn_output = attn_output.reshape(*input_shape, -1)
-        attn_output = attn_output * torch.sigmoid(gate)
-
-        return self.o_proj(attn_output)
-
-    def attend(
-        self,
-        query_states: torch.Tensor,
-        key_states: torch.Tensor,
-        value_states: torch.Tensor,
-        hidden_states: torch.Tensor,
-        position_ids: torch.Tensor | None,
-    ) -> torch.Tensor:
-        """逐序列算 attention,返回 ``(T, num_heads * head_dim)``。"""
         context = get_context()
-        assert context.is_prefill, (
-            "Qwen4 的 full attention 需要看到整段可见序列(QSA 选块),只能在无 KV cache "
-            "的全量重算模式下跑;decode 会成为问题说明引擎没有按 requires_kv_cache=False 走")
-        bounds = list(zip(context.cu_seqlens_q[:-1].tolist(),
-                          context.cu_seqlens_q[1:].tolist()))
-        max_len = max(end - start for start, end in bounds)
+        use_cache = (self.k_cache[0].numel() > 0
+                     and context.block_tables is not None
+                     and context.slot_mapping is not None
+                     and context.slot_mapping.numel() == query_states.shape[0])
+        selected = None
+        if use_cache:
+            store_kvcache(key_states, value_states,
+                          self.k_cache[0], self.v_cache[0], context.slot_mapping)
+            selected = self.indexer(hidden_states, position_ids)
 
-        if max_len <= self.indexer.token_budget:
-            # 选块不可能丢东西(完整块数 ≤ budget),等价于 packed causal
-            out = flash_attn_varlen_func(
-                query_states, key_states, value_states,
-                cu_seqlens_q=context.cu_seqlens_q,
-                cu_seqlens_k=context.cu_seqlens_k,
-                max_seqlen_q=context.max_seqlen_q,
-                max_seqlen_k=context.max_seqlen_k,
-                softmax_scale=self.scaling,
-                causal=True,
-            )
-            return out.reshape(out.shape[0], -1) if out.dim() == 3 else out
+        if selected is not None:
+            attn_output = self._qsa_attend(query_states, gate, selected)
+        else:
+            attn_output = self._attend_varlen(query_states, key_states, value_states)
+            attn_output = attn_output * torch.sigmoid(gate)
 
-        outputs = []
-        min_dtype = torch.finfo(query_states.dtype).min
-        for start, end in bounds:
-            seq_len = end - start
-            seq_positions = None if position_ids is None else position_ids[..., start:end]
-            block_ids = self.indexer(hidden_states[start:end], seq_positions)
-            if block_ids.shape[-1] == 0:
-                mask = torch.ones(seq_len, seq_len, dtype=torch.bool,
-                                  device=query_states.device).tril()
-            else:
-                mask = build_qsa_mask(block_ids, seq_len, self.indexer.compress_ratio)
-            additive = torch.where(
-                mask[None, None], torch.zeros((), dtype=query_states.dtype,
-                                              device=query_states.device),
-                torch.full((), min_dtype, dtype=query_states.dtype,
-                           device=query_states.device))
-            out, _ = eager_attention_forward(
-                self,
-                query_states[start:end].transpose(0, 1).unsqueeze(0),
-                key_states[start:end].transpose(0, 1).unsqueeze(0),
-                value_states[start:end].transpose(0, 1).unsqueeze(0),
-                additive,
-                scaling=self.scaling,
-            )
-            outputs.append(out.reshape(seq_len, -1))       # (1, T, H, D) -> (T, H*D)
-        return torch.cat(outputs, dim=0)
+        return self.o_proj(attn_output.reshape(*input_shape, -1))
 
 
 # ---------------------------------------------------------------------------
@@ -947,11 +973,26 @@ class Qwen4MoeTextGatedResidual(nn.Module):
 
     def forward(self, hyper_input: torch.Tensor):
         hyper_normed = self.hc_norm(hyper_input)
+        w_inj = (None if self.block_inject_weight is None
+                 else self.block_inject_weight.weight)
+        if hc_fused_supported(
+                hyper_normed, self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight, w_inj,
+                self.hc_count, self.hidden_size):
+            # decode 小 batch:down+silu / up+sigmoid 均值 / injection 三个融合
+            # GEMV,silu、两次除 hc、sigmoid、乘 2 都不再单独发 kernel
+            mixed_input, injection_weights = hc_fused_mix(
+                hyper_normed, self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight, w_inj,
+                self.hc_count, self.hidden_size)
+            if injection_weights is None:
+                return mixed_input
+            return mixed_input, hyper_input, injection_weights
         mix_weight = F.silu(self.input_mix_weight_down(hyper_normed) / self.hc_count)
-        mix_weight = torch.sigmoid(self.input_mix_weight_up(mix_weight)).unflatten(
-            -1, (self.hc_count, self.hidden_size))
-        streams = hyper_normed.unflatten(-1, (self.hc_count, self.hidden_size))
-        mixed_input = (mix_weight * streams).mean(dim=-2)
+        up_logits = self.input_mix_weight_up(mix_weight)
+        # sigmoid/乘/跨流均值融合成一个 kernel,不物化 (T, hc, hidden) 的中间量
+        mixed_input = hc_mix_mean(
+            up_logits, hyper_normed, self.hc_count, self.hidden_size)
         if self.block_inject_weight is None:
             return mixed_input
         injection_weights = 2 * torch.sigmoid(
@@ -1008,14 +1049,15 @@ class Qwen4MoeTextDecoderLayer(nn.Module):
             block_out = self.linear_attn(mixed)
         else:
             block_out = self.self_attn(mixed, position_ids=position_ids)
-        injection = block_out.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
+        # 注回按 (T, hc, hidden) → (T, hc*hidden) 融合成一次读写
+        hidden_states = hc_inject(
+            block_out, injection_weights, hyper_input, self.hc_count, self.hidden_size)
 
         # Fully Connected(MoE)
         mixed, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
         block_out = self.mlp(mixed)
-        injection = block_out.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        return hyper_input + injection.flatten(-2)
+        return hc_inject(
+            block_out, injection_weights, hyper_input, self.hc_count, self.hidden_size)
 
 
 class Qwen4MoeTextModel(nn.Module):
@@ -1068,12 +1110,17 @@ class Qwen4MoeTextModel(nn.Module):
         # Kavor 侧没有 batch 维:(T, H) -> (T, hc_count * H)。
         # 注意不能写 repeat(1, 1, hc),那会在前面补一维变成 (1, T, hc*H)。
         hidden_states = inputs_embeds.repeat(1, self.hc_count)
-        for decoder_layer in self.layers:
+        import os
+        dbg_layer = os.environ.get("KAVOR_DBG_LAYER")
+        for _idx, decoder_layer in enumerate(self.layers):
             hidden_states = decoder_layer(
                 hidden_states,
                 position_ids=position_ids,
                 ple_input_ids=input_ids,
             )
+            if dbg_layer:
+                torch.cuda.synchronize()
+                print(f"[dbg-layer] {_idx} ok", flush=True)
 
         return self.hyper_connection_mixer(hidden_states)
 
@@ -1099,10 +1146,13 @@ class Qwen4MoeModel(Qwen3_5MoeModel):
 class Qwen4MoeForCausalLM(Qwen3_5MoeForCausalLM):
     """对外入口:只多两条 loader —— 逐专家 3D 堆叠、以及 PLE n-gram 大表的分片。"""
 
-    # QSA 的 full attention 要按每个 query 各自的可见集合算注意力,Kavor 的分页 KV
-    # kernel(只支持 causal)表达不了,所以这个模型走"无 KV cache 的全量重算"模式:
-    # 引擎据此不建页池、每步把整段序列喂进来(见 ModelRunner / Scheduler)。
-    requires_kv_cache = False
+    # 主 attention 走分页 KV + FlashInfer QSA,线性注意力复用已有的 state 池。
+    requires_kv_cache = True
+    # prefill 需要 block table 来寻址压缩缓存(即使没有 prefix cache 命中)。
+    needs_prefill_block_table = True
+    # PLE 的 19 GiB 码表留在 CPU,查表放到 CUDA graph 外(见 prepare_ple_step),
+    # 图里只读静态的 ple_embed buffer,所以 decode 可以图捕获。
+    supports_cuda_graph = True
 
     _EXPERT_KEY = re.compile(
         r"^(?P<base>.*\.mlp\.experts)\.(?P<expert>\d+)\."
@@ -1119,6 +1169,23 @@ class Qwen4MoeForCausalLM(Qwen3_5MoeForCausalLM):
             config.text_config.vocab_size, config.text_config.hidden_size)
         if config.text_config.tie_word_embeddings:
             self.lm_head.weight.data = self.model.language_model.embed_tokens.weight.data
+        self._ple_layers = [
+            module for module in self.model.modules()
+            if isinstance(module, Qwen4MoeTextPLELayer)]
+
+    # ---------------- decode 的 graph 前处理 ----------------
+
+    def setup_graph_ple(self, max_bs: int) -> None:
+        """给每条 PLE 层分配每步 embedding 的静态 buffer(必须在建池/捕获前调用)。"""
+        for layer in self._ple_layers:
+            layer.bind_graph_embed(torch.zeros(
+                max_bs, layer.ple_embedding.embedding_dim,
+                dtype=torch.bfloat16, device="cuda"))
+
+    def prepare_ple_step(self, input_ids_host: list[int], bs: int) -> None:
+        """CUDA graph 外的前处理:把本步的 PLE embedding 算好放进静态 buffer。"""
+        for layer in self._ple_layers:
+            layer.prepare_step(input_ids_host, bs)
 
     def resolve_stacked_weight(self, weight_name: str, loaded_weight: torch.Tensor):
         match = self._EXPERT_KEY.match(weight_name)

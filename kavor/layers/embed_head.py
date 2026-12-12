@@ -43,6 +43,13 @@ class VocabParallelEmbedding(nn.Module):
 
 
 class ParallelLMHead(VocabParallelEmbedding):
+    """词表按 rank 切分的输出头,只返回**本 rank 分片**的 logits。
+
+    不做跨 rank gather:采样走 :class:`kavor.kernels.sampler.Sampler` 的
+    vocab-parallel 路径(各 rank 本地取候选,只交换 ``[rows, TP]`` 的值/列号),
+    比把整张词表的 logits 搬到 rank 0 省一个数量级的通信量。需要完整 logits 的
+    调试代码自己拼 ``vocab_start_idx`` 分片。
+    """
 
     def __init__(
         self,
@@ -58,9 +65,4 @@ class ParallelLMHead(VocabParallelEmbedding):
         if context.is_prefill:
             last_indices = context.cu_seqlens_q[1:] - 1
             x = x[last_indices].contiguous()
-        logits = F.linear(x, self.weight)
-        if self.tp_size > 1:
-            all_logits = [torch.empty_like(logits) for _ in range(self.tp_size)] if self.tp_rank == 0 else None
-            dist.gather(logits, all_logits, 0)
-            logits = torch.cat(all_logits, -1) if self.tp_rank == 0 else None
-        return logits
+        return F.linear(x, self.weight)

@@ -36,13 +36,13 @@ def test_allocate_and_deallocate_roundtrip():
     assert len(bm.free_block_ids) == 8
 
 
-def test_linear_attention_reserves_padding_block():
+def test_linear_attention_reserves_one_padding_block_per_state_group():
     bm = BlockManager(num_blocks=8, block_size=TEST_BLOCK_SIZE,
                       has_linear_attention=True, num_state_groups=2)
-    assert bm.padding_block_id == 7
-    # 最后一块是占位块,永不进入 free list
-    assert set(bm.free_block_ids) == set(range(7))
-    for _ in range(7):
+    # 每个状态组独占一个占位块:共用一块会让同 pool 里不同组的状态区域重叠。
+    assert bm.padding_block_ids == [6, 7]
+    assert set(bm.free_block_ids) == set(range(6))
+    for _ in range(6):
         bm.allocate_block()
     with pytest.raises(IndexError):
         bm.allocate_block()
@@ -213,7 +213,7 @@ def _run_step(bm: BlockManager, seq, num_tokens: int, rotate: bool = True):
 
 def test_linear_prefill_budget_counts_only_resident_blocks(make_seq):
     # 1 个 KV 块 + 2 个可变状态块 = 3 块
-    bm = BlockManager(num_blocks=4, block_size=TEST_BLOCK_SIZE,
+    bm = BlockManager(num_blocks=5, block_size=TEST_BLOCK_SIZE,
                       has_linear_attention=True, num_state_groups=2)
     seq = make_seq([1, 2, 3])
     assert bm.can_allocate_prefill(seq) == (0, None)
@@ -222,8 +222,8 @@ def test_linear_prefill_budget_counts_only_resident_blocks(make_seq):
     assert seq.state_copy_src is None          # 从头算,没有快照要 copy
     assert not bm.free_block_ids                # 3 块正好用完
 
-    # 池再小一块就装不下:4 块池 - 1 占位 = 3,还差一个
-    bm2 = BlockManager(num_blocks=3, block_size=TEST_BLOCK_SIZE,
+    # 池再小一块就装不下:5 块池 - 2 占位 = 3,还差一个
+    bm2 = BlockManager(num_blocks=4, block_size=TEST_BLOCK_SIZE,
                        has_linear_attention=True, num_state_groups=2)
     assert bm2.can_allocate_prefill(make_seq([1, 2, 3])) == (-1, None)
 
@@ -403,7 +403,7 @@ def test_state_snapshot_lazily_evicted_when_its_pages_are_reused(make_seq):
 
 
 def test_boundary_without_free_pages_leaves_no_snapshot(make_seq):
-    bm = BlockManager(num_blocks=9, block_size=TEST_BLOCK_SIZE,
+    bm = BlockManager(num_blocks=10, block_size=TEST_BLOCK_SIZE,
                       has_linear_attention=True, num_state_groups=2)   # 8 个可用块
     seq = make_seq(list(range(12)))
     other = make_seq([50, 51])
@@ -445,8 +445,8 @@ def test_deallocate_releases_a_pending_copy_source(make_seq):
     assert seq.state_copy_src is not None
     bm.deallocate(seq)
     assert seq.state_copy_src is None and seq.state_block_ids is None
-    assert all(bm.blocks[b].ref_count == 0 for b in range(23))
-    assert len(bm.free_block_ids) == 23         # 占位块除外全部归还
+    assert all(bm.blocks[b].ref_count == 0 for b in range(22))
+    assert len(bm.free_block_ids) == 22         # 两组占位块除外全部归还
     assert len(bm.linear_hash_to_block_id) == 1   # 快照留给缓存
 
 
@@ -460,4 +460,4 @@ def test_finishing_on_a_boundary_keeps_the_snapshot_without_rotating(make_seq):
     assert seq.state_copy_src is None           # 不用再换块
     bm.deallocate(seq)
     assert len(bm.linear_hash_to_block_id) == 2
-    assert len(bm.free_block_ids) == 23
+    assert len(bm.free_block_ids) == 22

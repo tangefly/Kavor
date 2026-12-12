@@ -28,10 +28,13 @@ def _pool(layout: CacheLayout) -> CachePool:
 
 
 def test_max_concurrent_matches_block_manager_admission(make_seq):
-    """617 块 / (1 KV + 3 状态) = 154:既是被声称的并发,也是真正能准入的条数。"""
+    """614 块 / (1 KV + 3 状态) = 153:既是被声称的并发,也是真正能准入的条数。
+
+    617 块里有 3 块是三个状态组各自的 padding 块,不参与准入。
+    """
     num_blocks, groups = 617, 3
     capacity = _pool(_layout(num_blocks, groups)).max_concurrent()
-    assert capacity == 154
+    assert capacity == 153
 
     bm = BlockManager(num_blocks=num_blocks, block_size=1024,
                       has_linear_attention=True, num_state_groups=groups)
@@ -45,6 +48,13 @@ def test_max_concurrent_matches_block_manager_admission(make_seq):
         admitted += 1
         assert admitted <= capacity, "准入条数超过了 max_concurrent 声称的上限"
     assert admitted == capacity
+
+
+def test_linear_padding_slots_are_distinct_per_state_group():
+    """每个状态组必须指向不同的 padding 块,否则同 pool 里不同组的状态会重叠。"""
+    pool = _pool(_layout(10, 3))
+    assert pool.linear_padding_slots == [7, 8, 9]
+    assert _pool(_layout(8, 0, has_linear=False)).linear_padding_slots is None
 
 
 def test_max_concurrent_without_linear_attention():
