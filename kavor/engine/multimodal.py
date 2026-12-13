@@ -1,4 +1,5 @@
 import hashlib
+import inspect
 from dataclasses import dataclass
 
 import torch
@@ -62,6 +63,21 @@ def placeholder_positions(placeholder_runs) -> list[int]:
     for placeholder_start, placeholder_len in placeholder_runs:
         positions.extend(range(placeholder_start, placeholder_start + placeholder_len))
     return positions
+
+
+def takes_pretokenized_ids(processor) -> bool:
+    """processor 是否提供预分词 ids 入口(``__call__(input_ids=...)``)。
+
+    有这条入口的 processor(如 Qwen4 自带的 Qwen4VLProcessor)按 ids 做占位符
+    展开:每个媒体在 ids 里只有一个占位符,真实 token 数由 grid 在 token 空间
+    补出来。没有入口的 processor(如 transformers 5.x 的 Qwen3VLProcessor)只能
+    传渲染好的整段 text,由它自己做字符串替换再分词。
+    """
+    try:
+        parameters = inspect.signature(processor.__call__).parameters
+    except (TypeError, ValueError):
+        return False
+    return "input_ids" in parameters
 
 
 @dataclass
@@ -149,12 +165,27 @@ class PromptInputs:
             if max_pixels:
                 mm_kwargs["images_kwargs"] = {"max_pixels": max_pixels}
             mm_kwargs.update(processor_kwargs or {})
-            inputs = processor(
-                text=prompt,
-                images=images or None,
-                videos=videos or None,
-                **mm_kwargs,
-            )
+            if takes_pretokenized_ids(processor):
+                # 走 ids 入口,而不是把渲染好的 prompt 整段重新分词:整段 text 分不出
+                # 模板脚手架和用户内容,content 里字面量形式的 <|video_pad|> /
+                # <|image_pad|>(比如把报错原文贴回来、或工具回显了处理器的源码)会被
+                # 提升成真正的控制 token,既破坏防注入,又会和"每个媒体一个占位符"的
+                # 约束撞车直接报错。分段 tokenize 出来的 ids 里这些字面量还是普通文本。
+                prompt_ids = tokenizer.apply_chat_template(
+                    messages, tokenize=True, add_generation_prompt=True, **template_kwargs)
+                inputs = processor(
+                    input_ids=prompt_ids,
+                    images=images or None,
+                    videos=videos or None,
+                    **mm_kwargs,
+                )
+            else:
+                inputs = processor(
+                    text=prompt,
+                    images=images or None,
+                    videos=videos or None,
+                    **mm_kwargs,
+                )
             token_ids = inputs["input_ids"][0]
             mm_inputs = None
             if images or videos:
