@@ -361,24 +361,37 @@ class QSAIndexerState(nn.Module):
             return block_ids
 
         visible = (token_positions + 1) // self.compress_ratio
-        # 图捕获时不能读 ``visible.max()``(host 同步,而且捕获时 context_lens 还是 0)。
-        # 用 block table 宽度给出静态上界,超出当前上下文的组靠 masked_fill(-inf) 丢掉。
+        # Graph capture cannot read visible.max() (host sync, and context_lens is
+        # still 0 during capture), so the full static block-table width is scored
+        # and groups past the real context are masked with -inf below.
         num_groups = block_table.size(1) * self.rows_per_block
         group_ids = torch.arange(num_groups, device=q.device)
-        # 限制每个分块里 (rows, groups, dim) 的 gathered keys 大小(分块也是静态的)
-        rows_per_step = max(1, 4_000_000 // (num_groups * self.index_head_dim))
+        # Chunk rows and groups under a fixed element budget. The gathered-key
+        # tensor then has roughly the same size for every block-table width, so
+        # CUDA graphs of different widths can share one private pool instead of
+        # each reserving its own G-wide scratch.
+        elements = 4_000_000
+        scores = q.new_empty((num_tokens, q.shape[1], num_groups),
+                             dtype=torch.float32)
+        rows_per_step = max(1, elements // (num_groups * self.index_head_dim))
         for row_start in range(0, num_tokens, rows_per_step):
             row_end = min(row_start + rows_per_step, num_tokens)
-            pages = block_table[row_start:row_end,
-                                group_ids // self.rows_per_block].to(torch.int64)
-            # 未分配的块表列是 -1;钳到 0 保证 gather 在界内,这些组反正会被 mask 掉
-            rows = pages.clamp_min(0) * self.rows_per_block + (
-                group_ids % self.rows_per_block)[None, :]
-            keys = self.compressed_cache[rows].float().squeeze(2)   # (b, G, dim)
-            scores = torch.einsum("bhd,bgd->bhg", q[row_start:row_end].float(), keys)
-            scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
-            self._score_and_select(
-                scores, visible[row_start:row_end], group_ids, block_ids[row_start:row_end])
+            rows_in_chunk = row_end - row_start
+            group_step = max(1, elements // (rows_in_chunk * self.index_head_dim))
+            for g_start in range(0, num_groups, group_step):
+                g_end = min(g_start + group_step, num_groups)
+                gids = group_ids[g_start:g_end]
+                pages = block_table[row_start:row_end,
+                                    gids // self.rows_per_block].to(torch.int64)
+                # Unallocated block-table columns are -1; clamping to 0 keeps the
+                # gather in bounds, and those groups are masked out anyway.
+                rows = pages.clamp_min(0) * self.rows_per_block + (
+                    gids % self.rows_per_block)[None, :]
+                keys = self.compressed_cache[rows].float().squeeze(2)   # (b, g, dim)
+                scores[row_start:row_end, :, g_start:g_end] = torch.einsum(
+                    "bhd,bgd->bhg", q[row_start:row_end].float(), keys)
+        scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
+        self._score_and_select(scores, visible, group_ids, block_ids)
         return block_ids
 
     # ---------------- 前向 ----------------

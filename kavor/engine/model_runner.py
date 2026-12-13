@@ -24,7 +24,7 @@ class ModelRunner:
         hf_config = config.hf_config
         self.block_size = config.kvcache_block_size
         self.enforce_eager = config.enforce_eager
-        # Set for real by capture_cudagraph(); stays False when graphs are off.
+        # Set by capture_cudagraph(); stays False when graphs are off.
         self.graph_captures_head = False
         self.world_size = config.tensor_parallel_size
         self.rank = rank
@@ -41,11 +41,11 @@ class ModelRunner:
         Sequence.block_size = config.kvcache_block_size
         self.model = AutoModelForCausalLM.from_pretrained(
             hf_config, use_tqdm=self.enable_log)
-        # 模型自己声明"我的注意力表达不成 分页KV+causal kernel"时,引擎走无 KV cache
-        # 的全量重算模式:不建页池、不做 chunked prefill、每个 step 重算整段序列。
+        # Models that cannot express attention as paged KV + causal kernels disable
+        # the KV cache entirely: no page pool, no chunked prefill, full recompute.
         self.config.disable_kv_cache = not getattr(self.model, "requires_kv_cache", True)
         if self.config.disable_kv_cache:
-            # 图捕获要求形状固定,而这个模式每步的 token 数都随序列增长
+            # Every step has a different token count, so graph capture is impossible.
             self.enforce_eager = True
             self.config.enforce_eager = True
             if self.enable_log:
@@ -54,21 +54,21 @@ class ModelRunner:
                     "(no page pool, no chunked prefill, no CUDA graph). "
                     "--gpu-memory-utilization / --kvcache-block-size are ignored.")
         elif not getattr(self.model, "supports_cuda_graph", True):
-            # 前向里还有 host 侧同步(例如 PLE 的 .tolist()),图捕获会把它固化
+            # The forward still has host-side sync, which capture would freeze in.
             self.enforce_eager = True
             self.config.enforce_eager = True
             if self.enable_log:
                 logger.info(
                     "This model disables CUDA graphs: its forward still has host-side "
                     "synchronization. KV cache / chunked prefill are unaffected.")
-        self.sampler = self._build_sampler()
+        self.sampler = self.build_sampler()
         self.mm_cache = None
-        # 码表常驻 CPU 的模型(例如 Qwen4 的 PLE)把 decode 查表放在图外:模型自己提供
-        # prepare_ple_step(input_ids_host, bs),这里只负责建静态 buffer 和每步调用。
+        # Models with a CPU-resident lookup table (Qwen4 PLE) do their decode lookup
+        # outside the graph: the model exposes prepare_ple_step(input_ids_host, bs).
         self.prepare_ple_step = getattr(self.model, "prepare_ple_step", None)
         if self.prepare_ple_step is not None:
             if self.config.disable_kv_cache:
-                # 没有页池就没有 linear 状态槽,PLE 的 host 前处理无法寻址
+                # No page pool means no linear state slots to address.
                 self.prepare_ple_step = None
             else:
                 self.model.setup_graph_ple(max(1, self.config.max_num_seqs))
@@ -89,7 +89,10 @@ class ModelRunner:
                     logger.warning("Removed stale shared memory.")
                 except FileNotFoundError:
                     pass
-                self.shm = SharedMemory(name="kavor", create=True, size=2**20)
+                # Sequence.__getstate__ ships the whole prompt during prefill, so
+                # the payload grows with context length: 1 MB is not enough for
+                # long-context models. /dev/shm holds the buffer, not GPU memory.
+                self.shm = SharedMemory(name="kavor", create=True, size=2**26)
                 dist.barrier()
             else:
                 dist.barrier()
@@ -104,6 +107,7 @@ class ModelRunner:
                 self.shm.unlink()
         if not self.enforce_eager:
             del self.graphs, self.graph_pool
+            del self.graph_block_tables, self.graph_widths_by_bs
         torch.cuda.synchronize()
         dist.destroy_process_group()
 
@@ -150,7 +154,7 @@ class ModelRunner:
                               self.config.max_num_seqs))
         return seq_len, num_seqs
 
-    def _padding_slot_ids(self, bs: int) -> torch.Tensor | None:
+    def padding_slot_ids(self, bs: int) -> torch.Tensor | None:
         if self.cache is None:
             return None
         slots = self.cache.linear_padding_slots
@@ -161,64 +165,65 @@ class ModelRunner:
 
     @torch.inference_mode()
     def warmup_model(self):
-        """Run the worst-case prefill once: profiling plus the one-off kernel/compile cost.
+        """Run the worst-case prefill once: profiling plus one-off kernel/compile cost.
 
-        The real ``run()`` path cannot be used here: fake sequences have no block table,
-        which would leave ``slot_mapping`` empty and trip the store-kvcache assertion.
+        The real run() path cannot be used here: fake sequences have no block table,
+        which would leave slot_mapping empty and trip the store-kvcache assertion.
         """
         seq_len, num_seqs = self.profile_prefill_shape()
         total = seq_len * num_seqs
         input_ids = torch.zeros(total, dtype=torch.int64, device="cuda")
         positions = torch.arange(seq_len, device="cuda").repeat(num_seqs)
         cu_seqlens = torch.arange(0, total + 1, seq_len, dtype=torch.int32, device="cuda")
-        # the temporary profiling pool is sized for ``total`` tokens, so these slots are valid
+        # The temporary profiling pool is sized for total tokens, so these slots are valid.
         slot_mapping = torch.arange(total, dtype=torch.int32, device="cuda")
         block_tables = None
         if getattr(self.model, "needs_prefill_block_table", False):
-            # QSA 的压缩缓存按 block table 寻址;预热也给一张合法表,让稀疏路径进 profile
+            # QSA addresses its compressed cache through the block table; hand the
+            # warmup a valid table so the sparse path is profiled too.
             block_size = self.cache.block_size
             num_blocks = (total + block_size - 1) // block_size
             block_tables = torch.arange(
                 num_blocks, dtype=torch.int32, device="cuda").repeat(num_seqs, 1)
         set_context(True, cu_seqlens, cu_seqlens, seq_len, seq_len,
-                    slot_mapping, None, block_tables, self._padding_slot_ids(num_seqs))
+                    slot_mapping, None, block_tables, self.padding_slot_ids(num_seqs))
         try:
             logits = self.model.compute_logits(self.model(input_ids, positions))
-            # TP 下每个 rank 只持有自己的词表分片,sampler 内部 all_gather 合并
-            # 候选,所以每个 rank 都要参与(峰值里要算上这段 scratch)
+            # With TP every rank samples its own vocab shard and all_gathers the
+            # candidates, so every rank must run the sampler to size the scratch.
             self.sampler(logits, torch.ones(num_seqs, dtype=torch.float32, device="cuda"))
         finally:
             reset_context()
 
     @torch.inference_mode()
-    def _profile_decode(self, bs: int):
-        """Run one decode step at ``bs`` (the largest captured graph) to measure its peak."""
+    def profile_decode(self, bs: int, blocks: int):
+        """Run one eager decode step at batch size bs with a blocks-wide block table."""
         slot_mapping = torch.zeros(bs, dtype=torch.int32, device="cuda")
         context_lens = torch.ones(bs, dtype=torch.int32, device="cuda")
-        block_tables = torch.zeros(bs, 1, dtype=torch.int32, device="cuda")
+        block_tables = torch.zeros(bs, blocks, dtype=torch.int32, device="cuda")
         set_context(False, slot_mapping=slot_mapping, context_lens=context_lens,
-                    block_tables=block_tables, linear_slot_ids=self._padding_slot_ids(bs))
+                    block_tables=block_tables, linear_slot_ids=self.padding_slot_ids(bs))
         try:
             input_ids = torch.zeros(bs, dtype=torch.int64, device="cuda")
             positions = torch.zeros(bs, dtype=torch.int64, device="cuda")
             logits = self.model.compute_logits(self.model(input_ids, positions))
-            # 同 warmup_model:sampler 是 vocab-parallel 的,每个 rank 都要调用
+            # Same as warmup_model: the sampler runs on every rank under TP.
             self.sampler(logits, torch.ones(bs, dtype=torch.float32, device="cuda"))
         finally:
             reset_context()
 
     @torch.inference_mode()
     def profile_activation_peak(self, max_bs: int) -> int:
-        """Measure prefill/decode activation peaks and return the bytes to keep free.
+        """Measure activation peaks and return the bytes to keep free.
 
-        With CUDA graphs we must keep a second decode peak: capture warms up eagerly and
-        ``torch.cuda.graph`` allocates its own private pool, so the eager warmup's cached
-        blocks cannot be reused by the graph pool.
+        Eager activations and the CUDA graph pool are budgeted separately: capture
+        warms the forward up eagerly and then allocates a private pool, so the eager
+        blocks cannot serve as the pool.
 
-        No extra margin is added on purpose: the pool is sized from
-        ``gpu_memory_utilization``, so whatever is left between that and the total stays
-        unused and is the actual safety net. Keep the utilization at or below ~0.95 if you
-        want that net to stay larger than allocator/graph-exec noise.
+        QSA's decode indexer scores across the whole static block-table width and
+        keeps an fp32 score buffer of shape [rows, groups]. Graphs of different
+        (batch, width) shapes do not reliably share that scratch, so budget the
+        sum of their measured peaks.
         """
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
@@ -233,8 +238,13 @@ class ModelRunner:
             return torch.cuda.memory_stats()["allocated_bytes.all.peak"] - base
 
         prefill_peak = measure(self.warmup_model)
-        decode_peak = measure(lambda: self._profile_decode(max_bs))
-        graph_pool = 0 if self.enforce_eager else decode_peak
+        decode_peak = measure(lambda: self.profile_decode(max_bs, 1))
+        if self.enforce_eager:
+            graph_pool = 0
+        else:
+            graph_pool = sum(
+                measure(lambda b=bs, w=w: self.profile_decode(b, w))
+                for bs, w in self.graph_combos())
         reserve = graph_pool + max(prefill_peak, decode_peak)
         if self.enable_log:
             logger.info(
@@ -244,11 +254,12 @@ class ModelRunner:
                 decode_peak / 2**30, max_bs, graph_pool / 2**30)
         return reserve
 
-    def _build_sampler(self) -> Sampler:
-        """按输出头的词表切分配置 sampler;TP=1 时就是普通全词表采样。
+    def build_sampler(self) -> Sampler:
+        """Build a sampler around the output head's vocab shard; plain at TP=1.
 
-        ``ParallelLMHead`` 只返回本 rank 的词表分片,采样器需要知道分片起点和整张
-        词表宽度(Gumbel 噪声按全局列号算,结果与单卡逐位一致)。
+        ParallelLMHead returns only this rank's shard, so the sampler needs the
+        shard start and the full vocab width (Gumbel noise uses global columns,
+        which keeps results bit-identical to single-GPU).
         """
         head = getattr(self.model, "lm_head", None)
         if (self.world_size > 1 and head is not None
@@ -280,7 +291,19 @@ class ModelRunner:
         else:
             bs = input_ids.size(0)
             context = get_context()
-            graph = self.graphs[next(x for x in self.graph_bs if x >= bs)]
+            bs_key = next(x for x in self.graph_bs if x >= bs)
+            # Pick the narrowest block-table bucket that still fits this batch. The
+            # QSA indexer scores the whole static block-table width, so a narrower
+            # bucket directly cuts the wasted groups scored per decode step.
+            needed_blocks = context.block_tables.size(1)
+            width = next(
+                (w for w in self.graph_widths_by_bs[bs_key] if w >= needed_blocks), None)
+            if width is None:
+                # The pool should never allow a batch wider than its widest captured
+                # graph; fall back to eager instead of overrunning the buffer.
+                logits = self.model(input_ids, positions, **(mm_kwargs or {}))
+                return self.model.compute_logits(logits)
+            graph = self.graphs[(bs_key, width)]
             graph_vars = self.graph_vars
             graph_vars["input_ids"][:bs] = input_ids
             graph_vars["positions"][:bs] = positions
@@ -288,14 +311,20 @@ class ModelRunner:
             graph_vars["slot_mapping"][:bs] = context.slot_mapping
             graph_vars["context_lens"].zero_()
             graph_vars["context_lens"][:bs] = context.context_lens
-            graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
+            block_tables = self.graph_block_tables[width]
+            block_tables[:bs, :needed_blocks] = context.block_tables
+            # Columns past needed_blocks may hold stale block ids from a longer
+            # sequence; the indexer masks invisible groups with -inf, and filling
+            # -1 here keeps that independent of the previous step.
+            block_tables[:bs, needed_blocks:] = -1
             if graph_vars["linear_slot_ids"] is not None:
-                # padding 行按组填各自的预留块;真实行随后覆盖。
+                # Padding rows address their reserved block per group; real rows
+                # overwrite afterwards.
                 graph_vars["linear_slot_ids"].copy_(self.padding_slot_row)
                 graph_vars["linear_slot_ids"][:bs] = context.linear_slot_ids
             if self.graph_captures_head:
                 # lm_head + sampling live in the graph: temperatures go to a
-                # persistent buffer and replay produces the tokens directly
+                # persistent buffer and replay produces the tokens directly.
                 graph_vars["temperatures"][:bs].copy_(temperatures)
                 graph.replay()
                 return None
@@ -306,20 +335,20 @@ class ModelRunner:
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
         try:
             mm_kwargs = self.mm_assembler.prepare(seqs) if is_prefill else {}
-            # TP>1 时 sampler 也要在每个 rank 上跑(本地取候选 + all_gather 合并)
+            # Under TP>1 the sampler runs on every rank (local candidates + all_gather).
             temperatures = self.prepare_sample(seqs)
             logits = self.run_model(input_ids, positions, is_prefill, mm_kwargs, temperatures)
         finally:
             self.mm_assembler.release_pins()
         if self.cache is not None:
             self.cache.record_linear_states(seqs)
-        # ``logits is None`` 只出现在 head 被捕获进 CUDA graph 的路径:此时图内已经
-        # 采完样,tokens 在静态 buffer 里。其余情况每个 rank 都持有自己的词表分片
-        # logits,并在本地参与采样。
+        # logits is None only when the head is captured into the graph: sampling
+        # already ran inside, so tokens sit in a static buffer. Otherwise every
+        # rank holds its own vocab shard and samples locally.
         if logits is None and self.graph_captures_head:
             bs = input_ids.size(0)
-            # 只有 rank 0 需要 tolist(一次 D2H 同步);其余 rank 直接进入下一步,
-            # 由 shm event 与 rank 0 对齐。
+            # Only rank 0 needs the tolist (one D2H sync); the other ranks move
+            # on and stay aligned with rank 0 through the shm event.
             token_ids = (self.graph_vars["sampled_tokens"][:bs].tolist()
                          if self.rank == 0 else None)
         else:
@@ -332,19 +361,17 @@ class ModelRunner:
     def capture_cudagraph(self):
         config = self.config
         text_config = config.text_config
-        max_bs = min(self.config.max_num_seqs, 512, self.cache.max_concurrent())
-        max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
+        max_bs = self.plan_bs
         input_ids = torch.zeros(max_bs, dtype=torch.int64)
         positions = torch.zeros(max_bs, dtype=torch.int64)
         slot_mapping = torch.zeros(max_bs, dtype=torch.int32)
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
-        block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, text_config.hidden_size)
         temperatures = torch.ones(max_bs, dtype=torch.float32)
         sampled_tokens = torch.zeros(max_bs, dtype=torch.int64)
-        # vocab-parallel 采样后 head 只剩一次 [rows, TP] 的候选 all_gather(NCCL
-        # 采集进图是引擎已有的能力),head + 采样整体进图:decode 每步只有一次
-        # graph replay,不再有 eager 的通信调用(和图的 NCCL 流混用会偶发毫秒级停顿)。
+        # With a vocab-parallel head, sampling ends in one small [rows, TP] NCCL
+        # all_gather. Capturing head + sampling keeps decode at one graph replay
+        # per step and avoids eager communication mixing into the graph stream.
         self.graph_captures_head = True
         padding_slots = self.cache.linear_padding_slots
         linear_slot_ids = (None if padding_slots is None else
@@ -352,70 +379,135 @@ class ModelRunner:
                            .unsqueeze(0).expand(max_bs, -1).contiguous())
         self.padding_slot_row = (None if padding_slots is None else
                                  torch.tensor(padding_slots, dtype=torch.int64))
-        self.graph_bs = [bs for bs in (1, 2, 4, 8) if bs <= max_bs]
-        self.graph_bs += list(range(16, max_bs + 1, 16))
-        if self.graph_bs[-1] != max_bs:
-            self.graph_bs.append(max_bs)
+        self.graph_bs = self.graph_batch_sizes()
         self.graphs = {}
         self.graph_pool = None
+        # The QSA indexer scores the whole static block-table width, and CUDA graphs
+        # cannot take data-dependent shapes. Capture the (batch, width) combinations
+        # from graph_combos and replay the narrowest width that fits the batch, so a
+        # short request on a long-context model does not score the full width.
+        combos = self.graph_combos()
+        block_widths = sorted({width for _, width in combos})
+        self.graph_block_tables: dict[int, torch.Tensor] = {
+            width: torch.zeros(max_bs, width, dtype=torch.int32)
+            for width in block_widths
+        }
+        self.graph_widths_by_bs: dict[int, list[int]] = {bs: [] for bs in self.graph_bs}
 
         def forward_with_head(bs):
             logits = self.model.compute_logits(outputs[:bs])
             self.sampler(logits, temperatures[:bs], out=sampled_tokens[:bs])
 
-        pbar = tqdm(reversed(self.graph_bs), total=len(self.graph_bs),
+        # Capture the widest combinations first so the shared graph pool is sized
+        # up front and narrower combinations can reuse it.
+        combos.sort(key=lambda item: (item[1], item[0]), reverse=True)
+        pbar = tqdm(combos, total=len(combos),
                     desc="Capturing CUDA graphs", dynamic_ncols=True,
                     disable=not self.enable_log)
-        for bs in pbar:
-            pbar.set_postfix(batch_size=bs)
+        for bs, width in pbar:
+            pbar.set_postfix(batch_size=bs, block_width=width)
+            block_tables = self.graph_block_tables[width]
             graph = torch.cuda.CUDAGraph()
             set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs],
                         block_tables=block_tables[:bs],
                         linear_slot_ids=None if linear_slot_ids is None else linear_slot_ids[:bs])
             outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # warmup
             if self.graph_captures_head:
-                forward_with_head(bs)    # eager first: JIT and memory land in the pool
+                forward_with_head(bs)    # eager first so JIT and memory land in the pool
             with torch.cuda.graph(graph, self.graph_pool):
                 outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # capture
                 if self.graph_captures_head:
                     forward_with_head(bs)
             if self.graph_pool is None:
                 self.graph_pool = graph.pool()
-            self.graphs[bs] = graph
+            self.graphs[(bs, width)] = graph
+            self.graph_widths_by_bs[bs].append(width)
             torch.cuda.synchronize()
             reset_context()
+        for widths in self.graph_widths_by_bs.values():
+            widths.sort()
 
         self.graph_vars = dict(
             input_ids=input_ids,
             positions=positions,
             slot_mapping=slot_mapping,
             context_lens=context_lens,
-            block_tables=block_tables,
             linear_slot_ids=linear_slot_ids,
             outputs=outputs,
             temperatures=temperatures,
             sampled_tokens=sampled_tokens,
         )
 
+    @staticmethod
+    def cuda_graph_block_widths(max_num_blocks: int) -> list[int]:
+        """Block-table widths to capture, 4x apart up to the full width.
+
+        A bucket's width caps how many groups the QSA indexer scores per decode
+        step. Four-fold steps keep the bucket count (and capture time, and graph
+        pool memory) small while still cutting the full-width waste by an order
+        of magnitude or more at every realistic context length.
+        """
+        widths = {max_num_blocks}
+        width = 4
+        while width < max_num_blocks:
+            widths.add(width)
+            width *= 4
+        return sorted(widths)
+
+    def graph_batch_sizes(self) -> list[int]:
+        """Batch-size buckets used by the captured graphs."""
+        sizes = [bs for bs in (1, 2, 4, 8) if bs <= self.plan_bs]
+        sizes += list(range(16, self.plan_bs + 1, 16))
+        if sizes[-1] != self.plan_bs:
+            sizes.append(self.plan_bs)
+        return sizes
+
+    def max_blocks_for_bs(self, bs: int) -> int:
+        """Most KV blocks one sequence can own when bs sequences share the pool."""
+        groups = self.cache.layout.num_state_groups
+        usable = self.plan_blocks - groups
+        return max(1, usable // bs - groups)
+
+    def graph_combos(self) -> list[tuple[int, int]]:
+        """(batch, block-table width) pairs to capture.
+
+        The width is capped by what the pool can hold at that batch size. Without
+        the cap a wide bucket at a large batch would allocate a huge indexer score
+        buffer (rows x groups) in the graph pool. One bucket at or above the cap is
+        kept so replay still covers the largest schedulable batch.
+        """
+        max_num_blocks = -(-self.config.max_model_len // self.cache.block_size)
+        widths = self.cuda_graph_block_widths(max_num_blocks)
+        combos = []
+        for bs in self.graph_batch_sizes():
+            cap = self.max_blocks_for_bs(bs)
+            chosen = [w for w in widths if w <= cap]
+            if not chosen or chosen[-1] < cap:
+                wider = next((w for w in widths if w >= cap), widths[-1])
+                if wider not in chosen:
+                    chosen.append(wider)
+            combos.extend((bs, w) for w in chosen)
+        return combos
+
     def allocate_kv_cache(self):
         """Build the page pool in two phases: probe the forward peak on a small
         temporary pool, then plan the real pool around the measured reserve.
 
-        ``gpu_memory_utilization`` bounds weights + page pool + forward peak, and
-        the pool size itself moves that peak (its largest term is the batch-sized
+        gpu_memory_utilization bounds weights + page pool + forward peak, and the
+        pool size itself moves that peak (its largest term is the batch-sized
         linear-attention state), so plan optimistically, profile, then plan again.
         """
         if self.config.disable_kv_cache:
-            # 无 KV cache 模式:不要页池,线性注意力的状态也不复用(每步重算整段)。
-            # self.cache = None 是后续所有"有页池才做的事"的开关。
+            # No KV cache mode: no page pool, no reused linear state (full recompute
+            # every step). self.cache = None gates every pool-dependent path.
             self.cache = None
             self.mm_cache = None
             self.config.num_kvcache_blocks = 0
             self.config.has_linear_attention = False
             self.config.num_linear_state_groups = 0
             return
-        # the mm pool must come first: the KV budget is derived from mem_get_info,
-        # so a live mm pool is subtracted automatically
+        # The mm pool must come first: the KV budget comes from mem_get_info, so a
+        # live mm pool is subtracted automatically.
         self.mm_cache = MMCache.from_config(self.config)
         if self.mm_cache is not None and not hasattr(self.model, "get_mm_embeddings"):
             if self.enable_log:
@@ -433,21 +525,23 @@ class ModelRunner:
 
         self.cache = CachePool(self.model, self.config, self.world_size)
 
-        # 1) optimistic plan without an activation reserve; real capacity never
-        #    exceeds it, so it caps the batch size used for profiling
+        # 1) Optimistic plan without an activation reserve; real capacity never
+        #    exceeds it, so it caps the batch size and block widths used for
+        #    profiling and graph capture.
         self.cache.plan()
-        probe_bs = min(self.config.max_num_seqs, 512, self.cache.max_concurrent())
+        self.plan_bs = min(self.config.max_num_seqs, 512, self.cache.max_concurrent())
+        self.plan_blocks = self.cache.num_blocks
 
-        # 2) temporary pool just big enough for the prefill profiling pass, since
-        #    prefill slot_mapping must land inside the pool. The probe forwards
-        #    also address one padding block per state group, so reserve those.
+        # 2) Temporary pool just big enough for the prefill profiling pass, since
+        #    prefill slot_mapping must land inside the pool. The probe forwards also
+        #    address one padding block per state group, so reserve those.
         seq_len, num_seqs = self.profile_prefill_shape()
         profile_blocks = ((seq_len * num_seqs + self.cache.block_size - 1) // self.cache.block_size
                           + self.cache.num_state_groups)
         self.cache.allocate(num_blocks=profile_blocks)
 
-        # 3) measure the peak, then build the real pool (allocate frees the temp one)
-        reserve = self.profile_activation_peak(probe_bs)
+        # 3) Measure the peak, then build the real pool (allocate frees the temp one).
+        reserve = self.profile_activation_peak(self.plan_bs)
         layout = self.cache.allocate(reserve=reserve)
 
         self.block_size = layout.block_size
@@ -457,8 +551,8 @@ class ModelRunner:
         self.config.has_linear_attention = self.cache.has_linear_attention
         self.config.num_linear_state_groups = self.cache.num_state_groups
 
-        # 4) clamp max_num_seqs to what the pool can really hold; the Scheduler and
-        #    the CUDA graphs both use this value
+        # 4) Clamp max_num_seqs to what the pool can hold; the Scheduler and the
+        #    CUDA graphs both use this value.
         capacity = self.cache.max_concurrent()
         if capacity < self.config.max_num_seqs:
             if self.enable_log:
@@ -472,8 +566,8 @@ class ModelRunner:
             self.cache.log_summary()
 
     def prepare_prefill(self, seqs: list[Sequence]):
-        # sequences that hit a prefix snapshot or just crossed a chunk boundary:
-        # copy the frozen state into their own mutable blocks first
+        # Sequences that hit a prefix snapshot or just crossed a chunk boundary:
+        # copy the frozen state into their own mutable blocks first.
         if self.cache is not None:
             self.cache.copy_linear_states(seqs)
         input_ids = []
@@ -514,7 +608,8 @@ class ModelRunner:
                 slot_mapping.extend(range(slot_start, slot_end))
         if (cu_seqlens_k[-1] > cu_seqlens_q[-1]     # prefix cache
                 or getattr(self.model, "needs_prefill_block_table", False)):
-            # QSA 层即使没有 prefix cache 也要用 block table 寻址压缩缓存
+            # QSA addresses its compressed cache through the block table even
+            # without prefix cache hits.
             block_tables = self.prepare_block_tables(seqs)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         if has_mm:
@@ -530,8 +625,8 @@ class ModelRunner:
         return input_ids, positions
 
     def prepare_decode(self, seqs: list[Sequence]):
-        # sequences that just crossed a chunk boundary: copy the frozen snapshot
-        # into the new block, then decode in place on it
+        # Sequences that just crossed a chunk boundary: copy the frozen snapshot
+        # into the new block, then decode in place on it.
         self.cache.copy_linear_states(seqs)
         self.cache.check_linear_states(seqs)
         input_ids_host = [seq.last_token for seq in seqs]
@@ -553,7 +648,8 @@ class ModelRunner:
         set_context(False, slot_mapping=slot_mapping, context_lens=context_lens,
                     block_tables=block_tables, linear_slot_ids=linear_slot_ids)
         if self.prepare_ple_step is not None:
-            # 码表在 CPU 上的模型:图外的 host 查表,结果写进静态 buffer
+            # CPU-resident lookup table: host-side lookup outside the graph, result
+            # written into a static buffer.
             self.prepare_ple_step(input_ids_host, len(seqs))
         return input_ids, positions
 
