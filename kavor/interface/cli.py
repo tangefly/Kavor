@@ -45,6 +45,10 @@ def add_server_args(parser: argparse.ArgumentParser):
         "--default-chat-template-kwargs", type=json.loads, default=None,
         help='模板的默认变量(JSON),比如 \'{"enable_thinking": true}\'。'
              '请求里的 chat_template_kwargs 优先级更高')
+    parser.add_argument(
+        "--enable-prompt-tokens-details", action="store_true",
+        help="在 usage 里返回 prompt_tokens_details(cached_tokens 为 prefix cache "
+             "命中的 prompt token 数;关闭缓存时不返回该字段)")
     
 
 def main(argv: list[str] | None = None):

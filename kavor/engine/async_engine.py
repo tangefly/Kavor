@@ -166,8 +166,8 @@ class AsyncEngine:
             if state is not None:
                 self._push(state.queue, ("delta", new))
 
-    def _dispatch_finished(self, outputs: list[tuple[int, list[int]]]):
-        for seq_id, token_ids in outputs:
+    def _dispatch_finished(self, outputs: list[tuple[int, list[int], int | None]]):
+        for seq_id, token_ids, cached_tokens in outputs:
             state = self.tracker.pop(seq_id, None)
             seen = self._cursors.pop(seq_id, 0)
             if state is None:
@@ -175,6 +175,10 @@ class AsyncEngine:
             new = token_ids[seen:]
             if new:
                 self._push(state.queue, ("delta", new))
+            if cached_tokens is not None:
+                # prefix cache 命中的 prompt token 数,供 API 层填
+                # usage.prompt_tokens_details;未开缓存时引擎报 None,不推送
+                self._push(state.queue, ("stats", {"cached_tokens": cached_tokens}))
             reason = "length" if len(token_ids) >= state.max_tokens else "stop"
             self._push(state.queue, ("finish", reason))
             self._push(state.queue, None)

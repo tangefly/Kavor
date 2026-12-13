@@ -120,6 +120,7 @@ curl http://localhost:8000/v1/chat/completions \
 | `--enforce-eager` | 关 | 关闭 CUDA Graph，全部走 eager 执行 |
 | `--trust-remote-code` | 开 | 加载 config/tokenizer/processor 时允许执行模型目录里的自定义代码;用 `--no-trust-remote-code` 关闭 |
 | `--temperature` | 0.0 | 服务端默认采样温度，0 表示 greedy |
+| `--enable-prompt-tokens-details` | 关 | 在 usage 里返回 `prompt_tokens_details`（`cached_tokens` 为 prefix cache 命中的 prompt token 数）；关闭缓存时不返回该字段 |
 
 ### Python API 调用
 

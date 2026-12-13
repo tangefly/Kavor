@@ -120,6 +120,7 @@ Common flags:
 | `--enforce-eager` | off | Disable CUDA Graph and run in eager mode |
 | `--trust-remote-code` | on | Allow custom code in the model directory when loading config/tokenizer/processor; disable with `--no-trust-remote-code` |
 | `--temperature` | 0.0 | Server-side default sampling temperature; 0 means greedy |
+| `--enable-prompt-tokens-details` | off | Return `usage.prompt_tokens_details` (with `cached_tokens`, the number of prompt tokens served from the prefix cache); omitted when caching is disabled |
 
 ### Call it from Python
 

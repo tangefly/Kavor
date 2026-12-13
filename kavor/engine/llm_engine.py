@@ -175,7 +175,10 @@ class LLMEngine:
         for seq in scheduled_seqs:
             if seq.is_finished:
                 self.log_request_stats(seq, perf_counter())
-        outputs = [(seq.seq_id, seq.completion_token_ids) for seq in scheduled_seqs if seq.is_finished]
+        # 第三个元素是 prefix cache 命中的 prompt token 数(未开缓存时为 None),
+        # 供 API 层填 usage.prompt_tokens_details
+        outputs = [(seq.seq_id, seq.completion_token_ids, seq.stats.prefix_cache_hit_tokens)
+                   for seq in scheduled_seqs if seq.is_finished]
 
         return outputs
 
@@ -222,7 +225,7 @@ class LLMEngine:
         pbar = tqdm(total=len(inputs), desc="Generating", dynamic_ncols=True, disable=not use_tqdm)
         step = self.profile_step if self.config.profile else self.step
         while not self.is_finished():
-            for seq_id, token_ids in step():
+            for seq_id, token_ids, _ in step():
                 outputs[seq_id] = token_ids
                 pbar.update(1)
         pbar.close()
@@ -273,7 +276,7 @@ class LLMEngine:
                     "prefix_cache_hit_tokens": stats.prefix_cache_hit_tokens,
                 })
                 self.log_request_stats(seq, now)
-        outputs = [(seq.seq_id, seq.completion_token_ids)
+        outputs = [(seq.seq_id, seq.completion_token_ids, seq.stats.prefix_cache_hit_tokens)
                    for seq in scheduled_seqs if seq.is_finished]
 
         return outputs

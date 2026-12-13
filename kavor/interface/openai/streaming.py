@@ -25,6 +25,7 @@ from .response import (
     DeltaToolCall,
     StreamChoice,
     Usage,
+    make_prompt_tokens_details,
 )
 
 # Reverse proxies such as nginx buffer responses until they fill up by default;
@@ -150,11 +151,13 @@ async def stream_chat_completion(
     model: str,
     prompt_tokens: int,
     include_usage: bool = False,
+    enable_prompt_tokens_details: bool = False,
 ):
     """``stream=true`` branch of ``/v1/chat/completions``.
 
     Queue protocol from AsyncEngine: ``("delta", [token_id, ...])`` /
-    ``("finish", reason)`` / ``("error", message)`` / ``None`` (end).
+    ``("stats", {"cached_tokens": n})`` / ``("finish", reason)`` /
+    ``("error", message)`` / ``None`` (end).
     """
     writer = ChunkWriter(request_id, model)
     decoder = IncrementalDecoder(tokenizer)
@@ -164,6 +167,7 @@ async def stream_chat_completion(
     finish_reason = "stop"
     error_message: str | None = None
     tool_call_offset = 0
+    cached_tokens: int | None = None
 
     # Send the role first so the client can render an assistant placeholder
     # immediately.
@@ -183,6 +187,8 @@ async def stream_chat_completion(
                 writer, incremental.feed(text), tool_call_offset)
             for chunk in chunks:
                 yield chunk
+        elif kind == "stats":
+            cached_tokens = payload.get("cached_tokens")
         elif kind == "finish":
             finish_reason = payload
         elif kind == "error":
@@ -222,6 +228,8 @@ async def stream_chat_completion(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=prompt_tokens + completion_tokens,
+            prompt_tokens_details=make_prompt_tokens_details(
+                enable_prompt_tokens_details, cached_tokens),
         ))
     yield _sse("[DONE]")
 

@@ -101,10 +101,15 @@ def to_sampling_params(req: ChatCompletionRequest | GenerateRequest, args: argpa
         ignore_eos=getattr(req, "ignore_eos", False),
     )
 
-async def consume_all(queue: asyncio.Queue) -> tuple[list[int], str]:
+async def consume_all(queue: asyncio.Queue) -> tuple[list[int], str, int | None]:
+    """消费到流结束,返回 (token_ids, finish_reason, cached_tokens)。
+
+    cached_tokens 来自引擎的 ("stats", ...) 消息(prefix cache 命中数);
+    未开缓存或旧版引擎不推送时为 None。"""
     token_ids: list[int] = []
     finish_reason = "stop"
     error: str | None = None
+    cached_tokens: int | None = None
     while True:
         item = await queue.get()
         if item is None:
@@ -112,6 +117,8 @@ async def consume_all(queue: asyncio.Queue) -> tuple[list[int], str]:
         kind, payload = item
         if kind == "delta":
             token_ids.extend(payload)
+        elif kind == "stats":
+            cached_tokens = payload.get("cached_tokens")
         elif kind == "finish":
             finish_reason = payload
         elif kind == "error":
@@ -126,7 +133,7 @@ async def consume_all(queue: asyncio.Queue) -> tuple[list[int], str]:
         raise APIError(error or "engine aborted the request",
                        status_code=500, type="server_error",
                        code="internal_error")
-    return token_ids, finish_reason
+    return token_ids, finish_reason, cached_tokens
 
 
 def build_app(args: argparse.Namespace, engine: AsyncEngine) -> FastAPI:
@@ -189,7 +196,7 @@ def build_app(args: argparse.Namespace, engine: AsyncEngine) -> FastAPI:
                 headers=STREAM_HEADERS,
             )
 
-        token_ids, finish_reason = await consume_all(queue)
+        token_ids, finish_reason, _ = await consume_all(queue)
         return {
             "request_id": request_id,
             "text": app.state.engine.tokenizer.decode(token_ids, skip_special_tokens=True),
@@ -203,6 +210,8 @@ def build_app(args: argparse.Namespace, engine: AsyncEngine) -> FastAPI:
         check_model(req.model)
 
         request_id = uuid.uuid4().hex
+        enable_prompt_tokens_details = getattr(
+            app.state.args, "enable_prompt_tokens_details", False)
 
         messages = [to_template_message(item) for item in req.messages]
 
@@ -236,12 +245,13 @@ def build_app(args: argparse.Namespace, engine: AsyncEngine) -> FastAPI:
                     model=req.model,
                     prompt_tokens=len(inputs.token_ids),
                     include_usage=include_usage,
+                    enable_prompt_tokens_details=enable_prompt_tokens_details,
                 ),
                 media_type="text/event-stream",
                 headers=STREAM_HEADERS,
             )
 
-        token_ids, finish_reason = await consume_all(queue)
+        token_ids, finish_reason, cached_tokens = await consume_all(queue)
         parsed = app.state.paser.parse(
             app.state.engine.tokenizer.decode(token_ids), parsed_prompt)
         if parsed.tool_calls:
@@ -268,6 +278,8 @@ def build_app(args: argparse.Namespace, engine: AsyncEngine) -> FastAPI:
                 prompt_tokens=prompt_tokens,
                 completion_tokens=len(token_ids),
                 total_tokens=prompt_tokens + len(token_ids),
+                prompt_tokens_details=make_prompt_tokens_details(
+                    enable_prompt_tokens_details, cached_tokens),
             ),
         )
         

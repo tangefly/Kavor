@@ -156,7 +156,8 @@ class CharTokenizer:
 
 @pytest.fixture
 def run_chat_stream():
-    def run(text, *, include_usage=False, tokens_per_chunk=3):
+    def run(text, *, include_usage=False, tokens_per_chunk=3,
+            cached_tokens=None, enable_prompt_tokens_details=False):
         tokenizer = CharTokenizer(text)
         ids = list(range(len(text)))
         deltas = [ids[i:i + tokens_per_chunk]
@@ -166,6 +167,8 @@ def run_chat_stream():
             queue = asyncio.Queue()
             for delta in deltas:
                 queue.put_nowait(("delta", delta))
+            if cached_tokens is not None:
+                queue.put_nowait(("stats", {"cached_tokens": cached_tokens}))
             queue.put_nowait(("finish", "stop"))
             queue.put_nowait(None)
             return [
@@ -173,6 +176,7 @@ def run_chat_stream():
                     queue, tokenizer, Qwen3Paser(), "",
                     request_id="chatcmpl-test", model="m",
                     prompt_tokens=10, include_usage=include_usage,
+                    enable_prompt_tokens_details=enable_prompt_tokens_details,
                 )
             ]
 
@@ -239,6 +243,27 @@ def test_chat_stream_include_usage(run_chat_stream):
         "prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13,
     }
     assert chunks[-1] == "[DONE]"
+
+
+def test_chat_stream_usage_prompt_tokens_details(run_chat_stream):
+    # 开关打开且引擎报了命中数:usage 里带 prompt_tokens_details.cached_tokens
+    chunks = run_chat_stream("abc", include_usage=True, cached_tokens=8,
+                             enable_prompt_tokens_details=True)
+    assert chunks[-2]["usage"]["prompt_tokens_details"] == {"cached_tokens": 8}
+
+
+def test_chat_stream_usage_omits_details_when_flag_off(run_chat_stream):
+    # 开关关闭:即使引擎报了命中数也不返回该字段
+    chunks = run_chat_stream("abc", include_usage=True, cached_tokens=8,
+                             enable_prompt_tokens_details=False)
+    assert "prompt_tokens_details" not in chunks[-2]["usage"]
+
+
+def test_chat_stream_usage_omits_details_without_stats(run_chat_stream):
+    # 未开缓存/引擎没报 stats:开关打开也不返回该字段(与 vLLM 同语义)
+    chunks = run_chat_stream("abc", include_usage=True,
+                             enable_prompt_tokens_details=True)
+    assert "prompt_tokens_details" not in chunks[-2]["usage"]
 
 
 def test_chat_stream_abort_is_reported_as_error():

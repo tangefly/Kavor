@@ -37,10 +37,26 @@ class Choice(BaseModel):
     logprobs: dict[str, Any] | None = None
 
 
+class PromptTokenUsageInfo(BaseModel):
+    """usage.prompt_tokens_details:prompt token 的细分(vLLM 同名结构)。"""
+
+    cached_tokens: int | None = None
+
+
+def make_prompt_tokens_details(
+        enabled: bool, cached_tokens: int | None) -> PromptTokenUsageInfo | None:
+    """--enable-prompt-tokens-details 开启且引擎报了命中数时才返回 details
+    (与 vLLM 的 num_cached_tokens is not None 判断同语义)。"""
+    if not enabled or cached_tokens is None:
+        return None
+    return PromptTokenUsageInfo(cached_tokens=cached_tokens)
+
+
 class Usage(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    prompt_tokens_details: PromptTokenUsageInfo | None = None
 
 
 class ChatCompletionResponse(BaseModel):
