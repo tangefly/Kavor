@@ -11,6 +11,11 @@ from kavor.engine.multimodal import MediaItem, ModalityData, placeholder_positio
 from kavor.engine.sequence import Sequence
 from kavor.utils.mm_plan import plan_shards
 
+# 单次视觉塔前向最多处理的原始 patch 行数(本步所有 miss 合计)。
+# 一张 1024px 图约 4k 行;把 miss 按这个预算分批送视觉塔,瞬时激活保持在
+# 百 MB 级,多图请求不会顶穿 gpu_memory_utilization 之外的安全余量。
+VISION_MAX_PIXEL_ROWS = 16384
+
 
 class VisibleSlice(NamedTuple):
     """本步要拼进 inputs_embeds 的一段可见特征。"""
@@ -122,21 +127,27 @@ class MMInputAssembler:
         self.world_size = world_size
         self.enable_log = enable_log
         self.pins: list[bytes] = []     # 本步 pin 住的媒体,forward 之后统一释放
+        self.device = (mm_cache.merged.device if mm_cache is not None
+                       else torch.device("cuda", rank))
 
     @torch.inference_mode()
     def prepare(self, seqs: list[Sequence]) -> dict:
         mm_seqs = [seq for seq in seqs if seq.is_multimodal]
         if not mm_seqs:
             return {}
-        if self.mm_cache is None:
-            return self.prepare_pixel_inputs(mm_seqs)
-        return self.prepare_embed_inputs(mm_seqs)
+        # 模型提供 get_mm_embeddings 时始终走 embeds 路径:即使没有缓存池,
+        # 也只为本步可见的媒体项算特征,而不是每个 prefill chunk 都重跑整段
+        # 像素(长对话里多张图时这是 OOM / 重复计算的主要来源)。
+        if self.mm_cache is not None or hasattr(self.model, "get_mm_embeddings"):
+            return self.prepare_embed_inputs(mm_seqs)
+        return self.prepare_pixel_inputs(mm_seqs)
 
     def release_pins(self):
         if not self.pins:
             return
-        for hash_id in self.pins:
-            self.mm_cache.release(hash_id)
+        if self.mm_cache is not None:
+            for hash_id in self.pins:
+                self.mm_cache.release(hash_id)
         self.pins.clear()
 
     @staticmethod
@@ -157,9 +168,9 @@ class MMInputAssembler:
             has_media = True
             # Step 2: pool hits are read in place; misses are computed and written back.
             resolved, hit_ids = self.load_or_compute_embeddings(items, spec)
-            # Step 3: per-item hit/miss stats (engine side only).
+            # Step 3: per-item hit/miss stats (engine side only, cache enabled).
             for row in rows:
-                if row.seq.stats is not None:
+                if self.mm_cache is not None and row.seq.stats is not None:
                     row.seq.stats.record_mm_item(
                         row.item.hash_id, row.item.pixel_start, row.item.embed_rows,
                         row.item.hash_id in hit_ids)
@@ -168,7 +179,7 @@ class MMInputAssembler:
             kwargs[spec.embeds_kwarg] = embeds.merged
             kwargs[spec.deepstack_kwarg] = embeds.deepstack
         # Step 5: log cache counters once per step.
-        if has_media and self.enable_log:
+        if has_media and self.enable_log and self.mm_cache is not None:
             self.mm_cache.log_step()
         return kwargs
 
@@ -192,17 +203,18 @@ class MMInputAssembler:
     def load_or_compute_embeddings(
         self, items: dict[bytes, tuple[Sequence, MediaItem]], spec: MMModality
     ) -> tuple[EmbedsByHash, set[bytes]]:
-        """命中直接读池;未命中的像素只把这一批 miss 送去视觉塔,算完写池。
+        """命中直接读池;未命中的像素按预算分批送视觉塔,算完写池。
 
         返回 (embeds_by_hash, hit_ids):hit_ids 是本步开始时已在池里的项,只用于
-        日志区分命中与「本步刚算完」。
+        日志区分命中与「本步刚算完」。没有缓存池时所有项都按 miss 现算,
+        只保留本步需要的可见行。
         """
         # Step 1: pin pool hits and read their full rows; queue misses.
         resolved: EmbedsByHash = {}
         hit_ids: set[bytes] = set()
         pending: list[tuple[bytes, Sequence, MediaItem]] = []
         for hash_id, (seq, item) in items.items():
-            if self.mm_cache.acquire(hash_id) is not None:
+            if self.mm_cache is not None and self.mm_cache.acquire(hash_id) is not None:
                 self.pins.append(hash_id)
                 resolved[hash_id] = ItemEmbeds(*self.mm_cache.read(hash_id))
                 hit_ids.add(hash_id)
@@ -211,7 +223,36 @@ class MMInputAssembler:
         if not pending:
             return resolved, hit_ids
 
-        # Step 2: gather full rows for each miss; pixels live on rank0 only.
+        # Step 2: 视觉塔一次处理的媒体数受原始 patch 行预算约束;像素只存在
+        # rank0,scatter 到各 rank 后由视觉塔按 TP 分片。
+        for batch in self._vision_batches(pending):
+            self._compute_vision_batch(batch, spec, resolved)
+        return resolved, hit_ids
+
+    @staticmethod
+    def _vision_batches(
+        pending: list[tuple[bytes, Sequence, MediaItem]],
+    ) -> list[list[tuple[bytes, Sequence, MediaItem]]]:
+        batches: list[list[tuple[bytes, Sequence, MediaItem]]] = []
+        current: list[tuple[bytes, Sequence, MediaItem]] = []
+        rows = 0
+        for entry in pending:
+            item_rows = entry[2].pixel_rows
+            if current and rows + item_rows > VISION_MAX_PIXEL_ROWS:
+                batches.append(current)
+                current, rows = [], 0
+            current.append(entry)
+            rows += item_rows
+        if current:
+            batches.append(current)
+        return batches
+
+    def _compute_vision_batch(
+        self,
+        pending: list[tuple[bytes, Sequence, MediaItem]],
+        spec: MMModality,
+        resolved: EmbedsByHash,
+    ):
         grids, pixels = [], []
         for _, seq, item in pending:
             inputs = self.modality_data(seq, spec)
@@ -219,46 +260,49 @@ class MMInputAssembler:
             if inputs.pixel_values is not None:
                 pixels.append(
                     inputs.pixel_values[item.pixel_start:item.pixel_start + item.pixel_rows])
-        grid = torch.cat(grids, dim=0).to(
-            device=self.mm_cache.merged.device, non_blocking=True)
+        grid = torch.cat(grids, dim=0).to(device=self.device, non_blocking=True)
         scattered = self.scatter_pixels_to_ranks(pixels, grid)
-        # Step 3: run the vision tower once for all misses.
         merged, deepstack = self.model.get_mm_embeddings(scattered, grid, spec.name)
-        assert len(deepstack) == self.mm_cache.spec.num_deepstack, (
-            f"模型返回 {len(deepstack)} 份 deepstack 特征,缓存池按 "
-            f"{self.mm_cache.spec.num_deepstack} 份规划的:检查 vision_config")
+        if self.mm_cache is not None:
+            assert len(deepstack) == self.mm_cache.spec.num_deepstack, (
+                f"模型返回 {len(deepstack)} 份 deepstack 特征,缓存池按 "
+                f"{self.mm_cache.spec.num_deepstack} 份规划的:检查 vision_config")
 
-        # Step 4: split the batch output back per item.
+        # 把 batch 输出拆回每个媒体项。
         sizes = [item.embed_rows for _, _, item in pending]
         merged_parts = torch.split(merged, sizes)
         deepstack_parts = [torch.split(part, sizes) for part in deepstack]
-        # Step 5: write items to the pool; items that don't fit are used directly.
         for index, (hash_id, _, _) in enumerate(pending):
             part = merged_parts[index]
             ds_part = [parts[index] for parts in deepstack_parts]
+            if self.mm_cache is None:
+                resolved[hash_id] = ItemEmbeds(part, ds_part)
+                continue
             if self.mm_cache.put(hash_id, part, ds_part) is None:
                 # too big for the pool (or no free space): use this tensor directly
                 resolved[hash_id] = ItemEmbeds(part, ds_part)
             else:
                 self.pins.append(hash_id)
                 resolved[hash_id] = ItemEmbeds(*self.mm_cache.read(hash_id))
-        return resolved, hit_ids
 
     def splice_visible_rows(
         self, rows: list[VisibleSlice], resolved: EmbedsByHash
     ) -> ItemEmbeds:
         """按占位符顺序拼出本步的视觉特征:每段只取自己的可见行。"""
         merged_parts: list[torch.Tensor] = []
-        deepstack_parts: list[list[torch.Tensor]] = [
-            [] for _ in range(self.mm_cache.spec.num_deepstack)]
+        deepstack_parts: list[list[torch.Tensor]] | None = None
         for row in rows:
             embeds = resolved[row.item.hash_id]
+            if deepstack_parts is None:
+                deepstack_parts = [[] for _ in embeds.deepstack]
+            else:
+                assert len(deepstack_parts) == len(embeds.deepstack)
             merged_parts.append(embeds.merged[row.begin:row.begin + row.count])
             for parts, part in zip(deepstack_parts, embeds.deepstack):
                 parts.append(part[row.begin:row.begin + row.count])
         return ItemEmbeds(
             torch.cat(merged_parts, dim=0),
-            [torch.cat(parts, dim=0) for parts in deepstack_parts])
+            [torch.cat(parts, dim=0) for parts in (deepstack_parts or [])])
 
     # pixels 路径
 

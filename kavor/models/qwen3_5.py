@@ -4,15 +4,12 @@ from collections.abc import Callable
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from flash_attn import flash_attn_varlen_func
 from torch import nn
 from transformers import Qwen3_5Config, Qwen3_5TextConfig, Qwen3_5VisionConfig
 from transformers.activations import ACT2FN
 from transformers.utils import torch_compilable_check
-from transformers.utils.generic import (
-    get_max_seqlen,
-    is_flash_attention_requested,
-    maybe_autocast,
-)
+from transformers.utils.generic import maybe_autocast
 from transformers.vision_utils import (
     get_vision_attention_seqlens,
     get_vision_interpolation_indices_and_weights,
@@ -863,44 +860,43 @@ class Qwen3_5VisionAttention(nn.Module):
     ) -> torch.Tensor:
         seq_length = hidden_states.shape[0]
         query_states, key_states, value_states = (
-            self.qkv(hidden_states).reshape(seq_length, 3, self.num_heads, -1).permute(1, 0, 2, 3).unbind(0)
+            self.qkv(hidden_states)
+            .reshape(seq_length, 3, self.num_heads, self.head_dim)
+            .permute(1, 0, 2, 3)
+            .unbind(0)
         )
         cos, sin = position_embeddings
         query_states, key_states = apply_rotary_pos_emb_vision(query_states, key_states, cos, sin)
 
-        query_states = query_states.transpose(0, 1).unsqueeze(0)
-        key_states = key_states.transpose(0, 1).unsqueeze(0)
-        value_states = value_states.transpose(0, 1).unsqueeze(0)
-
-        attention_interface = eager_attention_forward
-
-        if is_flash_attention_requested(self.config):
-            # Flash Attention: Use cu_seqlens for variable length attention
-            max_seqlen = get_max_seqlen(cu_seqlens, self.config, kwargs={"max_seqlen": max_seqlen})
-            attn_output, _ = attention_interface(
-                self,
+        if hidden_states.is_cuda:
+            # 变长打包的视觉塔 attention 走 FlashAttention:每张图的 S×S
+            # 注意力矩阵不落显存(一张 1024px 图 eager softmax 就要 ~900 MiB,
+            # 多图 batch 会直接顶穿 KV 池之外的安全余量)。
+            if max_seqlen is None:
+                max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
+            attn_output = flash_attn_varlen_func(
                 query_states,
                 key_states,
                 value_states,
-                attention_mask=None,
-                scaling=self.scaling,
-                dropout=0.0 if not self.training else self.attention_dropout,
-                cu_seq_lens_q=cu_seqlens,
-                cu_seq_lens_k=cu_seqlens,
-                max_length_q=max_seqlen,
-                max_length_k=max_seqlen,
-                is_causal=False,
-                **kwargs,
+                cu_seqlens_q=cu_seqlens,
+                cu_seqlens_k=cu_seqlens,
+                max_seqlen_q=max_seqlen,
+                max_seqlen_k=max_seqlen,
+                softmax_scale=self.scaling,
+                causal=False,
             )
+            attn_output = attn_output.reshape(seq_length, -1)
         else:
-            # Other implementations: Process each chunk separately
+            # CPU 上只用于调试/测试:保留逐 chunk 的 eager 路径
+            query_states = query_states.transpose(0, 1).unsqueeze(0)
+            key_states = key_states.transpose(0, 1).unsqueeze(0)
+            value_states = value_states.transpose(0, 1).unsqueeze(0)
             lengths = cu_seqlens[1:] - cu_seqlens[:-1]
             splits = [
                 torch.split(tensor, lengths.tolist(), dim=2) for tensor in (query_states, key_states, value_states)
             ]
-
             attn_outputs = [
-                attention_interface(
+                eager_attention_forward(
                     self,
                     q,
                     k,
@@ -909,7 +905,6 @@ class Qwen3_5VisionAttention(nn.Module):
                     scaling=self.scaling,
                     dropout=0.0 if not self.training else self.attention_dropout,
                     is_causal=False,
-                    **kwargs,
                 )[0]
                 for q, k, v in zip(*splits)
             ]

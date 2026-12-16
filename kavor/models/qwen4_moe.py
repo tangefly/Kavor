@@ -92,7 +92,8 @@ class Qwen4MoeVisionConfig(KavorConfig):
         if not getattr(config, "rope_parameters", None):
             config.rope_parameters = dict(DEFAULT_VISION_ROPE)
         # transformers 的 `is_flash_attention_requested()` / `get_max_seqlen()` 会直接读
-        # 这个属性,视觉塔自己也会按它决定走 flash 还是逐段 eager;这里固定 eager。
+        # 这个属性;Kavor 视觉塔自己固定走变长 flash attention(见 Qwen3_5VisionAttention),
+        # 这里把它置成 eager 免得 helper 额外做 host 同步。
         config._attn_implementation = "eager"
         return config
 
