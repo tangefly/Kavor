@@ -31,6 +31,9 @@ class AutoModelForCausalLM:
         )
         model = model_class(hfconfig)
         cls.load_weight(model, hfconfig.name_or_path, use_tqdm)
+        finalize = getattr(model, "finalize_weight_loading", None)
+        if finalize is not None:
+            finalize()
         cls._prepare_quantized_layers(model)
         return model
 

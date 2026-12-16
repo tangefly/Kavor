@@ -15,6 +15,8 @@
 """
 
 import math
+import mmap
+import os
 import re
 
 import torch
@@ -242,28 +244,58 @@ def find_nth_prime_after(start: int, count: int) -> int:
     return prime
 
 
+def _file_mapping_entry(ptr: int) -> tuple[str, int]:
+    """返回地址 ``ptr`` 所在文件映射的 (路径, 文件内字节偏移)。
+
+    safetensors 的 ``get_tensor`` 返回的是文件 mmap 视图;加载期靠这个找到
+    分片在 checkpoint 文件里的真实位置,后续就不需要保留这张大表。
+    """
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            fields = line.split(maxsplit=5)
+            low, high = (int(bound, 16) for bound in fields[0].split("-"))
+            if low <= ptr < high:
+                path = fields[5].rstrip("\n") if len(fields) > 5 else ""
+                return path, ptr - low + int(fields[2], 16)
+    return "", 0
+
+
 class NgramEmbeddingTable(nn.Module):
-    """PLE 的 n-gram 码表:FP8(e4m3)+ per-tensor 标量 scale,按 rank 切行,常驻 CPU。
+    """PLE 的 n-gram 码表:FP8(e4m3)+ per-tensor 标量 scale。
 
     checkpoint 把整张 ~160M x 128 的表按行切成 ``shard_{i}.weight``,外加一个标量
     ``weight_scale``(不在 128x128 block 量化里,所以不能走 Fp8BlockLinearMethod)。
-    这里每 rank 只留自己那段行,查表后乘 scale 反量化;跨 rank 的行靠 all_reduce 补。
 
-    整表 19.07 GiB,TP2 下每 rank 也要 9.54 GiB,显存放不下,所以**权重留在 CPU**
-    (:attr:`device`),只有查表结果搬回 GPU。用例:prefill 16k token 约 32 MB H2D。
+    默认模式按 rank 切行并常驻 CPU(:attr:`device`),查表后乘 scale 反量化;跨 rank
+    的行靠 all_reduce 补。整表 19.07 GiB,TP2 下每 rank 也要 9.54 GiB,显存放不下,
+    所以权重留在 CPU,只有查表结果搬回 GPU。用例:prefill 16k token 约 32 MB H2D。
+
+    ``disk_offload=True`` 时不分配常驻表:加载期只记录每个分片在 safetensors 文件里
+    的路径和字节偏移,查表时用 ``preadv`` 按行读取(参考 vLLM Qwen4Exp 的
+    ``disk_offload``)。各 rank 都读完整行,不按 TP 切分,因此也不需要 all_reduce;
+    代价是每步查表会触发对模型文件的随机读,依赖 SSD 和 OS page cache。
     """
 
     def __init__(self, num_embeddings: int, embedding_dim: int,
-                 device: str | torch.device = "cpu"):
+                 device: str | torch.device = "cpu", disk_offload: bool = False):
         super().__init__()
         self.tp_size = dist.get_world_size()
         self.tp_rank = dist.get_rank()
-        assert num_embeddings % self.tp_size == 0, (
-            f"n-gram 码表行数({num_embeddings})不能被 tensor_parallel_size={self.tp_size} 整除")
         self.num_embeddings = num_embeddings
-        self.rows_per_rank = num_embeddings // self.tp_size
-        self.vocab_start_index = self.rows_per_rank * self.tp_rank
-        self.vocab_end_index = self.vocab_start_index + self.rows_per_rank
+        self.embedding_dim = embedding_dim
+        self.disk_offload = disk_offload
+        # disk offload 由各 rank 读完整行,不需要按 TP 切行与 all_reduce
+        self.row_sharded = not disk_offload
+        if self.row_sharded:
+            assert num_embeddings % self.tp_size == 0, (
+                f"n-gram 码表行数({num_embeddings})不能被 tensor_parallel_size={self.tp_size} 整除")
+            self.rows_per_rank = num_embeddings // self.tp_size
+            self.vocab_start_index = self.rows_per_rank * self.tp_rank
+            self.vocab_end_index = self.vocab_start_index + self.rows_per_rank
+        else:
+            self.rows_per_rank = 0
+            self.vocab_start_index = 0
+            self.vocab_end_index = num_embeddings
         # ModelRunner 里 set_default_device("cuda"),CPU 常驻必须显式指定
         self.weight = nn.Parameter(
             torch.empty(self.rows_per_rank, embedding_dim, dtype=torch.float8_e4m3fn,
@@ -271,9 +303,29 @@ class NgramEmbeddingTable(nn.Module):
             requires_grad=False)
         self.weight_scale = nn.Parameter(
             torch.ones(1, dtype=torch.bfloat16, device=device), requires_grad=False)
+        self._row_bytes = embedding_dim * self.weight.element_size()
+
+        # disk offload 状态:分片下标 → (文件路径, 文件内字节偏移, 行数)
+        self._disk_shards: dict[int, tuple[str, int, int]] = {}
+        self._disk_bound = False
+        self._fds: dict[str, int] = {}
+        self._shard_size = 0
+        self._shard_fds: torch.Tensor | None = None
+        self._shard_bases: torch.Tensor | None = None
+
+    @property
+    def needs_tp_reduce(self) -> bool:
+        """常驻模式按 rank 切行时,查表结果需要跨 rank all_reduce。"""
+        return self.row_sharded and self.tp_size > 1
 
     def load_shard(self, shard_index: int, loaded_weight: torch.Tensor) -> int:
-        """把 ``shard_{index}`` 落到自己负责的行区间,返回实际写入的行数。"""
+        """把 ``shard_{index}`` 落到自己负责的行区间,返回实际写入的行数。
+
+        disk offload 下不复制权重,只记录分片文件位置。
+        """
+        if self.disk_offload:
+            self._accept_shard(shard_index, loaded_weight)
+            return loaded_weight.shape[0]
         shard_start = shard_index * loaded_weight.shape[0]
         shard_end = shard_start + loaded_weight.shape[0]
         lo, hi = max(shard_start, self.vocab_start_index), min(shard_end, self.vocab_end_index)
@@ -283,13 +335,114 @@ class NgramEmbeddingTable(nn.Module):
             loaded_weight[lo - shard_start : hi - shard_start])
         return hi - lo
 
+    def _accept_shard(self, shard_index: int, loaded_weight: torch.Tensor) -> None:
+        """记录一个分片在 checkpoint 文件里的位置,不读取权重内容。"""
+        if self._disk_bound:
+            raise RuntimeError("n-gram 码表 disk offload 不支持重新加载权重")
+        if loaded_weight.dtype != self.weight.dtype:
+            raise ValueError(
+                f"n-gram 码表分片 {shard_index} 的 dtype {loaded_weight.dtype} 与表 "
+                f"{self.weight.dtype} 不一致;disk offload 按原样读取,不做转换")
+        if loaded_weight.dim() != 2 or loaded_weight.shape[1] != self.embedding_dim:
+            raise ValueError(
+                f"n-gram 码表分片 {shard_index} 形状 {tuple(loaded_weight.shape)} "
+                f"不符合 (rows, {self.embedding_dim})")
+        if not loaded_weight.is_contiguous():
+            raise ValueError(f"n-gram 码表分片 {shard_index} 不是连续内存视图")
+        if shard_index in self._disk_shards:
+            raise ValueError(f"n-gram 码表分片 {shard_index} 重复")
+        path, offset = _file_mapping_entry(loaded_weight.data_ptr())
+        if not path or not os.path.isfile(path):
+            raise ValueError(
+                f"n-gram 码表分片 {shard_index} 不是文件映射视图"
+                f"({path or 'anonymous'});disk offload 需要 safetensors 检查点")
+        self._disk_shards[shard_index] = (path, offset, loaded_weight.shape[0])
+
+    def bind_disk_shards(self) -> None:
+        """校验 disk offload 分片覆盖整张表,并打开只读文件描述符。"""
+        if not self.disk_offload or self._disk_bound:
+            return
+        if not self._disk_shards:
+            raise ValueError("n-gram 码表没有加载到任何 disk offload 分片")
+        count = len(self._disk_shards)
+        if sorted(self._disk_shards) != list(range(count)):
+            raise ValueError(
+                f"n-gram 码表分片下标不连续: {sorted(self._disk_shards)[:5]}")
+        shard_size = (self.num_embeddings + count - 1) // count
+        for index, (_, _, rows) in sorted(self._disk_shards.items()):
+            expected = min(shard_size, self.num_embeddings - index * shard_size)
+            if rows != expected:
+                raise ValueError(
+                    f"n-gram 码表分片 {index} 有 {rows} 行,期望 {expected} 行"
+                    f"(总行数 {self.num_embeddings} 分 {count} 片)")
+        fds = torch.zeros(count, dtype=torch.long, device="cpu")
+        bases = torch.zeros(count, dtype=torch.long, device="cpu")
+        for index, (path, offset, _) in self._disk_shards.items():
+            if path not in self._fds:
+                self._fds[path] = os.open(path, os.O_RDONLY)
+            fds[index] = self._fds[path]
+            bases[index] = offset
+        self._shard_size = shard_size
+        self._shard_fds = fds
+        self._shard_bases = bases
+        self._disk_shards.clear()
+        self._disk_bound = True
+
+    def _read_rows(self, ids: torch.Tensor, rows: torch.Tensor) -> None:
+        """把排序去重后的 ``ids`` 从分片文件读进 uint8 缓冲 ``rows``。"""
+        shard = ids // self._shard_size
+        local = ids - shard * self._shard_size
+        fds, bases = self._shard_fds, self._shard_bases
+        row_bytes = rows.shape[1]
+        start = bases[shard] + local * row_bytes
+        page = mmap.PAGESIZE
+        first = start // page
+        last = (start + row_bytes - 1) // page
+        run = torch.ones_like(first, dtype=torch.bool)
+        run[1:] = (first[1:] > last[:-1] + 1) | (shard[1:] != shard[:-1])
+        # 先把每个连续页区间交给内核预取,再做逐行 preadv
+        for fd, lo, hi in zip(
+            fds[shard[run]].tolist(),
+            first[run].tolist(),
+            last[run.roll(-1)].tolist(),
+        ):
+            os.posix_fadvise(fd, lo * page, (hi - lo + 1) * page,
+                             os.POSIX_FADV_WILLNEED)
+        for row, fd, offset in zip(rows.numpy(), fds[shard].tolist(), start.tolist()):
+            if os.preadv(fd, [row], offset) != row_bytes:
+                raise ValueError(
+                    f"n-gram 码表分片文件 {os.readlink(f'/proc/self/fd/{fd}')} "
+                    f"在偏移 {offset} 处被截断")
+
+    def _lookup_disk(self, ids: torch.Tensor) -> torch.Tensor:
+        """``ids`` 在 CPU 上;从 checkpoint 文件按行读取并反量化,返回 CPU bf16。"""
+        if not self._disk_bound:
+            raise RuntimeError("n-gram 码表的 disk 分片尚未绑定,请先 bind_disk_shards()")
+        with torch.no_grad():
+            out_shape = (*ids.shape, self.embedding_dim)
+            flat = ids.reshape(-1).to(torch.long)
+            if flat.numel() == 0:
+                return torch.empty(out_shape, dtype=torch.bfloat16, device="cpu")
+            unique, inverse = torch.unique(flat, return_inverse=True)
+            if int(unique[0]) < 0 or int(unique[-1]) >= self.num_embeddings:
+                raise IndexError(
+                    f"n-gram id 超出码表范围 [0, {self.num_embeddings}): "
+                    f"[{int(unique[0])}, {int(unique[-1])}]")
+            raw = torch.empty(
+                (unique.numel(), self._row_bytes), dtype=torch.uint8, device="cpu")
+            self._read_rows(unique, raw)
+            rows = raw.view(self.weight.dtype).to(torch.bfloat16) * self.weight_scale
+            return rows[inverse].view(out_shape)
+
     def forward(self, ids: torch.Tensor) -> torch.Tensor:
         """``ids`` 在 GPU 上;(T, heads) → (T, heads, dim) bf16,已反量化回 GPU。"""
+        if self.disk_offload:
+            return self.lookup_host(ids.to("cpu")).to(ids.device, non_blocking=True)
         # 掩码/查表/反量化都在 CPU 做完再搬一次,避免半张表来回搬
         device = ids.device
         ids = ids.to("cpu")
         mask = None
-        if self.tp_size > 1:
+        if self.needs_tp_reduce:
             mask = (ids >= self.vocab_start_index) & (ids < self.vocab_end_index)
             ids = mask * (ids - self.vocab_start_index)
         out = F.embedding(ids, self.weight).to(torch.bfloat16) * self.weight_scale
@@ -301,15 +454,18 @@ class NgramEmbeddingTable(nn.Module):
         return out
 
     def lookup_host(self, ids: torch.Tensor) -> torch.Tensor:
-        """``ids`` 在 CPU 上;(T, heads) → (T, heads, dim) bf16(只有本 rank 的行区间)。
+        """``ids`` 在 CPU 上;(T, heads) → (T, heads, dim) bf16。
 
+        常驻模式只返回本 rank 的行区间;disk offload 返回完整行。
         CUDA graph 的 decode 前处理用:查表完全在 host 上做,不碰 GPU,也不做
         all_reduce(调用方把各 rank 的分片搬上去后统一 reduce 一次),所以图里
         不会出现任何 host 同步。
         """
+        if self.disk_offload:
+            return self._lookup_disk(ids)
         with torch.no_grad():
             mask = None
-            if self.tp_size > 1:
+            if self.needs_tp_reduce:
                 mask = (ids >= self.vocab_start_index) & (ids < self.vocab_end_index)
                 ids = mask * (ids - self.vocab_start_index)
             out = F.embedding(ids, self.weight).to(torch.bfloat16) * self.weight_scale
@@ -376,7 +532,9 @@ class Qwen4MoeTextNGramEmbedding(nn.Module):
 
         divisor = config.make_ngram_vocab_size_divisible_by
         padded_vocab_size = math.ceil(total / divisor) * divisor
-        self.ngram_embedding = NgramEmbeddingTable(padded_vocab_size, head_dim_per_ngram)
+        self.ngram_embedding = NgramEmbeddingTable(
+            padded_vocab_size, head_dim_per_ngram,
+            disk_offload=bool(getattr(config, "ngram_disk_offload", False)))
 
         # checkpoint 里就是这几张表(不在参数里的 buffer 加载不到,统一注册成只读参数)
         self.layer_multipliers = nn.Parameter(
@@ -416,7 +574,8 @@ class Qwen4MoeTextNGramEmbedding(nn.Module):
     def embed_host(self, token_history: torch.Tensor) -> torch.Tensor:
         """host 版(参数/表都在 CPU):``(T, ngram_size)`` → ``(T, ple_embed_dim)`` bf16。
 
-        只含本 rank 的行分片;调用方负责 H2D 和跨 rank all_reduce。
+        常驻模式只含本 rank 的行分片,调用方负责 H2D 和跨 rank all_reduce;
+        disk offload 返回完整行,不需要 all_reduce。两者都负责 H2D。
         """
         multipliers, vocab_sizes, offsets = self._host_tables()
         ngram_ids = ngram_ids_from_history(
@@ -531,7 +690,7 @@ class Qwen4MoeTextPLELayer(nn.Module):
                 (bs, emb.shape[-1]), dtype=emb.dtype, device="cpu", pin_memory=True)
         self._pinned_embed[:bs].copy_(emb)
         embed[:bs].copy_(self._pinned_embed[:bs], non_blocking=True)
-        if self.ple_embedding.ngram_embedding.tp_size > 1:
+        if self.ple_embedding.ngram_embedding.needs_tp_reduce:
             dist.all_reduce(embed[:bs])
 
     def _advance_recurrent_state(self, slot_ids: torch.Tensor | None,
@@ -1164,6 +1323,11 @@ class Qwen4MoeForCausalLM(Qwen3_5MoeForCausalLM):
         """CUDA graph 外的前处理:把本步的 PLE embedding 算好放进静态 buffer。"""
         for layer in self._ple_layers:
             layer.prepare_step(input_ids_host, bs)
+
+    def finalize_weight_loading(self) -> None:
+        """权重加载完后绑定 PLE 码表的 disk offload 分片(常驻模式为空操作)。"""
+        for layer in self._ple_layers:
+            layer.ple_embedding.ngram_embedding.bind_disk_shards()
 
     def resolve_stacked_weight(self, weight_name: str, loaded_weight: torch.Tensor):
         match = self._EXPERT_KEY.match(weight_name)

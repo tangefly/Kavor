@@ -4,8 +4,10 @@ QSA 的可见集合语义是这一段最容易写错的地方,单独覆盖:
 选中的完整块 + 当前未满块到本 query 为止的尾巴。
 """
 
-import torch
+import os
+
 import pytest
+import torch
 
 from kavor.kernels.attention.qsa import (
     build_mask as build_qsa_mask,
@@ -183,3 +185,145 @@ def test_ple_ngram_ids_match_reference_formula():
                 mixed ^= int(history[row, position]) * int(multipliers[position])
             expected = mixed % int(vocab_sizes[index]) + int(offsets[index])
             assert int(got[row, index]) == expected, (row, index)
+
+
+# ---------------------------------------------------------------------------
+# PLE 码表的 disk offload(参考 vLLM Qwen4Exp EngramConfig.disk_offload)
+# ---------------------------------------------------------------------------
+
+def _mock_ngram_dist(monkeypatch, tp_size: int = 1, tp_rank: int = 0) -> None:
+    from kavor.models import qwen4_moe
+
+    monkeypatch.setattr(qwen4_moe.dist, "get_world_size", lambda: tp_size)
+    monkeypatch.setattr(qwen4_moe.dist, "get_rank", lambda: tp_rank)
+
+
+def _write_ngram_checkpoint(path, rows: int, dim: int, parts: int):
+    from safetensors.torch import save_file
+
+    values = torch.linspace(-2.0, 2.0, rows * dim).reshape(rows, dim)
+    weight = values.to(torch.float8_e4m3fn)
+    scale = torch.tensor([0.25], dtype=torch.bfloat16)
+    tensors = {
+        f"shard_{index}.weight": shard.contiguous().clone()
+        for index, shard in enumerate(weight.chunk(parts))
+    }
+    tensors["weight_scale"] = scale
+    save_file(tensors, path)
+    return weight, scale
+
+
+def _make_disk_table(monkeypatch, tmp_path, *, tp_size: int = 1, tp_rank: int = 0,
+                     rows: int = 24, dim: int = 16, parts: int = 3):
+    pytest.importorskip("flash_attn")
+    from safetensors import safe_open
+
+    from kavor.models import qwen4_moe
+
+    _mock_ngram_dist(monkeypatch, tp_size, tp_rank)
+    path = tmp_path / "model.safetensors"
+    weight, scale = _write_ngram_checkpoint(path, rows, dim, parts)
+    table = qwen4_moe.NgramEmbeddingTable(rows, dim, disk_offload=True)
+    assert table.weight.numel() == 0
+    with safe_open(path, framework="pt") as checkpoint:
+        for index in range(parts):
+            table.load_shard(index, checkpoint.get_tensor(f"shard_{index}.weight"))
+        table.weight_scale.data.copy_(checkpoint.get_tensor("weight_scale"))
+    table.bind_disk_shards()
+    reference = weight.to(torch.bfloat16) * scale
+    return table, reference, path
+
+
+def test_ngram_disk_offload_lookup_matches_resident_table(monkeypatch, tmp_path):
+    table, reference, _ = _make_disk_table(monkeypatch, tmp_path)
+    ids = torch.tensor(
+        [[0, 8], [7, 9], [23, 23], [16, 0], [5, 18]], dtype=torch.long)
+
+    want = reference[ids]
+    assert torch.equal(table.lookup_host(ids), want)
+    # forward 在 CPU 输入上也能跑通(结果搬回 ids.device)
+    assert torch.equal(table(ids), want)
+
+    empty = table.lookup_host(torch.empty((0, 2), dtype=torch.long))
+    assert empty.shape == (0, 2, 16) and empty.dtype == torch.bfloat16
+
+
+def test_ngram_disk_offload_handles_uneven_last_shard(monkeypatch, tmp_path):
+    # 25 行切 3 片 → 9 / 9 / 7 行
+    table, reference, _ = _make_disk_table(
+        monkeypatch, tmp_path, rows=25, dim=16, parts=3)
+    ids = torch.tensor([[8, 9], [16, 17], [24, 0]], dtype=torch.long)
+    assert torch.equal(table.lookup_host(ids), reference[ids])
+
+
+@pytest.mark.parametrize("tp_rank", [0, 1])
+def test_ngram_disk_offload_serves_full_rows_under_tp(monkeypatch, tmp_path, tp_rank):
+    table, reference, _ = _make_disk_table(
+        monkeypatch, tmp_path, tp_size=2, tp_rank=tp_rank)
+    assert table.needs_tp_reduce is False
+    ids = torch.tensor([[3, 21], [8, 8]], dtype=torch.long)
+    # 每个 rank 都能拿到完整行,不依赖 all_reduce(这里没有初始化进程组)
+    assert torch.equal(table.lookup_host(ids), reference[ids])
+    assert torch.equal(table(ids), reference[ids])
+
+
+def test_ngram_disk_offload_rejects_non_file_backed_shard(monkeypatch, tmp_path):
+    pytest.importorskip("flash_attn")
+    from kavor.models import qwen4_moe
+
+    _mock_ngram_dist(monkeypatch)
+    table = qwen4_moe.NgramEmbeddingTable(24, 16, disk_offload=True)
+    weight = torch.zeros((8, 16), dtype=torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="不是文件映射视图"):
+        table.load_shard(0, weight)
+
+
+def test_ngram_disk_offload_rejects_dtype_mismatch(monkeypatch, tmp_path):
+    pytest.importorskip("flash_attn")
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    from kavor.models import qwen4_moe
+
+    _mock_ngram_dist(monkeypatch)
+    path = tmp_path / "bf16.safetensors"
+    save_file({"shard_0.weight": torch.zeros((8, 16), dtype=torch.bfloat16)}, path)
+    table = qwen4_moe.NgramEmbeddingTable(24, 16, disk_offload=True)
+    with safe_open(path, framework="pt") as checkpoint:
+        with pytest.raises(ValueError, match="dtype"):
+            table.load_shard(0, checkpoint.get_tensor("shard_0.weight"))
+
+
+def test_ngram_disk_offload_rejects_incomplete_or_gapped_shards(monkeypatch, tmp_path):
+    pytest.importorskip("flash_attn")
+    from safetensors import safe_open
+
+    from kavor.models import qwen4_moe
+
+    _mock_ngram_dist(monkeypatch)
+    path = tmp_path / "model.safetensors"
+    _write_ngram_checkpoint(path, 24, 16, 3)
+    with safe_open(path, framework="pt") as checkpoint:
+        for indices, error in (([0, 1], "期望"), ([0, 2], "不连续")):
+            table = qwen4_moe.NgramEmbeddingTable(24, 16, disk_offload=True)
+            for index in indices:
+                table.load_shard(index, checkpoint.get_tensor(f"shard_{index}.weight"))
+            with pytest.raises(ValueError, match=error):
+                table.bind_disk_shards()
+
+
+def test_ngram_disk_offload_fails_on_truncated_file(monkeypatch, tmp_path):
+    table, _, path = _make_disk_table(monkeypatch, tmp_path)
+    # 文件末尾是 2 字节 weight_scale + 最后一片最后一行;裁掉 6 字节让最后一行读不满
+    os.truncate(path, path.stat().st_size - 6)
+    with pytest.raises(ValueError, match="截断"):
+        table.lookup_host(torch.tensor([[23, 23]], dtype=torch.long))
+
+
+def test_ngram_disk_offload_rejects_reload(monkeypatch, tmp_path):
+    from safetensors import safe_open
+
+    table, _, path = _make_disk_table(monkeypatch, tmp_path)
+    with safe_open(path, framework="pt") as checkpoint:
+        with pytest.raises(RuntimeError, match="重新加载"):
+            table.load_shard(0, checkpoint.get_tensor("shard_0.weight"))

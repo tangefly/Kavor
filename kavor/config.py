@@ -56,6 +56,10 @@ class Config:
     enforce_eager: bool = False
     profile: bool = False
 
+    # Qwen4 PLE 的 n-gram 大码表默认常驻 CPU;打开后不分配常驻表,查表时直接按行
+    # 读取模型目录里的 safetensors 分片文件(需要模型目录在 SSD 上且服务期间不被改动)。
+    ngram_disk_offload: bool = False
+
     # Model loading. 默认允许模型目录里的自定义 config / tokenizer 代码;
     # 只加载可信来源的本地模型,--no-trust-remote-code 可以关掉。
     trust_remote_code: bool = True
@@ -85,6 +89,12 @@ class Config:
         max_position_embeddings = self.text_config.max_position_embeddings
         self.max_model_len = min(self.max_model_len, max_position_embeddings)
 
+        if self.ngram_disk_offload and not getattr(self.text_config, "ple_layer_ids", None):
+            raise ValueError(
+                "--ngram-disk-offload 只支持带 n-gram/PLE 词表的模型(例如 Qwen4)")
+        # 模型侧从 text_config 读取这个运行时开关
+        self.text_config.ngram_disk_offload = self.ngram_disk_offload
+
     def __str__(self) -> str:
         """Flat `key=value` dump of the resolved runtime config (vLLM-style).
 
@@ -113,6 +123,7 @@ class Config:
             f"mm_cache_size_gb={self.mm_cache_size_gb}, "
             f"enforce_eager={self.enforce_eager}, "
             f"profile={self.profile}, "
+            f"ngram_disk_offload={self.ngram_disk_offload}, "
             f"trust_remote_code={self.trust_remote_code}, "
             f"rdzv_port={self.rdzv_port}"
         )

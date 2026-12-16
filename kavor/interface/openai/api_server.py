@@ -319,6 +319,7 @@ def run(args: argparse.Namespace):
         enforce_eager=args.enforce_eager,
         trust_remote_code=args.trust_remote_code,
         snapshot_decode_states=getattr(args, "snapshot_decode_states", False),
+        ngram_disk_offload=getattr(args, "ngram_disk_offload", False),
     )
     app = build_app(args, engine)
     uvicorn.run(app, host=args.host, port=args.port)

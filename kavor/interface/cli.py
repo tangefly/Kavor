@@ -28,6 +28,11 @@ def add_server_args(parser: argparse.ArgumentParser):
         help="mm embedding 缓存池大小(GiB),在 KV 池之前预留;0 表示不占显存")
     parser.add_argument("--enforce-eager", action="store_true")
     parser.add_argument(
+        "--ngram-disk-offload", action="store_true",
+        help="Qwen4 的 n-gram 大词表不常驻内存,查表时直接从模型目录的 safetensors "
+             "分片按行读取(走 SSD/page cache)。适合内存较小的机器;需要 safetensors "
+             "格式的 checkpoint,且服务期间模型目录保持可读、文件不要改动")
+    parser.add_argument(
         "--snapshot-decode-states", action="store_true",
         help="decode 阶段也冻结线性注意力状态快照(默认关)。只在生成内容会被后续请求"
              "原样复用时才有收益(非 thinking 模式、agent 回灌完整输出);"
