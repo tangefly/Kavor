@@ -2,6 +2,8 @@ import os
 import platform
 import sys
 
+from kavor.utils.logger import should_color
+
 _DISABLE_ENV = "KAVOR_NO_BANNER"
 _TAGLINE = "a lightweight vLLM implementation"
 
@@ -70,9 +72,7 @@ def render_banner(version: str | None = None,
 
 
 def _supports_color(stream) -> bool:
-    if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
-        return False
-    return bool(getattr(stream, "isatty", lambda: False)())
+    return should_color(stream)
 
 
 def print_banner(info: dict[str, str] | None = None,

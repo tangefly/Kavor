@@ -49,6 +49,19 @@ class _ColorFormatter(logging.Formatter):
         return super().format(record)
 
 
+def should_color(stream) -> bool:
+    """是否给日志/横幅上色。支持 NO_COLOR / FORCE_COLOR / CLICOLOR_FORCE。"""
+    if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
+        return False
+    force = os.environ.get("FORCE_COLOR")
+    if force is not None:
+        return force != "0"
+    clicolor_force = os.environ.get("CLICOLOR_FORCE")
+    if clicolor_force is not None:
+        return clicolor_force not in ("", "0")
+    return bool(getattr(stream, "isatty", lambda: False)())
+
+
 _LEVEL_NAMES = getattr(logging, "getLevelNamesMapping", lambda: logging._nameToLevel)
 
 
@@ -79,7 +92,7 @@ def setup_logging(level: int | str | None = None, *, rank: int | None = None) ->
 
     prefix = f"[rank {rank}] " if rank is not None else ""
     fmt = f"%(levelname)s %(asctime)s {prefix}%(location)s %(message)s"
-    use_color = sys.stderr.isatty() and not os.environ.get("NO_COLOR")
+    use_color = should_color(sys.stderr)
     own[0].setFormatter(_ColorFormatter(fmt, _DATE_FORMAT, use_color=use_color))
 
     logger.setLevel(resolved)
