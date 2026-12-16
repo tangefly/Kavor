@@ -24,22 +24,14 @@ WORKER_KILL_TIMEOUT = 5.0
 
 
 def validate_prompt_length(seq: Sequence, config: Config) -> None:
-    """Admission checks: multimodal prompts must fit in one step; text prompts may chunk.
+    """Admission checks for the model's position window.
 
-    Text prefill is split into chunks by ``max_num_batched_tokens`` in the
-    Scheduler, so it may exceed the per-step budget; multimodal prefill is not
-    chunked, so an oversized prompt would never be scheduled. Generation also
-    must not exceed the model's position limit, so ``max_tokens`` is clamped to
-    the remaining window.
+    Prefill (both text and multimodal) is split into chunks by
+    ``max_num_batched_tokens`` in the Scheduler, so a prompt may exceed the
+    per-step budget. Generation must stay within the model's position limit, so
+    ``max_tokens`` is clamped to the remaining window.
     """
     prompt_len = seq.num_prompt_tokens
-    if seq.is_multimodal and prompt_len > config.max_num_batched_tokens:
-        raise ValueError(
-            f"multimodal prompt has {prompt_len} tokens, more than "
-            f"max_num_batched_tokens ({config.max_num_batched_tokens}): "
-            "multimodal prefill is not chunked, so an oversized prompt would "
-            "wait forever. Raise --max-num-batched-tokens, or use smaller "
-            "images / fewer frames")
     if prompt_len >= config.max_model_len:
         raise ValueError(
             f"prompt has {prompt_len} tokens, which leaves no room for "

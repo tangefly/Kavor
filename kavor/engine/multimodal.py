@@ -80,6 +80,73 @@ def takes_pretokenized_ids(processor) -> bool:
     return "input_ids" in parameters
 
 
+def _processor_size(preprocessor, key: str):
+    """读取预处理器配置里的 size 字段(如 ``shortest_edge``)。"""
+    size = getattr(preprocessor, "size", None)
+    if size is not None:
+        if hasattr(size, "get"):
+            value = size.get(key)
+        else:
+            value = getattr(size, key, None)
+        if value is not None:
+            return value
+    return getattr(preprocessor, key, None)
+
+
+def resize_kwargs_for_processor(processor, max_pixels: int | None) -> dict:
+    """把 ``max_pixels`` 换成 processor 真正生效的 per-modality kwargs。
+
+    transformers 5.x 的 Qwen2VLImageProcessor 只在调用时同时收到
+    ``min_pixels`` 和 ``max_pixels`` 才会覆盖 ``size``;只传 ``max_pixels``
+    会被静默忽略,退回 checkpoint 自己的 size(如 Qwen4 的 16777216 像素,
+    一张图就能展开成 16384 个视觉 token,顶满整个 prefill 预算)。
+
+    视频同理:Qwen3VLVideoProcessor 的 ``max_pixels`` 是整段视频的总像素预算,
+    单帧上限要通过 ``cap_pixels_per_frame`` + ``max_video_tokens`` 表达,否则
+    帧数一多 token 数仍会失控。
+    """
+    if not max_pixels:
+        return {}
+    image_processor = getattr(processor, "image_processor", None)
+    image_kwargs = {"max_pixels": max_pixels}
+    # 保留 checkpoint 的最短边下限,避免小图被放大;老版本没有 size 时退回
+    # 原来只传 max_pixels 的行为。
+    min_pixels = _processor_size(image_processor, "shortest_edge")
+    if min_pixels is not None:
+        image_kwargs["min_pixels"] = min_pixels
+
+    kwargs = {"images_kwargs": image_kwargs}
+
+    video_processor = getattr(processor, "video_processor", None)
+    if video_processor is not None:
+        patch_size = getattr(video_processor, "patch_size", None)
+        if patch_size is None:
+            patch_size = getattr(image_processor, "patch_size", None)
+        merge_size = getattr(video_processor, "merge_size", None)
+        if merge_size is None:
+            merge_size = getattr(image_processor, "merge_size", None)
+        if patch_size and merge_size:
+            # 单帧像素上限 -> 合并后的视觉 token 数;与 smart_resize 的
+            # frame_cap = max_video_tokens * (patch_size * merge_size)^2 对齐。
+            max_video_tokens = max(1, max_pixels // (patch_size * merge_size) ** 2)
+            kwargs["videos_kwargs"] = {
+                "cap_pixels_per_frame": True,
+                "max_video_tokens": max_video_tokens,
+            }
+    return kwargs
+
+
+def merge_processor_kwargs(base: dict, overrides: dict | None) -> dict:
+    """合并 processor kwargs;嵌套的 images_kwargs / videos_kwargs 按键合并。"""
+    merged = dict(base)
+    for key, value in (overrides or {}).items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = {**merged[key], **value}
+        else:
+            merged[key] = value
+    return merged
+
+
 @dataclass
 class ModalityData:
     """一种模态的 processor 输出 + 引擎侧的位置/身份簿记。
@@ -162,9 +229,8 @@ class PromptInputs:
             messages, tokenize=False, add_generation_prompt=True, **template_kwargs)
         if processor:
             mm_kwargs = {"return_tensors": "pt"}
-            if max_pixels:
-                mm_kwargs["images_kwargs"] = {"max_pixels": max_pixels}
-            mm_kwargs.update(processor_kwargs or {})
+            mm_kwargs.update(resize_kwargs_for_processor(processor, max_pixels))
+            mm_kwargs = merge_processor_kwargs(mm_kwargs, processor_kwargs)
             if takes_pretokenized_ids(processor):
                 # 走 ids 入口,而不是把渲染好的 prompt 整段重新分词:整段 text 分不出
                 # 模板脚手架和用户内容,content 里字面量形式的 <|video_pad|> /

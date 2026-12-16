@@ -5,8 +5,8 @@
 
 视频解码走 ffmpeg(这个环境里没有 torchcodec/decord/av),见 video_frames_from_path。
 3s 视频按 2fps 抽 6 帧 = 3 个时域 patch(T=帧数/2),720p 每个时域 patch
-880 个 vision token,总共两千多 token;抽太密会直接被 max_num_batched_tokens
-挡住(多模态 prefill 不切分)。
+880 个 vision token,总共两千多 token;超过 max_num_batched_tokens 的部分会自动
+分块 prefill。
 
     python examples/example_video.py --video examples/data/bbb_3s_720p.mp4
 """

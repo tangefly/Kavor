@@ -13,7 +13,7 @@ def add_server_args(parser: argparse.ArgumentParser):
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument(
         "--max-num-batched-tokens", type=int, default=16384,
-        help="单步调度的 token 预算;超过预算的文本 prompt 会自动分块 prefill")
+        help="单步调度的 token 预算;超过预算的 prompt 会自动分块 prefill")
     parser.add_argument("--max-num-seqs", type=int, default=512)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     parser.add_argument(

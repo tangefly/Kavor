@@ -6,6 +6,7 @@
 
 import pytest
 
+from kavor.engine.multimodal import MMInputs, ModalityData
 from kavor.engine.scheduler import Scheduler
 from kavor.engine.sequence import SequenceStatus
 
@@ -79,6 +80,17 @@ def test_chunked_prefill_splits_by_token_budget(make_seq, make_config):
     assert seq.num_completion_tokens == 1
 
     assert drive(sched) == [False]               # decode 到 max_tokens=2 结束
+
+
+def test_chunked_prefill_applies_to_multimodal(make_seq, make_config):
+    """长多模态 prompt(如长文本历史 + 一张图)也要按预算分块,不能一直卡在 waiting。"""
+    sched = Scheduler(make_config(max_num_batched_tokens=4))
+    seq = make_seq(
+        list(range(10)), max_tokens=2, mm_inputs=MMInputs(image=ModalityData()))
+    sched.add(seq)
+
+    assert prefill(sched, seq) == [4, 4, 2]
+    assert drive(sched) == [False]
 
 
 def test_prefill_batches_multiple_seqs(make_seq, make_config):
@@ -224,6 +236,17 @@ def test_linear_prefill_stops_at_the_last_complete_block(make_seq, make_config):
     assert seq.is_finished
     assert len(bm.linear_hash_to_block_id) == 1  # 只有 8 这一处快照
     assert len(bm.free_block_ids) == 62
+
+
+def test_linear_chunked_prefill_applies_to_multimodal(make_seq, make_config):
+    """线性注意力路径同样要能分块;每段仍然停在 block 边界上。"""
+    sched = linear_scheduler(make_config, max_num_batched_tokens=8, num_kvcache_blocks=32)
+    seq = make_seq(
+        list(range(18)), max_tokens=2, mm_inputs=MMInputs(image=ModalityData()))
+    sched.add(seq)
+
+    assert prefill(sched, seq) == [8, 8, 2]
+    assert drive(sched) == [False]
 
 
 def test_linear_prefill_snapshots_only_at_segment_ends(make_seq, make_config):

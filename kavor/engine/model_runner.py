@@ -586,6 +586,8 @@ class ModelRunner:
             seqlen_k = end
             input_ids.extend(seq[start:end])
             if has_mm:
+                # Mixed batches put text and multimodal sequences together: all of
+                # their positions need the (3, tokens) M-RoPE layout.
                 positions.append(self.position_ids(seq, start, end))
             else:
                 positions.extend(range(start, end))

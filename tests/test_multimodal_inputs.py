@@ -13,8 +13,14 @@ Qwen4 的 processor 有 ``__call__(input_ids=...)`` 入口,只有在这条路上
 from types import SimpleNamespace
 
 import torch
+from PIL import Image
 
-from kavor.engine.multimodal import PromptInputs, takes_pretokenized_ids
+from kavor.engine.multimodal import (
+    PromptInputs,
+    merge_processor_kwargs,
+    resize_kwargs_for_processor,
+    takes_pretokenized_ids,
+)
 
 
 class FakeTokenizer:
@@ -39,18 +45,23 @@ class FakeTokenizer:
 class FakeQwen4Processor:
     """模拟 Qwen4VLProcessor:只认预分词 ids,收到 text 就算失败。"""
 
-    image_processor = SimpleNamespace(merge_size=2)
+    image_processor = SimpleNamespace(
+        merge_size=2, patch_size=16,
+        size={"shortest_edge": 65536, "longest_edge": 16777216})
+    video_processor = SimpleNamespace(patch_size=16, merge_size=2)
     image_token_id = -1
     video_token_id = -2
 
     def __init__(self):
         self.input_ids = None
         self.text = None
+        self.kwargs = None
 
     def __call__(self, images=None, text=None, videos=None, input_ids=None, **kwargs):
         assert input_ids is not None, "build_inputs 把整段 text 交回来了"
         self.input_ids = list(input_ids)
         self.text = text
+        self.kwargs = kwargs
         return {
             "input_ids": torch.tensor([self.input_ids]),
             "mm_token_type_ids": torch.zeros((1, len(self.input_ids)), dtype=torch.long),
@@ -107,3 +118,67 @@ def test_legacy_processor_still_gets_rendered_text():
     assert processor.text == "hi"
     assert inputs.token_ids == [ord("h"), ord("i")]
     assert inputs.prompt == "hi"
+
+
+def test_max_pixels_caps_images_and_video_frames():
+    """transformers 5.x 只认 size / min+max 成对参数,单传 max_pixels 会被静默忽略。
+
+    默认 --mm-max-pixels(1280*28*28) 本该把每张图限制在约一千个视觉 token;
+    如果只传 max_pixels,processor 会退回 checkpoint 的 size(最多 16384 token/图),
+    几张图就会撑爆 max_num_batched_tokens。
+    """
+    processor = FakeQwen4Processor()
+    max_pixels = 1280 * 28 * 28
+
+    kwargs = resize_kwargs_for_processor(processor, max_pixels)
+
+    assert kwargs["images_kwargs"] == {
+        "min_pixels": 65536,
+        "max_pixels": max_pixels,
+    }
+    # Qwen4 的视觉塔 patch=16、merge=2:每帧上限换算成 token 数是
+    # max_pixels / (16*2)^2。
+    assert kwargs["videos_kwargs"] == {
+        "cap_pixels_per_frame": True,
+        "max_video_tokens": max_pixels // (16 * 2) ** 2,
+    }
+
+
+def test_processor_kwargs_are_merged_not_replaced():
+    """调用方传的 fps / images_kwargs 不能把像素上限整块覆盖掉。"""
+    base = resize_kwargs_for_processor(FakeQwen4Processor(), 1280 * 28 * 28)
+
+    merged = merge_processor_kwargs(
+        base,
+        {"videos_kwargs": {"fps": 2.0}, "images_kwargs": {"do_resize": True}},
+    )
+
+    assert merged["videos_kwargs"]["fps"] == 2.0
+    assert merged["videos_kwargs"]["cap_pixels_per_frame"] is True
+    assert merged["images_kwargs"]["do_resize"] is True
+    assert merged["images_kwargs"]["max_pixels"] == 1280 * 28 * 28
+
+
+def test_build_inputs_forwards_resize_limits_to_processor():
+    processor = FakeQwen4Processor()
+    tokenizer = FakeTokenizer()
+    image = Image.new("RGB", (8, 8))
+    frames = [Image.new("RGB", (8, 8))]
+
+    PromptInputs.build_inputs(
+        tokenizer, processor,
+        [{"role": "user", "content": [
+            {"type": "image", "image": image},
+            {"type": "video", "video": frames},
+        ]}],
+        max_pixels=1280 * 28 * 28,
+        processor_kwargs={"videos_kwargs": {"fps": 2.0}},
+    )
+
+    assert processor.kwargs["images_kwargs"]["min_pixels"] == 65536
+    assert processor.kwargs["images_kwargs"]["max_pixels"] == 1280 * 28 * 28
+    assert processor.kwargs["videos_kwargs"] == {
+        "cap_pixels_per_frame": True,
+        "max_video_tokens": 980,
+        "fps": 2.0,
+    }

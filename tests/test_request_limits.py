@@ -1,8 +1,10 @@
-"""Request admission: text prompts may chunk-prefill, multimodal prompts must fit in one step.
+"""Request admission: prompts longer than max_num_batched_tokens are chunk-prefilled.
 
 Regression context: ``add_request`` used to reject any prompt longer than
-max_num_batched_tokens, which killed long-context text requests (e.g. an
-agent's 26k-token prompt).
+max_num_batched_tokens, which killed long-context requests (e.g. an agent's
+26k-token prompt). The same must hold for multimodal prompts: a conversation
+with a single tiny image and 60k tokens of text history is still multimodal
+and must be chunk-prefilled instead of rejected.
 """
 
 from types import SimpleNamespace
@@ -44,9 +46,11 @@ def test_multimodal_prompt_within_budget_is_allowed():
     validate_prompt_length(seq, make_config())
 
 
-def test_oversized_multimodal_prompt_is_rejected():
-    with pytest.raises(ValueError, match="multimodal prefill is not chunked"):
-        validate_prompt_length(make_seq(20000, multimodal=True), make_config())
+def test_long_multimodal_prompt_is_not_rejected():
+    # CodeFly 的长会话:6.8 万 token 文本历史 + 一张小图,不能因为带图被拒
+    seq = make_seq(69341, multimodal=True)
+    validate_prompt_length(seq, make_config())
+    assert seq.max_tokens == 64
 
 
 def test_prompt_must_leave_room_for_generation():
