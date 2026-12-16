@@ -191,6 +191,18 @@ def test_decode_finishes_on_eos(make_seq, make_config):
     assert len(sched.block_manager.free_block_ids) == 64   # 块全部归还
 
 
+def test_decode_finishes_on_any_configured_eos(make_seq, make_config):
+    sched = Scheduler(make_config(eos_token_ids=(0, 7)))
+    seq = make_seq([1, 2, 3, 4], max_tokens=100)
+    sched.add(seq)
+    batch, is_prefill = sched.schedule()
+    sched.postprocess(batch, [5], is_prefill)
+
+    batch, is_prefill = sched.schedule()
+    sched.postprocess(batch, [7], is_prefill)     # secondary EOS
+    assert seq.is_finished and sched.is_finished()
+
+
 def test_finishes_on_max_tokens(make_seq, make_config):
     sched = Scheduler(make_config())
     seq = make_seq(list(range(6)), max_tokens=3)

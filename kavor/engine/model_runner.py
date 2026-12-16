@@ -62,6 +62,11 @@ class ModelRunner:
                     "This model disables CUDA graphs: its forward still has host-side "
                     "synchronization. KV cache / chunked prefill are unaffected.")
         self.sampler = self.build_sampler()
+        # Penalty state is tracked per sequence id on every rank when a request
+        # asks for repetition/presence/frequency penalties. Those requests use
+        # the eager path (penalties need host-side token history).
+        self._penalty_state: dict[int, dict] = {}
+        self._penalty_step = 0
         self.mm_cache = None
         # Models with a CPU-resident lookup table (Qwen4 PLE) do their decode lookup
         # outside the graph: the model exposes prepare_ple_step(input_ids_host, bs).
@@ -271,10 +276,116 @@ class ModelRunner:
                 total_vocab_size=head.num_embeddings)
         return Sampler()
 
-    def prepare_sample(self, seqs: list[Sequence]):
-        temperatures = [seq.temperature for seq in seqs]
-        temperatures = torch.tensor(temperatures, dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
-        return temperatures
+    @staticmethod
+    def _to_cuda(values, dtype):
+        return torch.tensor(values, dtype=dtype, pin_memory=True).cuda(non_blocking=True)
+
+    def prepare_sample(self, seqs: list[Sequence]) -> dict[str, torch.Tensor]:
+        return {
+            "temperatures": self._to_cuda([seq.temperature for seq in seqs], torch.float32),
+            "top_ps": self._to_cuda([seq.top_p for seq in seqs], torch.float32),
+            "top_ks": self._to_cuda([seq.top_k for seq in seqs], torch.int64),
+            "min_ps": self._to_cuda([seq.min_p for seq in seqs], torch.float32),
+        }
+
+    @staticmethod
+    def _penalty_active(seq: Sequence) -> bool:
+        return (seq.repetition_penalty != 1.0
+                or seq.presence_penalty != 0.0
+                or seq.frequency_penalty != 0.0)
+
+    @classmethod
+    def _needs_full_vocab_sampling(cls, seq: Sequence) -> bool:
+        # Greedy argmax is invariant to top-k/top-p/min-p.
+        if seq.temperature <= 0:
+            return False
+        if seq.top_k > Sampler.CANDIDATE_TOPK:
+            return True
+        # top-p over the whole distribution needs the full vocab when top-k does
+        # not bound the candidate set first.
+        return seq.top_k <= 0 and seq.top_p < 1.0
+
+    def _refresh_penalty_state(self, seqs: list[Sequence], is_prefill: bool):
+        self._penalty_step += 1
+        for seq in seqs:
+            if not self._penalty_active(seq):
+                continue
+            if is_prefill:
+                # Prefill carries the complete token sequence on both rank0 and
+                # TP workers, so state can be rebuilt after preemption/blocks.
+                state = {"seen": set(seq.token_ids), "output_counts": {},
+                         "last_seen": self._penalty_step}
+                prompt_len = seq.num_prompt_tokens
+                for tok in seq.token_ids[prompt_len:]:
+                    state["output_counts"][tok] = state["output_counts"].get(tok, 0) + 1
+                self._penalty_state[seq.seq_id] = state
+            elif seq.seq_id not in self._penalty_state:
+                self._penalty_state[seq.seq_id] = {
+                    "seen": set(), "output_counts": {},
+                    "last_seen": self._penalty_step,
+                }
+            else:
+                self._penalty_state[seq.seq_id]["last_seen"] = self._penalty_step
+        self._prune_penalty_state()
+
+    def _prune_penalty_state(self):
+        limit = max(2 * self.config.max_num_seqs, 64)
+        if len(self._penalty_state) <= limit:
+            return
+        ordered = sorted(self._penalty_state.items(),
+                         key=lambda item: item[1]["last_seen"])
+        for seq_id, _ in ordered[:len(ordered) - limit]:
+            del self._penalty_state[seq_id]
+
+    @torch.inference_mode()
+    def _apply_penalties(self, logits: torch.Tensor, seqs: list[Sequence]):
+        local_vocab = logits.shape[1]
+        start = self.sampler.vocab_start
+        end = start + local_vocab
+        for row, seq in enumerate(seqs):
+            if not self._penalty_active(seq):
+                continue
+            state = self._penalty_state.get(seq.seq_id)
+            if state is None:
+                continue
+            rep = float(seq.repetition_penalty)
+            if rep != 1.0 and state["seen"]:
+                ids = [t - start for t in state["seen"] if start <= t < end]
+                if ids:
+                    idx = torch.tensor(ids, dtype=torch.long, device=logits.device)
+                    vals = logits[row].index_select(0, idx).float()
+                    vals = torch.where(vals > 0, vals / rep, vals * rep)
+                    logits[row].index_copy_(0, idx, vals.to(logits.dtype))
+            pres = float(seq.presence_penalty)
+            freq = float(seq.frequency_penalty)
+            if (pres != 0.0 or freq != 0.0) and state["output_counts"]:
+                items = [(t, c) for t, c in state["output_counts"].items()
+                         if start <= t < end]
+                if items:
+                    idx = torch.tensor([t - start for t, _ in items],
+                                       dtype=torch.long, device=logits.device)
+                    counts = torch.tensor([c for _, c in items],
+                                          dtype=torch.float32, device=logits.device)
+                    vals = logits[row].index_select(0, idx).float()
+                    vals = vals - pres - freq * counts
+                    logits[row].index_copy_(0, idx, vals.to(logits.dtype))
+
+    def _update_penalty_state(self, seqs: list[Sequence],
+                              token_ids: list[int], is_prefill: bool):
+        self._penalty_step += 1
+        for seq, token_id in zip(seqs, token_ids):
+            if not self._penalty_active(seq):
+                continue
+            if is_prefill and seq.num_cached_tokens + seq.num_scheduled_tokens < seq.num_tokens:
+                continue  # intermediate chunked-prefill step: token is discarded
+            state = self._penalty_state.get(seq.seq_id)
+            if state is None:
+                continue
+            state["seen"].add(token_id)
+            counts = state["output_counts"]
+            counts[token_id] = counts.get(token_id, 0) + 1
+            state["last_seen"] = self._penalty_step
+        self._prune_penalty_state()
 
     @torch.inference_mode()
     def run_model(
@@ -283,9 +394,10 @@ class ModelRunner:
         positions: torch.Tensor,
         is_prefill: bool,
         mm_kwargs: dict | None = None,
-        temperatures: torch.Tensor | None = None,
+        sample_tensors: dict[str, torch.Tensor] | None = None,
+        force_eager: bool = False,
     ):
-        if is_prefill or self.enforce_eager or input_ids.size(0) > self.graph_bs[-1]:
+        if is_prefill or self.enforce_eager or force_eager or input_ids.size(0) > self.graph_bs[-1]:
             logits = self.model(input_ids, positions, **(mm_kwargs or {}))
             return self.model.compute_logits(logits)
         else:
@@ -323,21 +435,33 @@ class ModelRunner:
                 graph_vars["linear_slot_ids"].copy_(self.padding_slot_row)
                 graph_vars["linear_slot_ids"][:bs] = context.linear_slot_ids
             if self.graph_captures_head:
-                # lm_head + sampling live in the graph: temperatures go to a
-                # persistent buffer and replay produces the tokens directly.
-                graph_vars["temperatures"][:bs].copy_(temperatures)
+                # lm_head + sampling live in the graph: sampling tensors go to
+                # persistent buffers and replay produces the tokens directly.
+                if sample_tensors is not None:
+                    for name, value in sample_tensors.items():
+                        graph_vars[name][:bs].copy_(value)
                 graph.replay()
                 return None
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
+    @torch.inference_mode()
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
+        penalty_active = any(self._penalty_active(seq) for seq in seqs)
+        full_vocab = any(self._needs_full_vocab_sampling(seq) for seq in seqs)
+        # Penalties need host-side token history and full-vocab sampling needs
+        # variable-shape ops; both use eager forward + eager sampling.
+        force_eager = penalty_active or full_vocab
+        if penalty_active:
+            self._refresh_penalty_state(seqs, is_prefill)
         try:
             mm_kwargs = self.mm_assembler.prepare(seqs) if is_prefill else {}
             # Under TP>1 the sampler runs on every rank (local candidates + all_gather).
-            temperatures = self.prepare_sample(seqs)
-            logits = self.run_model(input_ids, positions, is_prefill, mm_kwargs, temperatures)
+            sample_tensors = self.prepare_sample(seqs)
+            logits = self.run_model(
+                input_ids, positions, is_prefill, mm_kwargs,
+                sample_tensors, force_eager=force_eager)
         finally:
             self.mm_assembler.release_pins()
         if self.cache is not None:
@@ -352,8 +476,22 @@ class ModelRunner:
             token_ids = (self.graph_vars["sampled_tokens"][:bs].tolist()
                          if self.rank == 0 else None)
         else:
-            tokens = self.sampler(logits, temperatures)
-            token_ids = tokens.tolist() if self.rank == 0 else None
+            if penalty_active:
+                self._apply_penalties(logits, seqs)
+            tokens = self.sampler(
+                logits,
+                sample_tensors["temperatures"],
+                sample_tensors["top_ps"],
+                sample_tensors["top_ks"],
+                sample_tensors["min_ps"],
+                full_vocab=full_vocab,
+            )
+            if penalty_active:
+                tokens_list = tokens.tolist()
+                self._update_penalty_state(seqs, tokens_list, is_prefill)
+                token_ids = tokens_list if self.rank == 0 else None
+            else:
+                token_ids = tokens.tolist() if self.rank == 0 else None
         reset_context()
         return token_ids
 
@@ -368,6 +506,9 @@ class ModelRunner:
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         outputs = torch.zeros(max_bs, text_config.hidden_size)
         temperatures = torch.ones(max_bs, dtype=torch.float32)
+        top_ps = torch.ones(max_bs, dtype=torch.float32)
+        top_ks = torch.zeros(max_bs, dtype=torch.int64)
+        min_ps = torch.zeros(max_bs, dtype=torch.float32)
         sampled_tokens = torch.zeros(max_bs, dtype=torch.int64)
         # With a vocab-parallel head, sampling ends in one small [rows, TP] NCCL
         # all_gather. Capturing head + sampling keeps decode at one graph replay
@@ -396,7 +537,9 @@ class ModelRunner:
 
         def forward_with_head(bs):
             logits = self.model.compute_logits(outputs[:bs])
-            self.sampler(logits, temperatures[:bs], out=sampled_tokens[:bs])
+            self.sampler(
+                logits, temperatures[:bs], top_ps[:bs], top_ks[:bs], min_ps[:bs],
+                out=sampled_tokens[:bs])
 
         # Capture the widest combinations first so the shared graph pool is sized
         # up front and narrower combinations can reuse it.
@@ -435,6 +578,9 @@ class ModelRunner:
             linear_slot_ids=linear_slot_ids,
             outputs=outputs,
             temperatures=temperatures,
+            top_ps=top_ps,
+            top_ks=top_ks,
+            min_ps=min_ps,
             sampled_tokens=sampled_tokens,
         )
 

@@ -119,7 +119,9 @@ Common flags:
 | `--disable-cache` | off | Disable all caching: no cross-request prefix-cache reuse (every request prefills from scratch), and `--enable-mm-cache` is ignored |
 | `--enforce-eager` | off | Disable CUDA Graph and run in eager mode |
 | `--trust-remote-code` | on | Allow custom code in the model directory when loading config/tokenizer/processor; disable with `--no-trust-remote-code` |
-| `--temperature` | 0.0 | Server-side default sampling temperature; 0 means greedy |
+| `--temperature` | model `generation_config.json` (0.0 if absent) | Server-side default sampling temperature; 0 means greedy; request `temperature` overrides it |
+| `--top-p` / `--top-k` / `--min-p` | model `generation_config.json` (1.0 / 0 / 0.0 if absent) | Server-side default truncation sampling params; request fields override them |
+| `--repetition-penalty` / `--presence-penalty` / `--frequency-penalty` | 1.0 / 0.0 / 0.0 | Server-side default repetition penalties; request fields override them |
 | `--enable-prompt-tokens-details` | off | Return `usage.prompt_tokens_details` (with `cached_tokens`, the number of prompt tokens served from the prefix cache); omitted when caching is disabled |
 
 ### Call it from Python
@@ -135,6 +137,8 @@ print(outputs[0]["text"])
 ```
 
 The API mirrors vLLM's interface, with minor differences in how `LLM.generate` is called. More examples live in `examples/` (text-only, multimodal, tool calling).
+
+The OpenAI endpoint also maps provider reasoning controls (`reasoning_effort` / `reasoning.effort`, `enable_thinking`, `thinking.type`) onto the model chat template kwargs (e.g. Qwen4 `reasoning_effort: xhigh/high/low/off`); explicit `chat_template_kwargs` take precedence.
 
 ## Supported Models
 

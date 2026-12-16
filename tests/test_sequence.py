@@ -3,7 +3,8 @@
 import pickle
 
 from kavor.engine.multimodal import MMInputs, ModalityData
-from kavor.engine.sequence import SequenceStatus
+from kavor.engine.sequence import Sequence, SequenceStatus
+from kavor.sampling_params import SamplingParams
 
 
 def test_block_math(make_seq):
@@ -77,6 +78,23 @@ def test_pickle_decode_carries_only_last_token(make_seq):
     assert data.last_token == 9
     assert data.num_prompt_tokens == 3
     assert data.stats is None
+
+
+def test_pickle_carries_sampling_params_and_seq_id(make_inputs):
+    params = SamplingParams(
+        temperature=0.7, top_p=0.9, top_k=20, min_p=0.02,
+        repetition_penalty=1.1, presence_penalty=0.3,
+        frequency_penalty=0.4, max_tokens=8)
+    seq = Sequence(make_inputs([1, 2, 3]), params)
+    for is_prefill in (True, False):
+        seq.is_prefill = is_prefill
+        data = pickle.loads(pickle.dumps(seq))
+        assert data.seq_id == seq.seq_id
+        assert data.temperature == 0.7
+        assert data.top_p == 0.9 and data.top_k == 20 and data.min_p == 0.02
+        assert data.repetition_penalty == 1.1
+        assert data.presence_penalty == 0.3 and data.frequency_penalty == 0.4
+        assert data.is_prefill == is_prefill
 
 
 def test_status_lifecycle(make_seq):

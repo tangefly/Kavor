@@ -119,7 +119,9 @@ curl http://localhost:8000/v1/chat/completions \
 | `--disable-cache` | 关 | 完全关闭缓存:不做跨请求的 prefix cache 复用(每个请求都从头 prefill),`--enable-mm-cache` 也会被忽略 |
 | `--enforce-eager` | 关 | 关闭 CUDA Graph，全部走 eager 执行 |
 | `--trust-remote-code` | 开 | 加载 config/tokenizer/processor 时允许执行模型目录里的自定义代码;用 `--no-trust-remote-code` 关闭 |
-| `--temperature` | 0.0 | 服务端默认采样温度，0 表示 greedy |
+| `--temperature` | 模型 `generation_config.json`（没有则 0.0） | 服务端默认采样温度，0 表示 greedy；请求里的 `temperature` 优先级更高 |
+| `--top-p` / `--top-k` / `--min-p` | 模型 `generation_config.json`（没有则 1.0 / 0 / 0.0） | 服务端默认截断采样参数，请求里的同名字段优先级更高 |
+| `--repetition-penalty` / `--presence-penalty` / `--frequency-penalty` | 1.0 / 0.0 / 0.0 | 服务端默认重复惩罚；请求里可覆盖 |
 | `--enable-prompt-tokens-details` | 关 | 在 usage 里返回 `prompt_tokens_details`（`cached_tokens` 为 prefix cache 命中的 prompt token 数）；关闭缓存时不返回该字段 |
 
 ### Python API 调用
@@ -135,6 +137,8 @@ print(outputs[0]["text"])
 ```
 
 接口与 vLLM 保持一致，仅 `LLM.generate` 的调用形式略有差异。更多示例见 `examples/`（纯文本、多模态、工具调用）。
+
+OpenAI 接口还支持把 ZCode 等客户端发来的 `reasoning_effort` / `reasoning.effort`、`enable_thinking`、`thinking.type` 映射到模型 chat template 的思考控制参数（如 Qwen4 的 `reasoning_effort`: `xhigh` / `high` / `low` / `off`），`chat_template_kwargs` 优先级最高。
 
 ## 支持的模型
 

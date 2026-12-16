@@ -1,6 +1,6 @@
 from collections import deque
 
-from kavor.config import Config
+from kavor.config import Config, normalize_eos_token_ids
 from kavor.engine.block_manager import BlockManager
 from kavor.engine.sequence import Sequence, SequenceStatus
 
@@ -11,7 +11,12 @@ class Scheduler:
         self.config = config
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
-        self.eos = config.eos
+        eos_ids = normalize_eos_token_ids(getattr(config, "eos_token_ids", ()))
+        if not eos_ids and getattr(config, "eos", -1) >= 0:
+            eos_ids = [int(config.eos)]
+        self.eos_ids = set(eos_ids)
+        # 兼容旧属性:第一个 EOS id(通常主终止符)
+        self.eos = next(iter(self.eos_ids), -1)
         self.block_size = config.kvcache_block_size
         self.snapshot_decode_states = getattr(config, "snapshot_decode_states", False)
         self.disable_kv_cache = getattr(config, "disable_kv_cache", False)
@@ -219,7 +224,7 @@ class Scheduler:
                 self.block_manager.cache_linear_state(seq)
                 continue
             seq.append_token(token_id)
-            finished = ((not seq.ignore_eos and token_id == self.eos)
+            finished = ((not seq.ignore_eos and token_id in self.eos_ids)
                         or seq.num_completion_tokens == seq.max_tokens)
             if is_prefill or self.snapshot_decode_states:
                 self.block_manager.cache_linear_state(seq, rotate=not finished)
@@ -234,7 +239,7 @@ class Scheduler:
             seq.num_cached_tokens = 0
             seq.num_scheduled_tokens = 0
             seq.append_token(token_id)
-            finished = ((not seq.ignore_eos and token_id == self.eos)
+            finished = ((not seq.ignore_eos and token_id in self.eos_ids)
                         or seq.num_completion_tokens == seq.max_tokens)
             if finished:
                 seq.status = SequenceStatus.FINISHED

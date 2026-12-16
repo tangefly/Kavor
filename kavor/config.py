@@ -1,6 +1,7 @@
+import json
 import os
 import socket
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from kavor.models.configuration_auto import AutoConfig
 
@@ -13,6 +14,28 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def load_generation_config(model_dir: str) -> dict:
+    """Read optional generation_config.json (model author's sampling defaults)."""
+    path = os.path.join(model_dir, "generation_config.json")
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def normalize_eos_token_ids(value) -> list[int]:
+    """generation_config/config eos fields may be an int, list or None."""
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        return [int(v) for v in value if v is not None]
+    return [int(value)]
+
+
 @dataclass(slots=True)
 class Config:
     model: str
@@ -22,6 +45,8 @@ class Config:
     text_config: AutoConfig | None = None
     vision_config: AutoConfig | None = None
     eos: int = -1
+    eos_token_ids: tuple[int, ...] = ()
+    generation_config: dict = field(default_factory=dict)
 
     # Batching and sequence limits.
     max_num_batched_tokens: int = 16384
@@ -67,25 +92,26 @@ class Config:
     def __post_init__(self):
         if not os.path.isdir(self.model):
             raise RuntimeError(f"Model not found: {self.model}")
-        
+
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
         assert self.mm_cache_size_gb >= 0, "mm_cache_size_gb must be non-negative"
-        
+
         self.rdzv_port = self.rdzv_port if self.rdzv_port > 0 else free_port()
         if self.disable_cache:
             # 全局关缓存:prefix cache 由 BlockManager 按此开关关闭,这里顺带
             # 关掉多模态 embedding 缓存,避免"关缓存"的语义只覆盖一半
             self.enable_mm_cache = False
+        self.generation_config = load_generation_config(self.model)
         self.hf_config = AutoConfig.from_pretrained(
             self.model, trust_remote_code=self.trust_remote_code)
-        
+
         if getattr(self.hf_config, "vision_config", None):
             self.text_config = self.hf_config.text_config
             self.vision_config = self.hf_config.vision_config
         else:
             self.text_config = self.hf_config
-        
+
         max_position_embeddings = self.text_config.max_position_embeddings
         self.max_model_len = min(self.max_model_len, max_position_embeddings)
 

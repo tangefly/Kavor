@@ -112,17 +112,86 @@ def _sample_tp_reduce_kernel(
     tl.store(out_ptr + row, idx.to(tl.int64))
 
 
+def cutoff_from_sorted_candidates(
+    sorted_vals: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ps: torch.Tensor,
+    top_ks: torch.Tensor,
+    min_ps: torch.Tensor,
+) -> torch.Tensor:
+    """Compute a per-row raw-logit cutoff from candidate logits sorted descending.
+
+    ``sorted_vals`` is ``[rows, M]`` float32, descending. For ``M`` equal to the
+    whole vocabulary this is exact top-k/top-p/min-p filtering; for the TP
+    candidate path ``M`` is the merged local-top-k union (requires
+    ``1 <= top_k <= local_k``). Tokens with raw logit ``>= cutoff`` are kept.
+
+    ``top_k <= 0`` disables top-k; ``top_p >= 1`` disables top-p; ``min_p <= 0``
+    disables min-p. Greedy rows (temperature <= 0) are never filtered: argmax is
+    invariant to top-k/top-p/min-p.
+    """
+    device = sorted_vals.device
+    rows, width = sorted_vals.shape
+    temp = temperatures.float()
+    top_p = top_ps.float().clamp(0.0, 1.0)
+    top_k = top_ks.long()
+    min_p = min_ps.float().clamp(0.0, 1.0)
+
+    pos = torch.arange(width, device=device, dtype=torch.long).unsqueeze(0)
+    k_eff = torch.where(
+        top_k > 0, top_k.clamp(max=width), torch.full_like(top_k, width))
+    valid_k = pos < k_eff.unsqueeze(1)
+
+    neg_inf = torch.full_like(sorted_vals, float("-inf"))
+    scaled_input = torch.where(valid_k, sorted_vals, neg_inf)
+    safe_temp = torch.where(temp > 0, temp, torch.ones_like(temp))
+    probs = torch.softmax(scaled_input / safe_temp.unsqueeze(1), dim=-1)
+    cum_before = probs.cumsum(dim=-1) - probs
+    keep_p = (top_p >= 1.0).unsqueeze(1) | (cum_before < top_p.unsqueeze(1))
+    keep = valid_k & keep_p
+    # Always keep the most likely token (top_p=0 / min_p=1 edge cases).
+    first = torch.zeros_like(keep)
+    first[:, 0] = True
+    keep = keep | first
+
+    last_idx = torch.where(
+        keep, pos, torch.full_like(pos, -1)).max(dim=-1).values
+    cutoff_pk = sorted_vals.gather(1, last_idx.unsqueeze(1)).squeeze(1)
+    # For rows that did not apply top-k or top-p, don't truncate to the candidate
+    # union minimum (min_p may keep tokens outside the top-k candidates).
+    use_pk = (top_k > 0) | (top_p < 1.0)
+    cutoff_pk = torch.where(
+        use_pk, cutoff_pk, torch.full_like(cutoff_pk, float("-inf")))
+
+    log_min_p = torch.where(
+        min_p > 0, torch.log(min_p.clamp_min(1e-12)),
+        torch.full_like(min_p, float("-inf")))
+    max_raw = sorted_vals[:, 0]
+    cutoff_min_p = max_raw + temp * log_min_p
+    cutoff = torch.maximum(cutoff_pk, cutoff_min_p)
+    return torch.where(
+        temp > 0, cutoff, torch.full_like(cutoff, float("-inf")))
+
+
 class Sampler(nn.Module):
-    """Gumbel-max 采样器,支持 vocab 按 TP 切分。
+    """Gumbel-max 采样器,支持 vocab 按 TP 切分与 top-k/top-p/min-p 过滤。
 
     ``ParallelLMHead`` 不再把整个词表的 logits gather 到 rank 0:每个 rank 在
     自己的分片上算局部 max,再用一次 ``all_gather`` 交换 ``[rows, TP]`` 的候选
     (值 + 列号)合并。通信量从 ``rows × vocab`` 降到 ``rows × TP``,大 batch
     下省掉每步十几 MB 的 PCIe 传输,也让并行度不再受词表大小牵制。
 
+    采样参数过滤(temperature/top-k/top-p/min-p)在采样前按行算出一个 logit
+    阈值,把低于阈值的 logit 置为 -inf,再交给原来的 Gumbel-max kernel。常规
+    ``top_k <= CANDIDATE_TOPK`` 路径只需要交换每个 rank 的局部 top-k 值
+    (``[rows, CANDIDATE_TOPK]``),不需要 gather 全词表 logits。
+
     构造参数默认 ``tp_size=1``:此时行为与旧实现完全相同(一次 partial + 一次
     reduce,不分片)。
     """
+
+    # 常规过滤路径最多支持的 top_k;更大的 top_k 由 ModelRunner 走全词表路径。
+    CANDIDATE_TOPK = 64
 
     def __init__(self, tp_size: int = 1, vocab_start: int = 0,
                  total_vocab_size: int | None = None):
@@ -136,26 +205,86 @@ class Sampler(nn.Module):
         # 持久 buffer,由捕获在内的 add_(1) 每步推进
         self.register_buffer("seed", torch.zeros((), dtype=torch.int32, device="cuda"))
 
-    def forward(self, logits: torch.Tensor, temperatures: torch.Tensor,
-                out: torch.Tensor | None = None):
-        assert logits.is_contiguous() and temperatures.is_contiguous()
-        self.seed.add_(1)
+    # ------------------------------------------------------------------
+    # 过滤阈值计算
+    # ------------------------------------------------------------------
+
+    def _candidate_cutoff(
+        self,
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_ps: torch.Tensor,
+        top_ks: torch.Tensor,
+        min_ps: torch.Tensor,
+    ) -> torch.Tensor:
+        """Local shard logits -> raw logit cutoff per row (candidate path)."""
         rows, local_vocab = logits.shape
-        row_stride = (self.total_vocab_size
-                      if self.total_vocab_size is not None else local_vocab)
+        k = min(self.CANDIDATE_TOPK, local_vocab)
+        # topk returns (values, indices); we only need values for the threshold.
+        local_vals = torch.topk(logits, k, dim=-1, largest=True, sorted=True).values
+        if self.tp_size > 1:
+            gathered = local_vals.new_empty(rows * self.tp_size, k)
+            _all_gather_into_tensor(gathered, local_vals.contiguous())
+            # rank-major [TP, rows, k] -> [rows, TP * k]
+            merged = (gathered.view(self.tp_size, rows, k)
+                      .permute(1, 0, 2).reshape(rows, self.tp_size * k))
+        else:
+            merged = local_vals
+        sorted_vals = torch.sort(merged.float(), dim=-1, descending=True).values
+        return cutoff_from_sorted_candidates(
+            sorted_vals, temperatures, top_ps, top_ks, min_ps)
+
+    @staticmethod
+    def _full_cutoff(
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_ps: torch.Tensor,
+        top_ks: torch.Tensor,
+        min_ps: torch.Tensor,
+    ) -> torch.Tensor:
+        sorted_vals = torch.sort(logits.float(), dim=-1, descending=True).values
+        return cutoff_from_sorted_candidates(
+            sorted_vals, temperatures, top_ps, top_ks, min_ps)
+
+    def gather_full_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        """All-gather vocab-sharded logits into ``[rows, total_vocab]``."""
+        if self.tp_size == 1:
+            return logits
+        rows, local_vocab = logits.shape
+        full = logits.new_empty(rows * self.tp_size, local_vocab)
+        _all_gather_into_tensor(full, logits.contiguous())
+        return (full.view(self.tp_size, rows, local_vocab)
+                .permute(1, 0, 2).reshape(rows, self.tp_size * local_vocab))
+
+    # ------------------------------------------------------------------
+    # 采样 kernel 调度
+    # ------------------------------------------------------------------
+
+    def _sample_local(
+        self,
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        out: torch.Tensor | None,
+        *,
+        tp_size: int,
+        vocab_start: int,
+        row_stride: int,
+    ) -> torch.Tensor:
+        rows, local_vocab = logits.shape
         if out is None:
             out = torch.empty(rows, dtype=torch.int64, device=logits.device)
+        assert logits.is_contiguous() and temperatures.is_contiguous()
 
         num_chunks = (local_vocab + _CHUNK - 1) // _CHUNK
         vals = torch.empty((rows, num_chunks), dtype=torch.float32, device=logits.device)
         idxs = torch.empty((rows, num_chunks), dtype=torch.int32, device=logits.device)
         _sample_partial_kernel[(rows, num_chunks)](
             logits, temperatures, self.seed, vals, idxs,
-            local_vocab, num_chunks, self.vocab_start, row_stride,
+            local_vocab, num_chunks, vocab_start, row_stride,
             CHUNK=_CHUNK, num_warps=4)
 
         best_val = torch.empty(rows, dtype=torch.float32, device=logits.device)
-        if self.tp_size == 1:
+        if tp_size == 1:
             _sample_reduce_kernel[(rows,)](
                 vals, idxs, out, best_val, num_chunks,
                 BLOCK_R=triton.next_power_of_2(num_chunks), num_warps=1)
@@ -165,12 +294,56 @@ class Sampler(nn.Module):
         _sample_reduce_kernel[(rows,)](
             vals, idxs, best_idx, best_val, num_chunks,
             BLOCK_R=triton.next_power_of_2(num_chunks), num_warps=1)
-        all_val = best_val.new_empty(rows * self.tp_size)
-        all_idx = best_idx.new_empty(rows * self.tp_size)
+        all_val = best_val.new_empty(rows * tp_size)
+        all_idx = best_idx.new_empty(rows * tp_size)
         _all_gather_into_tensor(all_val, best_val)
         _all_gather_into_tensor(all_idx, best_idx)
         _sample_tp_reduce_kernel[(rows,)](
             all_val, all_idx, out, rows,
-            TP=self.tp_size, BLOCK_TP=triton.next_power_of_2(self.tp_size),
+            TP=tp_size, BLOCK_TP=triton.next_power_of_2(tp_size),
             num_warps=1)
         return out
+
+    def forward(
+        self,
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_ps: torch.Tensor | None = None,
+        top_ks: torch.Tensor | None = None,
+        min_ps: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
+        *,
+        full_vocab: bool = False,
+    ) -> torch.Tensor:
+        assert temperatures.is_contiguous()
+        if top_ps is None:
+            top_ps = torch.ones_like(temperatures)
+        if top_ks is None:
+            top_ks = torch.zeros_like(temperatures, dtype=torch.long)
+        if min_ps is None:
+            min_ps = torch.zeros_like(temperatures)
+
+        self.seed.add_(1)
+        if full_vocab:
+            # 全词表路径:先在所有 rank 上得到完整 logits,再用单 rank kernel 采样。
+            # 所有 rank 输入一致、seed 同步推进,因此得到相同的 token。
+            full_logits = self.gather_full_logits(logits).contiguous()
+            cutoff = self._full_cutoff(full_logits, temperatures, top_ps, top_ks, min_ps)
+            cutoff = cutoff.to(full_logits.dtype).unsqueeze(1)
+            full_logits = full_logits.masked_fill(full_logits < cutoff, float("-inf"))
+            return self._sample_local(
+                full_logits, temperatures, out,
+                tp_size=1, vocab_start=0, row_stride=full_logits.shape[1])
+
+        rows, local_vocab = logits.shape
+        row_stride = (self.total_vocab_size
+                      if self.total_vocab_size is not None else local_vocab)
+        assert logits.is_contiguous()
+        cutoff = self._candidate_cutoff(
+            logits, temperatures, top_ps, top_ks, min_ps)
+        cutoff = cutoff.to(logits.dtype).unsqueeze(1)
+        filtered = logits.masked_fill(logits < cutoff, float("-inf"))
+        return self._sample_local(
+            filtered, temperatures, out,
+            tp_size=self.tp_size, vocab_start=self.vocab_start,
+            row_stride=row_stride)

@@ -8,7 +8,7 @@ import torch.multiprocessing as mp
 from tqdm.auto import tqdm
 from transformers import AutoProcessor, AutoTokenizer
 
-from kavor.config import Config
+from kavor.config import Config, normalize_eos_token_ids
 from kavor.engine.model_runner import ModelRunner
 from kavor.engine.scheduler import Scheduler
 from kavor.engine.sequence import Sequence
@@ -79,7 +79,15 @@ class LLMEngine:
                 )
                 if getattr(self.config, "vision_config", None) is not None else None
             )
-            self.config.eos = self.tokenizer.eos_token_id
+            eos_ids = normalize_eos_token_ids(self.tokenizer.eos_token_id)
+            eos_ids += normalize_eos_token_ids(
+                self.config.generation_config.get("eos_token_id"))
+            eos_ids += normalize_eos_token_ids(
+                getattr(self.config.text_config, "eos_token_id", None))
+            # 去重保序:tokenizer 的 eos 优先,随后是 generation_config/文本配置
+            eos_ids = list(dict.fromkeys(eos_ids))
+            self.config.eos_token_ids = tuple(eos_ids)
+            self.config.eos = eos_ids[0] if eos_ids else -1
             self.scheduler = Scheduler(self.config)
         except BaseException:
             self.exit()

@@ -7,7 +7,13 @@ class GenerateRequest(BaseModel):
     prompt: str
     model: str | None = None        # 可选:带了就校验,和 /v1/chat/completions 一致
     max_tokens: int = 512
-    temperature: float = Field(default=0.0, ge=0)
+    temperature: float | None = Field(default=None, ge=0)
+    top_p: float | None = Field(default=None, ge=0, le=1)
+    top_k: int | None = None
+    min_p: float | None = Field(default=None, ge=0, le=1)
+    frequency_penalty: float | None = Field(default=None, ge=-2, le=2)
+    presence_penalty: float | None = Field(default=None, ge=-2, le=2)
+    repetition_penalty: float | None = Field(default=None, gt=0)
     ignore_eos: bool = False
     stream: bool = False
     request_id: str | None = None
@@ -57,6 +63,6 @@ class ChatCompletionRequest(BaseModel):
 
     # vLLM 扩展参数
     top_k: int | None = None
-    min_p: float | None = None
-    repetition_penalty: float | None = None
+    min_p: float | None = Field(default=None, ge=0, le=1)
+    repetition_penalty: float | None = Field(default=None, gt=0)
     chat_template_kwargs: dict[str, Any] | None = None

@@ -91,15 +91,136 @@ def to_template_message(item: ChatMessage) -> dict:
     return msg
 
 
-def to_sampling_params(req: ChatCompletionRequest | GenerateRequest, args: argparse.Namespace) -> SamplingParams:
+_SAMPLING_FALLBACKS = {
+    "temperature": 0.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "min_p": 0.0,
+    "repetition_penalty": 1.0,
+    "presence_penalty": 0.0,
+    "frequency_penalty": 0.0,
+}
+
+
+def resolve_sampling_defaults(args: argparse.Namespace, engine=None) -> dict:
+    """Resolve server defaults: CLI arg > generation_config.json > library default.
+
+    ZCode's local-provider requests omit temperature/top_p/top_k; previously
+    those silently became greedy (temperature=0.0), which makes thinking models
+    loop deterministically. Reading generation_config.json keeps the server's
+    default decoding aligned with what the model authors trained for.
+    """
+    cfg = getattr(engine, "config", None)
+    if cfg is None:
+        # AsyncEngine wraps LLMEngine; callers may pass either.
+        inner = getattr(engine, "engine", None)
+        cfg = getattr(inner, "config", None)
+    gen = getattr(cfg, "generation_config", None) or {}
+    do_sample = gen.get("do_sample")
+    resolved = {}
+    for key, fallback in _SAMPLING_FALLBACKS.items():
+        value = getattr(args, key, None)
+        if value is None and key == "temperature" and do_sample is False:
+            value = 0.0
+        if value is None:
+            value = gen.get(key)
+        resolved[key] = fallback if value is None else value
+    if resolved["top_k"] is not None:
+        if resolved["top_k"] < 0:
+            resolved["top_k"] = 0
+        else:
+            resolved["top_k"] = int(resolved["top_k"])
+    return resolved
+
+
+def to_sampling_params(req: ChatCompletionRequest | GenerateRequest,
+                       args: argparse.Namespace, engine=None) -> SamplingParams:
+    defaults = resolve_sampling_defaults(args, engine)
     max_tokens = req.max_tokens or getattr(req, "max_completion_tokens", None) or args.max_model_len
-    temperature = args.temperature if req.temperature is None else req.temperature
+    values = {}
+    for key in _SAMPLING_FALLBACKS:
+        req_value = getattr(req, key, None)
+        values[key] = defaults[key] if req_value is None else req_value
+    if values["top_k"] is not None and values["top_k"] < 0:
+        values["top_k"] = 0
     # temperature=0 表示 greedy(argmax 取最小下标),由采样 kernel 直接处理
     return SamplingParams(
-        temperature=temperature,
+        temperature=values["temperature"],
+        top_p=values["top_p"],
+        top_k=values["top_k"],
+        min_p=values["min_p"],
+        repetition_penalty=values["repetition_penalty"],
+        presence_penalty=values["presence_penalty"],
+        frequency_penalty=values["frequency_penalty"],
         max_tokens=min(max_tokens, args.max_model_len),
         ignore_eos=getattr(req, "ignore_eos", False),
     )
+
+
+_REASONING_EFFORT_ALIASES = {
+    "none": "off",
+    "off": "off",
+    "disabled": "off",
+    "minimal": "low",
+    "low": "low",
+    "medium": "high",
+    "enabled": "high",
+    "high": "high",
+    "max": "xhigh",
+    "xhigh": "xhigh",
+}
+
+
+def normalize_reasoning_effort(value) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    key = str(value).strip().lower()
+    return _REASONING_EFFORT_ALIASES.get(key)
+
+
+def build_template_kwargs(req, args: argparse.Namespace) -> dict:
+    """Merge default template kwargs, provider reasoning controls and overrides.
+
+    ZCode sends top-level ``reasoning_effort`` / ``reasoning.effort`` /
+    ``enable_thinking`` / ``thinking.type`` for OpenAI-compatible providers
+    (Qwen4's chat template accepts ``reasoning_effort`` and
+    ``enable_thinking``). Explicit ``chat_template_kwargs`` always win.
+    """
+    kwargs = dict(getattr(args, "default_chat_template_kwargs", None) or {})
+    extra = dict(getattr(req, "model_extra", None) or {})
+
+    def extra_field(name):
+        if name in extra:
+            return extra[name]
+        return getattr(req, name, None)
+
+    effort = extra_field("reasoning_effort")
+    if effort is None:
+        reasoning = extra_field("reasoning")
+        if isinstance(reasoning, dict):
+            effort = reasoning.get("effort")
+        elif isinstance(reasoning, str):
+            effort = reasoning
+    mapped_effort = normalize_reasoning_effort(effort)
+    if mapped_effort is not None:
+        kwargs["reasoning_effort"] = mapped_effort
+    else:
+        # Only pass enable_thinking when no explicit effort took precedence:
+        # Qwen4 rejects conflicting (enable_thinking=True, reasoning_effort=off).
+        enable = extra_field("enable_thinking")
+        if enable is None:
+            thinking = extra_field("thinking")
+            if isinstance(thinking, dict):
+                kind = thinking.get("type")
+                if kind == "enabled":
+                    enable = True
+                elif kind == "disabled":
+                    enable = False
+        if isinstance(enable, bool):
+            kwargs["enable_thinking"] = enable
+
+    kwargs.update(getattr(req, "chat_template_kwargs", None) or {})
+    return kwargs
 
 async def consume_all(queue: asyncio.Queue) -> tuple[list[int], str, int | None]:
     """消费到流结束,返回 (token_ids, finish_reason, cached_tokens)。
@@ -187,7 +308,8 @@ def build_app(args: argparse.Namespace, engine: AsyncEngine) -> FastAPI:
             raise HTTPException(status_code=400, detail="prompt 不能为空")
         request_id = req.request_id or uuid.uuid4().hex
         queue = await app.state.engine.add_request(
-            request_id, req.prompt, to_sampling_params(req, app.state.args))
+            request_id, req.prompt,
+            to_sampling_params(req, app.state.args, app.state.engine))
 
         if req.stream:
             return StreamingResponse(
@@ -215,11 +337,8 @@ def build_app(args: argparse.Namespace, engine: AsyncEngine) -> FastAPI:
 
         messages = [to_template_message(item) for item in req.messages]
 
-        template_kwargs = {
-            **(getattr(app.state.args, "default_chat_template_kwargs", None) or {}),
-            **(req.chat_template_kwargs or {}),
-        }
-        
+        template_kwargs = build_template_kwargs(req, app.state.args)
+
         inputs = PromptInputs.build_inputs(
             app.state.engine.tokenizer,
             app.state.engine.processor,
@@ -231,7 +350,8 @@ def build_app(args: argparse.Namespace, engine: AsyncEngine) -> FastAPI:
         parsed_prompt = inputs.prompt
 
         queue = await app.state.engine.add_request(
-            request_id, inputs, to_sampling_params(req, app.state.args))
+            request_id, inputs,
+            to_sampling_params(req, app.state.args, app.state.engine))
 
         if req.stream:
             include_usage = bool((req.stream_options or {}).get("include_usage"))

@@ -82,6 +82,12 @@ class Sequence:
         self.state_copy_src: list[int] | None = None
         
         self.temperature = sampling_params.temperature
+        self.top_p = sampling_params.top_p
+        self.top_k = sampling_params.top_k
+        self.min_p = sampling_params.min_p
+        self.repetition_penalty = sampling_params.repetition_penalty
+        self.presence_penalty = sampling_params.presence_penalty
+        self.frequency_penalty = sampling_params.frequency_penalty
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
 
@@ -146,12 +152,22 @@ class Sequence:
     def __getstate__(self):
         last_state = self.last_token if not self.is_prefill else self.token_ids
         mm_inputs = None if self.mm_inputs is None else self.mm_inputs.for_workers(prefill=self.is_prefill)
-        return (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table, last_state, mm_inputs, self.state_block_ids, self.state_copy_src, self.temperature)
+        return (
+            self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens,
+            self.num_scheduled_tokens, self.block_table, last_state, mm_inputs,
+            self.state_block_ids, self.state_copy_src, self.seq_id,
+            self.temperature, self.top_p, self.top_k, self.min_p,
+            self.repetition_penalty, self.presence_penalty, self.frequency_penalty,
+        )
 
     def __setstate__(self, state):
-        (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens,
-         self.block_table, last_state, mm_inputs, self.state_block_ids, self.state_copy_src,
-         self.temperature) = state
+        (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens,
+         self.num_scheduled_tokens, self.block_table, last_state, mm_inputs,
+         self.state_block_ids, self.state_copy_src, self.seq_id,
+         self.temperature, self.top_p, self.top_k, self.min_p,
+         self.repetition_penalty, self.presence_penalty,
+         self.frequency_penalty) = state
+        self.is_prefill = isinstance(last_state, list)
         self.mm_inputs = mm_inputs
         self.stats = None       # 统计只在引擎侧收集,worker 副本不需要
         if isinstance(last_state, list):

@@ -41,7 +41,28 @@ def add_server_args(parser: argparse.ArgumentParser):
         "--trust-remote-code", action=argparse.BooleanOptionalAction, default=True,
         help="允许加载 config / tokenizer / processor 时执行模型目录里的自定义代码(默认开启);"
              "只加载可信来源的模型,不信任时用 --no-trust-remote-code 关闭")
-    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument(
+        "--temperature", type=float, default=None,
+        help="服务端默认采样温度;省略时使用模型 generation_config.json 的值"
+             "(没有则 0.0 greedy)。请求里的 temperature 优先级更高")
+    parser.add_argument(
+        "--top-p", type=float, default=None,
+        help="服务端默认 top-p;省略时使用模型 generation_config.json")
+    parser.add_argument(
+        "--top-k", type=int, default=None,
+        help="服务端默认 top-k;省略时使用模型 generation_config.json")
+    parser.add_argument(
+        "--min-p", type=float, default=None,
+        help="服务端默认 min-p;省略时使用模型 generation_config.json")
+    parser.add_argument(
+        "--repetition-penalty", type=float, default=None,
+        help="服务端默认 repetition_penalty(默认 1.0 关闭)")
+    parser.add_argument(
+        "--presence-penalty", type=float, default=None,
+        help="服务端默认 presence_penalty(默认 0.0 关闭)")
+    parser.add_argument(
+        "--frequency-penalty", type=float, default=None,
+        help="服务端默认 frequency_penalty(默认 0.0 关闭)")
     parser.add_argument(
         "--mm-max-pixels", type=int, default=1280 * 28 * 28,
         help="多模态请求里每张图(视频为每帧)的像素上限,超了会等比缩小;"
