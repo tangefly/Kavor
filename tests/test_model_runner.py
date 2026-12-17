@@ -17,9 +17,10 @@ def test_block_widths_cover_every_needed_width():
 
 
 def test_block_widths_are_geometric_then_full():
-    assert widths_for(605) == [4, 16, 64, 256, 605]
-    assert widths_for(103) == [4, 16, 64, 103]
-    assert widths_for(26) == [4, 16, 26]
-    # When the full width is below 4 blocks there is a single bucket.
-    assert widths_for(4) == [4]
+    assert widths_for(605) == [1, 2, 4, 16, 64, 256, 605]
+    assert widths_for(103) == [1, 2, 4, 16, 64, 103]
+    assert widths_for(26) == [1, 2, 4, 16, 26]
+    # Small buckets 1 and 2 are added for short contexts (width 1 skips QSA
+    # scoring entirely when the visible groups fit the budget).
+    assert widths_for(4) == [1, 2, 4]
     assert widths_for(1) == [1]

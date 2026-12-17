@@ -47,9 +47,11 @@ class UnquantizedMoeMethod:
     def prepare_kernel(self, layer):
         pass
 
-    def apply(self, layer, x, topk_ids, topk_weights):
+    def apply(self, layer, x, topk_ids, topk_weights,
+              shared=None, shared_gate=None, wait_event=None):
         from kavor.kernels.moe import fused_moe
 
         return fused_moe(
             x, topk_ids, topk_weights,
-            layer.gate_up_proj, None, layer.down_proj, None)
+            layer.gate_up_proj, None, layer.down_proj, None,
+            shared, shared_gate, wait_event)

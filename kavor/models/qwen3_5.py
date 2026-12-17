@@ -20,6 +20,8 @@ from kavor.kernels.activation import SiluAndMul
 from kavor.kernels.attention.causal_conv1d import (
     causal_conv1d_update_inplace,
     varlen_causal_conv1d,
+    varlen_causal_conv1d_qkv_l2norm,
+    varlen_conv_state_update,
 )
 from kavor.kernels.attention.flash_attention_kvcache import Attention
 from kavor.kernels.attention.gated_delta_rule import fused_recurrent_gdn_decode
@@ -45,6 +47,12 @@ try:
         chunk_gated_delta_rule,
         fused_recurrent_gated_delta_rule as recurrent_gated_delta_rule,
     )
+    from fla.modules.norm.l2norm import l2norm_fwd as _fla_l2norm_fwd
+    from fla.ops.gated_delta_rule.chunk import (
+        chunk_gated_delta_rule_fwd as _fla_chunk_gdn_fwd,
+    )
+    from kavor.utils.fla_fast import install as _install_fla_fast
+    _install_fla_fast()
     _HAS_FLA = True
 except ImportError:
     from kavor.kernels.attention.gated_delta_rule import (
@@ -336,49 +344,80 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         mixed_qkv = self.in_proj_qkv(hidden_states)                # [T, conv_dim] 卷积前的值
         z = self.in_proj_z(hidden_states)                          # [T, value_dim]
         beta = self.in_proj_b(hidden_states).sigmoid()             # [T, HV]
-        a = self.in_proj_a(hidden_states)
-        g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
+        a = self.in_proj_a(hidden_states)                          # raw gate (fused in FLA)
 
-        # 2) conv:前缀序列的状态从池里取,fresh 序列补零;一个 kernel 卷完整个 batch
-        #    prefix/max_len 全部从 ctx 的 cu 张量在 GPU 上派生,避免每层 host->device 拷贝
-        prefix = (cu_k_t[1:] - cu_k_t[:-1]) > (cu_q_t[1:] - cu_q_t[:-1])
+        # 2) conv:前缀序列的状态从池里取,fresh 序列补零;一个 kernel 卷完整个 batch。
+        #    `has_prefix` 由调度侧在主机上算好:避免 per-layer `.any()` / `.max()`
+        #    两次 GPU->CPU 同步,prefill 时它们会把 30 层流水线切成串行段。
+        if context.cu_seqlens_q_host is not None:
+            has_prefix = context.has_prefix
+        else:
+            prefix_probe = (cu_k_t[1:] - cu_k_t[:-1]) > (cu_q_t[1:] - cu_q_t[:-1])
+            has_prefix = bool(prefix_probe.any().item())
         conv_states = mixed_qkv.new_zeros(num_seqs, self.conv_dim, kernel_size)
-        if prefix.any() and slots_t is not None:
-            conv_states[prefix] = self.conv_pool[slots_t[prefix]]
-        max_len = int((cu_q_t[1:] - cu_q_t[:-1]).max())
-        conv_out = varlen_causal_conv1d(
-            mixed_qkv, cu_q_t, conv_states,
-            self.conv1d.weight.view(self.conv_dim, self.conv_kernel_size),
-            self.conv1d.bias, self.activation, max_len=max_len)
+        if has_prefix and slots_t is not None:
+            prefix = (cu_k_t[1:] - cu_k_t[:-1]) > (cu_q_t[1:] - cu_q_t[:-1])
+            gathered_conv = self.conv_pool[slots_t]
+            conv_states = torch.where(prefix[:, None, None], gathered_conv, conv_states)
+        max_len = int(context.max_seqlen_q)
+        if max_len <= 0:
+            max_len = int((cu_q_t[1:] - cu_q_t[:-1]).max())
+        if self.conv1d.weight.dtype == torch.bfloat16 and self.key_dim % 128 == 0:
+            # Fused conv + split + contiguous + L2-norm of q/k heads in one kernel.
+            q_flat, k_flat, v_flat = varlen_causal_conv1d_qkv_l2norm(
+                mixed_qkv, cu_q_t, conv_states,
+                self.conv1d.weight.view(self.conv_dim, self.conv_kernel_size),
+                self.conv1d.bias, self.activation,
+                self.key_dim, self.key_dim, self.value_dim,
+                eps=1e-6, max_len=max_len)
+        else:
+            conv_out = varlen_causal_conv1d(
+                mixed_qkv, cu_q_t, conv_states,
+                self.conv1d.weight.view(self.conv_dim, self.conv_kernel_size),
+                self.conv1d.bias, self.activation, max_len=max_len)
+            query, key_states, value = self._split_qkv(conv_out.view(1, total_tokens, -1))
+            q_flat = _fla_l2norm_fwd(query.contiguous())[0].view(total_tokens, self.key_dim)
+            k_flat = _fla_l2norm_fwd(key_states.contiguous())[0].view(total_tokens, self.key_dim)
+            v_flat = value.contiguous().view(total_tokens, self.value_dim)
 
-        # 3) 新 conv 状态 = 各序列尾部 kernel_size 个输入 token,段太短处沿用旧状态
-        new_conv_states = self._tail_conv_states(mixed_qkv, cu_q_t, conv_states)
+        # 3) 新 conv 状态直接写回状态池(单 Triton kernel,无 eager gather/scatter)
+        if slots_t is not None:
+            varlen_conv_state_update(
+                mixed_qkv, cu_q_t, conv_states, slots_t, self.conv_pool)
 
         # 4) varlen chunk:初始状态只给有前缀的行,其余从零开始(同旧逻辑)
         initial_state = None
-        if prefix.any():
-            initial_state = mixed_qkv.new_zeros(
-                num_seqs, self.num_v_heads, self.head_k_dim, self.head_v_dim,
-                dtype=torch.float32)
-            initial_state[prefix] = self.recurrent_pool[slots_t[prefix]]
+        if has_prefix and slots_t is not None:
+            prefix = (cu_k_t[1:] - cu_k_t[:-1]) > (cu_q_t[1:] - cu_q_t[:-1])
+            initial_state = torch.where(
+                prefix[:, None, None, None],
+                self.recurrent_pool[slots_t],
+                mixed_qkv.new_zeros(
+                    num_seqs, self.num_v_heads, self.head_k_dim, self.head_v_dim,
+                    dtype=torch.float32))
 
-        query, key_states, value = self._split_qkv(conv_out.view(1, total_tokens, -1))
-        core_attn_out, last_state = chunk_gated_delta_rule(
-            query,
-            key_states,
-            value,
-            g=g.view(1, total_tokens, self.num_v_heads),
+        # Direct FLA kernels: skip ChunkGatedDeltaRuleFunction's autograd/input_guard
+        # Python overhead; gate activation is fused into FLA's cumsum kernel.
+        _, core_attn_out, _, last_state, _, _ = _fla_chunk_gdn_fwd(
+            q=q_flat.view(1, total_tokens, self.num_k_heads, self.head_k_dim),
+            k=k_flat.view(1, total_tokens, self.num_k_heads, self.head_k_dim),
+            v=v_flat.view(1, total_tokens, self.num_v_heads, self.head_v_dim),
+            g=a.view(1, total_tokens, self.num_v_heads),
             beta=beta.view(1, total_tokens, self.num_v_heads),
+            scale=self.head_k_dim ** -0.5,
             initial_state=initial_state,
             output_final_state=True,
             cu_seqlens=context.cu_seqlens_q,
-            use_qk_l2norm_in_kernel=True,
+            chunk_indices=context.gdn_chunk_indices,
+            use_gate_in_kernel=True,
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
         )
+        core_attn_out = core_attn_out.to(mixed_qkv.dtype)
 
         # 5) 状态落池(tensor 索引,无 host 同步)。这块页之后由 BlockManager 决定去向:
         #    跨过 chunk 边界就冻结成前缀快照,序列换新块接着算(见 CachePool.copy_linear_states)
         if slots_t is not None:
-            self.conv_pool[slots_t] = new_conv_states
             self.recurrent_pool[slots_t] = last_state
 
         return self._finalize(

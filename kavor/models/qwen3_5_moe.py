@@ -167,8 +167,13 @@ class Qwen3_5MoeExperts(nn.Module):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         reduce_results: bool = True,
+        shared: torch.Tensor | None = None,
+        shared_gate: torch.Tensor | None = None,
+        wait_event: torch.cuda.Event | None = None,
     ) -> torch.Tensor:
-        out = self.quant_method.apply(self, hidden_states, topk_ids, topk_weights)
+        out = self.quant_method.apply(
+            self, hidden_states, topk_ids, topk_weights,
+            shared=shared, shared_gate=shared_gate, wait_event=wait_event)
         out = out.to(hidden_states.dtype)
         if reduce_results and self.tp_size > 1:
             # 各 rank 只算了自己那片中间维,专家输出是线性的,一次 reduce 即可
@@ -213,12 +218,15 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             done.record(stream)
 
         # The gate is replicated across ranks, so it can be folded into each
-        # rank's partial sum before the all_reduce.
+        # rank's partial sum before the all_reduce. The wait event is passed
+        # into the experts call so it is inserted between the down GEMM and the
+        # unpermute pass: the shared expert keeps overlapping the routed GEMMs,
+        # while the fused unpermute pass adds `shared * sigmoid(gate)` itself.
         gate = self.shared_expert_gate(hidden_states)
         topk_weights, topk_ids = self.gate(hidden_states)
-        out = self.experts(hidden_states, topk_ids, topk_weights, reduce_results=False)
-        main.wait_event(done)
-        out = sigmoid_mul_add(out, shared, gate)
+        out = self.experts(
+            hidden_states, topk_ids, topk_weights, reduce_results=False,
+            shared=shared, shared_gate=gate, wait_event=done)
         dist.all_reduce(out)
         return out
 

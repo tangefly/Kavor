@@ -105,63 +105,59 @@ def moe_align_block_size_torch(topk_ids, num_experts, block_m):
 
 @triton.jit
 def moe_topk_router_kernel(
-    logits_ptr, tmp_ptr, ids_ptr,
+    logits_ptr, ids_ptr, weights_ptr,
     num_experts, TOP_K: tl.constexpr, BLOCK_E: tl.constexpr,
+    BLOCK_K: tl.constexpr,
 ):
-    """Top-k of exp(x - max) (monotonic in x, same order as the softmax).
+    """Top-k of exp(x - max) + renormalize, one launch per token row.
 
-    Writes unnormalized values to ``tmp`` (fp32) and the ids; a second tiny
-    kernel normalizes by the top-k sum (the softmax denominator cancels).
-    Grid: (T,).
+    Non-finite logits are clamped in-register (previously a separate
+    ``torch.nan_to_num`` kernel), the top-k values are collected in a
+    ``BLOCK_K`` vector and normalized in the same program (previously a second
+    kernel). Grid: (T,).
     """
     row = tl.program_id(0)
     offs = tl.arange(0, BLOCK_E)
     x = tl.load(logits_ptr + row * num_experts + offs,
                 mask=offs < num_experts, other=-float("inf")).to(tl.float32)
+    x = tl.where(x != x, -1e30, x)
+    x = tl.minimum(tl.maximum(x, -1e30), 1e30)
     e = tl.exp(x - tl.max(x, 0))
     e = tl.where(offs < num_experts, e, -1.0)
 
+    kk = tl.arange(0, BLOCK_K)
+    top_vals = tl.zeros((BLOCK_K,), dtype=tl.float32)
     base = row * TOP_K
     for k in tl.static_range(TOP_K):
         v = tl.max(e, 0)
         i = tl.min(tl.where(e == v, offs, num_experts), 0)
-        tl.store(tmp_ptr + base + k, v)
+        top_vals = tl.where(kk == k, v, top_vals)
         tl.store(ids_ptr + base + k, i.to(tl.int32))
         e = tl.where(offs == i, -1.0, e)      # exp values are >= 0
-
-
-@triton.jit
-def moe_topk_norm_kernel(tmp_ptr, weights_ptr, TOP_K: tl.constexpr):
-    """Normalize one row's top-k values in place. Grid: (T,)."""
-    row = tl.program_id(0)
-    kk = tl.arange(0, TOP_K)
-    v = tl.load(tmp_ptr + row * TOP_K + kk)
-    tl.store(weights_ptr + row * TOP_K + kk,
-             (v / tl.sum(v, 0)).to(weights_ptr.dtype.element_ty))
+    denom = tl.sum(top_vals, 0)
+    tl.store(weights_ptr + base + kk,
+             (top_vals / denom).to(weights_ptr.dtype.element_ty),
+             mask=kk < TOP_K)
 
 
 def moe_topk_router(logits: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Routing weights (bf16) and expert ids (int32) from (T, E) logits."""
     num_tokens, num_experts = logits.shape
-    # Non-finite logits (e.g. a padding row reading a stale state) make every
-    # comparison below false, so the kernel would emit ``num_experts`` as the
-    # expert id. Clamp them to a finite floor first: the router then picks a
-    # real expert (the lowest index on an all-invalid row) instead of handing
-    # an out-of-range id to the alignment kernels.
-    logits = torch.nan_to_num(logits, nan=-1e30, posinf=-1e30, neginf=-1e30)
     if not (HAS_TRITON and logits.is_cuda):
+        # Non-finite logits (e.g. a padding row reading a stale state) make
+        # every comparison false; clamp to a finite floor first.
+        logits = torch.nan_to_num(logits, nan=-1e30, posinf=-1e30, neginf=-1e30)
         probs = torch.softmax(logits.float(), dim=-1)
         values, ids = torch.topk(probs, top_k, dim=-1)
         values = values / values.sum(dim=-1, keepdim=True)
         return values.to(logits.dtype), ids.to(torch.int32)
-    tmp = torch.empty((num_tokens, top_k), dtype=torch.float32, device=logits.device)
     ids = torch.empty((num_tokens, top_k), dtype=torch.int32, device=logits.device)
     weights = torch.empty((num_tokens, top_k), dtype=torch.bfloat16, device=logits.device)
     moe_topk_router_kernel[(num_tokens,)](
-        logits, tmp, ids, num_experts,
+        logits, ids, weights, num_experts,
         TOP_K=top_k, BLOCK_E=max(triton.next_power_of_2(num_experts), 16),
+        BLOCK_K=max(triton.next_power_of_2(top_k), 1),
         num_warps=4)
-    moe_topk_norm_kernel[(num_tokens,)](tmp, weights, TOP_K=top_k, num_warps=1)
     return weights, ids
 
 
@@ -409,14 +405,17 @@ def moe_down_kernel(
 @triton.jit
 def moe_unpermute_sum_kernel(
     rows_ptr, slot_rows_ptr, w_ptr, out_ptr,
+    shared_ptr, gate_ptr,
     hidden_size, TOP_K: tl.constexpr, BLOCK_N: tl.constexpr,
+    HAS_SHARED: tl.constexpr,
 ):
     """Gather a token's top_k aligned rows, weight and sum them.
 
     Deterministic replacement for the atomic accumulation: slots are summed in
     k order, independent of the (atomic) row assignment inside ``row_ptr``.
-    Writes the activation dtype directly, so the caller needs neither a
-    zero-filled fp32 buffer nor a bf16 cast afterwards.
+    With ``HAS_SHARED`` the gated shared-expert output
+    ``shared * sigmoid(gate)`` is folded into the same store pass (the routed
+    sum is rounded to bf16 first to match the old two-kernel numerical path).
     Grid: (T, H / BLOCK_N)
     """
     t = tl.program_id(0)
@@ -428,6 +427,12 @@ def moe_unpermute_sum_kernel(
         w = tl.load(w_ptr + t * TOP_K + k).to(tl.float32)
         v = tl.load(rows_ptr + row * hidden_size + offs).to(tl.float32)
         acc += w * v
+    if HAS_SHARED:
+        # Match `fused_moe -> bf16 -> sigmoid_mul_add` rounding.
+        acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32)
+        g = tl.load(gate_ptr + t).to(tl.float32)
+        s = tl.load(shared_ptr + t * hidden_size + offs).to(tl.float32)
+        acc += s * tl.sigmoid(g)
     tl.store(out_ptr + t * hidden_size + offs,
              acc.to(out_ptr.dtype.element_ty))
 
@@ -494,6 +499,9 @@ def moe_forward_triton(
     gate_up_scale: torch.Tensor | None,
     down_proj: torch.Tensor,
     down_scale: torch.Tensor | None,
+    shared: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+    wait_event: torch.cuda.Event | None = None,
 ) -> torch.Tensor:
     """Triton implementation of fused_moe (same contract, returns bf16)."""
     num_tokens, hidden_size = x.shape
@@ -547,9 +555,17 @@ def moe_forward_triton(
     out = torch.empty((num_tokens, hidden_size), dtype=x.dtype, device=x.device)
     unpermute_block_n = pick_unpermute_block_n(hidden_size)
     top_k = topk_ids.shape[1]
+    has_shared = shared is not None
+    if wait_event is not None:
+        # Let the shared expert (aux stream) overlap the routed GEMMs, then
+        # make the unpermute pass wait for it before reading `shared`.
+        torch.cuda.current_stream().wait_event(wait_event)
     moe_unpermute_sum_kernel[(num_tokens, hidden_size // unpermute_block_n)](
         slot_out, slot_rows, topk_weights, out,
+        shared if has_shared else x,
+        shared_gate if has_shared else x,
         hidden_size, TOP_K=top_k, BLOCK_N=unpermute_block_n,
+        HAS_SHARED=has_shared,
         num_warps=4,
     )
     return out
@@ -610,6 +626,9 @@ def fused_moe(
     gate_up_scale: torch.Tensor | None,
     down_proj: torch.Tensor,
     down_scale: torch.Tensor | None,
+    shared: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+    wait_event: torch.cuda.Event | None = None,
 ) -> torch.Tensor:
     """MoE expert forward: x (T, H) -> (T, H) in the activation dtype.
 
@@ -631,4 +650,5 @@ def fused_moe(
             down_proj, down_scale)
     return moe_forward_triton(
         x.contiguous(), topk_ids, topk_weights,
-        gate_up_proj, gate_up_scale, down_proj, down_scale)
+        gate_up_proj, gate_up_scale, down_proj, down_scale,
+        shared, shared_gate, wait_event)

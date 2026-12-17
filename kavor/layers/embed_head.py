@@ -65,4 +65,8 @@ class ParallelLMHead(VocabParallelEmbedding):
         if context.is_prefill:
             last_indices = context.cu_seqlens_q[1:] - 1
             x = x[last_indices].contiguous()
+        fp8_weight = getattr(self, "_fp8_weight", None)
+        if (fp8_weight is not None and x.is_cuda and x.shape[0] <= 64):
+            from kavor.kernels.fp8.decode_gemm import decode_fp8_linear
+            return decode_fp8_linear(x, fp8_weight, self._fp8_scale, None)
         return F.linear(x, self.weight)

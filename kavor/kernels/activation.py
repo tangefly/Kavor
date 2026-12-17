@@ -10,12 +10,40 @@ except ImportError:
     HAS_TRITON = False
 
 
-class SiluAndMul(nn.Module):
+@triton.jit
+def _silu_mul_kernel(x_ptr, out_ptr, numel, d, BLOCK: tl.constexpr):
+    """``out[t, c] = silu(x[t, c]) * x[t, c + d]`` for packed gate/up rows."""
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = idx // d
+    col = idx - row * d
+    mask = idx < numel
+    gate = tl.load(x_ptr + row * (2 * d) + col, mask=mask, other=0.0)
+    up = tl.load(x_ptr + row * (2 * d) + d + col, mask=mask, other=0.0)
+    g = gate.to(tl.float32)
+    y = g * tl.sigmoid(g) * up.to(tl.float32)
+    tl.store(out_ptr + idx, y.to(out_ptr.dtype.element_ty), mask=mask)
 
-    @torch.compile
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+
+def silu_and_mul(x: torch.Tensor) -> torch.Tensor:
+    """Packed gate/up activation; fused Triton implementation on CUDA."""
+    d = x.shape[-1] // 2
+    if not (HAS_TRITON and x.is_cuda and x.is_contiguous()):
         x, y = x.chunk(2, -1)
         return F.silu(x) * y
+    out = torch.empty(x.shape[:-1] + (d,), dtype=x.dtype, device=x.device)
+    numel = out.numel()
+    if numel == 0:
+        return out
+    BLOCK = 1024
+    grid = ((numel + BLOCK - 1) // BLOCK,)
+    _silu_mul_kernel[grid](x, out, numel, d, BLOCK=BLOCK, num_warps=4)
+    return out
+
+
+class SiluAndMul(nn.Module):
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return silu_and_mul(x)
 
 
 @triton.jit

@@ -1,7 +1,11 @@
+import os
+
 import torch
 from torch import nn
 
+from kavor.kernels.fp8.decode_gemm import decode_fp8_linear
 from kavor.kernels.fp8.registry import Fp8LinearConfig, select_kernel
+from kavor.utils.context import get_context
 from kavor.layers.quant.base import (
     BlockQuantScaleParameter,
     UnquantizedLinearMethod,
@@ -139,13 +143,15 @@ class Fp8BlockMoeMethod:
             tuple(layer.gate_up_proj.shape), tuple(layer.down_proj.shape)
         )
 
-    def apply(self, layer, x, topk_ids, topk_weights):
+    def apply(self, layer, x, topk_ids, topk_weights,
+              shared=None, shared_gate=None, wait_event=None):
         from kavor.kernels.moe import fused_moe
 
         return fused_moe(
             x, topk_ids, topk_weights,
             layer.gate_up_proj, layer.gate_up_scale_inv,
-            layer.down_proj, layer.down_scale_inv)
+            layer.down_proj, layer.down_scale_inv,
+            shared, shared_gate, wait_event)
 
 
 class Fp8Config:
@@ -205,3 +211,130 @@ class Fp8Config:
         if self.is_layer_skipped(prefix):
             return UnquantizedMoeMethod()
         return Fp8BlockMoeMethod(self, prefix=prefix)
+
+# ---------------------------------------------------------------------------
+# Decode-time INT8 copies for dense BF16 linears
+# ---------------------------------------------------------------------------
+
+class DecodeInt8LinearMethod:
+    """Wraps an UnquantizedLinearMethod with an INT8 decode copy.
+
+    Prefill stays on the original BF16 weights (cuBLAS, low launch overhead);
+    decode (``is_prefill=False``, M <= 64) uses the INT8 copy, halving weight
+    bandwidth. The original BF16 weight is kept on the module.
+    """
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def apply(self, layer, x, bias):
+        weight = getattr(layer, "_decode_fp8_weight", None)
+        use = (weight is not None and x.is_cuda and x.shape[0] <= 64
+               and not get_context().is_prefill)
+        if use:
+            return decode_fp8_linear(x, weight, layer._decode_fp8_scale, bias)
+        return self.inner.apply(layer, x, bias)
+
+
+def quantize_weight_blocks_int8(weight: torch.Tensor, chunk_rows: int = 1024):
+    """Quantize a 2D bf16 weight to symmetric INT8 with 128x128 block scales.
+
+    Returns (int8_weight [N, K] contiguous, scale [N/128, K/128] fp32) with
+    dequant weight = q * scale, scale = block_amax / 127.
+    """
+    n, k = weight.shape
+    assert n % 128 == 0 and k % 128 == 0, (n, k)
+    w = weight.detach()
+    q = torch.empty((n, k), dtype=torch.int8, device=w.device)
+    scale = torch.empty((n // 128, k // 128), dtype=torch.float32, device=w.device)
+    for n0 in range(0, n, chunk_rows):
+        rows = min(chunk_rows, n - n0)
+        wf = w[n0:n0 + rows].float().view(rows // 128, 128, k // 128, 128)
+        amax = wf.abs().amax(dim=(1, 3)).clamp_min(1e-12)
+        s = amax / 127.0
+        qb = torch.round(wf / s[:, None, :, None]).clamp(-127.0, 127.0)
+        q[n0:n0 + rows] = qb.to(torch.int8).view(rows, k)
+        scale[n0 // 128:n0 // 128 + rows // 128] = s
+    return q, scale
+
+
+def _decode_fp8_enabled() -> bool:
+    if os.environ.get("KAVOR_DECODE_FP8") == "0":
+        return False
+    return os.environ.get("KAVOR_DECODE_INT8", "1") not in ("", "0")
+
+
+def _decode_fp8_scope() -> tuple[str, str]:
+    # Optional targeted quantisation for experiments: ONLY/SKIP substring lists.
+    only = os.environ.get("KAVOR_DECODE_FP8_ONLY", "")
+    skip = os.environ.get("KAVOR_DECODE_FP8_SKIP", "")
+    return only, skip
+
+
+def enable_decode_fp8(model: nn.Module) -> None:
+    """Attach decode-only INT8 copies to eligible dense linear layers + lm_head."""
+    if not _decode_fp8_enabled() or not torch.cuda.is_available():
+        return
+    from kavor.layers.quant.base import UnquantizedLinearMethod
+
+    only, skip = _decode_fp8_scope()
+    with torch.no_grad():
+        for name, module in model.named_modules():
+            method = getattr(module, "quant_method", None)
+            if not isinstance(method, UnquantizedLinearMethod):
+                continue
+            if "hyper_connection" in name:
+                continue
+            if only and not any(tok in name for tok in only.split(",")):
+                continue
+            if skip and any(tok in name for tok in skip.split(",")):
+                continue
+            weight = getattr(module, "weight", None)
+            if not isinstance(weight, nn.Parameter) or weight.dim() != 2:
+                continue
+            n, k = weight.shape
+            if (n % 128 or k % 128 or n < 1024
+                    or weight.dtype != torch.bfloat16):
+                continue
+            q, scale = quantize_weight_blocks_int8(weight)
+            module._decode_fp8_weight = q
+            module._decode_fp8_scale = scale
+            module.quant_method = DecodeInt8LinearMethod(method)
+        # HC (hyper-connection) fused decode path reads raw replicated weights;
+        # attach per-row INT8 copies for the small-batch fused kernels.
+        def _quantize_rows(w):
+            wf = w.detach().float()
+            s = (wf.abs().amax(dim=1).clamp_min(1e-12) / 127.0).contiguous()
+            q = torch.round(wf / s[:, None]).clamp(-127.0, 127.0).to(torch.int8).contiguous()
+            return q, s
+        for name, module in model.named_modules():
+            down = getattr(module, "input_mix_weight_down", None)
+            up = getattr(module, "input_mix_weight_up", None)
+            if (down is None or up is None
+                    or not hasattr(down, "weight") or not hasattr(up, "weight")):
+                continue
+            if only and not any(tok in name for tok in only.split(",")):
+                continue
+            if skip and any(tok in name for tok in skip.split(",")):
+                continue
+            wd, wu = down.weight, up.weight
+            if wd.dtype != torch.bfloat16 or wu.dtype != torch.bfloat16:
+                continue
+            qd, sd = _quantize_rows(wd)
+            qu, su = _quantize_rows(wu)
+            module._int8_down_weight = qd
+            module._int8_down_scale = sd
+            module._int8_up_weight = qu
+            module._int8_up_scale = su
+        # Output head (VocabParallelEmbedding subclass, not a LinearBase).
+        head = getattr(model, "lm_head", None)
+        if (head is not None and not (only and "lm_head" not in only.split(","))
+                and not (skip and "lm_head" in skip.split(","))
+                and hasattr(head, "weight")
+                and isinstance(head.weight, nn.Parameter)
+                and head.weight.dim() == 2):
+            n, k = head.weight.shape
+            if n % 128 == 0 and k % 128 == 0 and head.weight.dtype == torch.bfloat16:
+                q, scale = quantize_weight_blocks_int8(head.weight)
+                head._fp8_weight = q
+                head._fp8_scale = scale

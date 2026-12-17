@@ -594,6 +594,12 @@ class ModelRunner:
         of magnitude or more at every realistic context length.
         """
         widths = {max_num_blocks}
+        # Small widths let short-context decode fit its whole budget: width 1
+        # always has <= rows_per_block groups, and with G <= block_topk the QSA
+        # indexer skips scoring/top-k entirely.
+        for small in (1, 2):
+            if small <= max_num_blocks:
+                widths.add(small)
         width = 4
         while width < max_num_blocks:
             widths.add(width)
@@ -718,6 +724,8 @@ class ModelRunner:
             self.cache.copy_linear_states(seqs)
         input_ids = []
         positions = []
+        req_ids = []
+        token_pos = []
         cu_seqlens_q = [0]
         cu_seqlens_k = [0]
         max_seqlen_q = 0
@@ -725,7 +733,7 @@ class ModelRunner:
         slot_mapping = []
         block_tables = None
         has_mm = any(seq.is_multimodal for seq in seqs)
-        for seq in seqs:
+        for seq_idx, seq in enumerate(seqs):
             start = seq.num_cached_tokens
             seqlen_q = seq.num_scheduled_tokens
             end = start + seqlen_q
@@ -737,6 +745,8 @@ class ModelRunner:
                 positions.append(self.position_ids(seq, start, end))
             else:
                 positions.extend(range(start, end))
+            req_ids.extend([seq_idx] * seqlen_q)
+            token_pos.extend(range(start, end))
             cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
             max_seqlen_q = max(seqlen_q, max_seqlen_q)
@@ -759,6 +769,24 @@ class ModelRunner:
             # QSA addresses its compressed cache through the block table even
             # without prefix cache hits.
             block_tables = self.prepare_block_tables(seqs)
+        cu_seqlens_q_host = tuple(cu_seqlens_q)
+        cu_seqlens_k_host = tuple(cu_seqlens_k)
+        has_prefix = any(
+            cu_seqlens_k_host[i + 1] - cu_seqlens_k_host[i]
+            > cu_seqlens_q_host[i + 1] - cu_seqlens_q_host[i]
+            for i in range(len(cu_seqlens_q_host) - 1))
+        chunk_pairs = []
+        for i in range(len(cu_seqlens_q_host) - 1):
+            length = cu_seqlens_q_host[i + 1] - cu_seqlens_q_host[i]
+            chunk_pairs.extend((i, t) for t in range((length + 63) // 64))
+        gdn_chunk_indices = None
+        if chunk_pairs:
+            gdn_chunk_indices = torch.tensor(
+                chunk_pairs, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        prefill_token_pos = torch.tensor(
+            token_pos, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        prefill_token_req = torch.tensor(
+            req_ids, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         if has_mm:
             positions = torch.cat(positions, dim=1).cuda(non_blocking=True)     # (3, total tokens)
@@ -769,7 +797,15 @@ class ModelRunner:
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         linear_slot_ids = (None if self.cache is None
                            else self.cache.prepare_linear_slot_ids(seqs))
-        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables, linear_slot_ids)
+        set_context(
+            True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+            slot_mapping, None, block_tables, linear_slot_ids,
+            cu_seqlens_q_host=cu_seqlens_q_host,
+            cu_seqlens_k_host=cu_seqlens_k_host,
+            has_prefix=has_prefix,
+            gdn_chunk_indices=gdn_chunk_indices,
+            prefill_token_pos=prefill_token_pos,
+            prefill_token_req=prefill_token_req)
         return input_ids, positions
 
     def prepare_decode(self, seqs: list[Sequence]):

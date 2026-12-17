@@ -34,6 +34,8 @@ class AutoModelForCausalLM:
         finalize = getattr(model, "finalize_weight_loading", None)
         if finalize is not None:
             finalize()
+        from kavor.layers.quant.fp8 import enable_decode_fp8
+        enable_decode_fp8(model)
         cls._prepare_quantized_layers(model)
         return model
 

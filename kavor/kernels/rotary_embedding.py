@@ -201,3 +201,104 @@ def apply_mrope_partial(
         HALF=half, BLOCK=BLOCK,
         num_warps=max(1, min(4, BLOCK // 64)))
     return query, key
+
+@triton.jit
+def _norm_rope_partial_head_kernel(
+    q_ptr, q_stride_t, q_stride_h,
+    k_ptr, k_stride_t, k_stride_h,
+    pos_ptr, stride_pos_stream, stride_pos_t,
+    q_weight_ptr, k_weight_ptr,
+    inv_freq_ptr, freq_row_ptr,
+    eps,
+    Q_HEADS: tl.constexpr, D: tl.constexpr, R_HALF: tl.constexpr,
+    IS_MROPE: tl.constexpr, BLOCK_D: tl.constexpr, BLOCK_R: tl.constexpr,
+):
+    """Fused Gemma RMSNorm + partial MRoPE on one q/k head row.
+
+    Reproduces the two-kernel path exactly: fp32 RMSNorm with (1+w) rounded to
+    bf16, then fp32 cos/sin partial rope over the first 2*R_HALF dims.
+    """
+    t = tl.program_id(0)
+    h = tl.program_id(1)
+    is_k = h >= Q_HEADS
+    hh = h - Q_HEADS if is_k else h
+    if is_k:
+        base = k_ptr + t * k_stride_t + hh * k_stride_h
+        w_ptr = k_weight_ptr
+    else:
+        base = q_ptr + t * q_stride_t + hh * q_stride_h
+        w_ptr = q_weight_ptr
+    offs = tl.arange(0, BLOCK_D)
+    mask = offs < D
+    x = tl.load(base + offs, mask=mask, other=0.0).to(tl.float32)
+    var = tl.sum(x * x, axis=0) / D
+    rstd = tl.math.rsqrt(var + eps)
+    # Pair rope (first 2*R_HALF dims), then pass-through dims.
+    i = tl.arange(0, BLOCK_R)
+    imask = i < R_HALF
+    x0 = tl.load(base + i, mask=imask, other=0.0).to(tl.float32)
+    x1 = tl.load(base + R_HALF + i, mask=imask, other=0.0).to(tl.float32)
+    w0 = tl.load(w_ptr + i, mask=imask, other=0.0).to(tl.float32)
+    w1 = tl.load(w_ptr + R_HALF + i, mask=imask, other=0.0).to(tl.float32)
+    n0 = (x0 * rstd * (1.0 + w0)).to(tl.bfloat16).to(tl.float32)
+    n1 = (x1 * rstd * (1.0 + w1)).to(tl.bfloat16).to(tl.float32)
+    if IS_MROPE:
+        row_i = tl.load(freq_row_ptr + i, mask=imask, other=0)
+        pos = tl.load(
+            pos_ptr + row_i * stride_pos_stream + t * stride_pos_t,
+            mask=imask, other=0).to(tl.float32)
+    else:
+        pos = tl.load(pos_ptr + t * stride_pos_t).to(tl.float32)
+        pos = tl.full((BLOCK_R,), 0.0, dtype=tl.float32) + pos
+    freq = tl.load(inv_freq_ptr + i, mask=imask, other=0.0)
+    ang = pos * freq
+    cos = tl.cos(ang)
+    sin = tl.sin(ang)
+    y0 = (n0 * cos - n1 * sin).to(q_ptr.dtype.element_ty)
+    y1 = (n1 * cos + n0 * sin).to(q_ptr.dtype.element_ty)
+    tl.store(base + i, y0, mask=imask)
+    tl.store(base + R_HALF + i, y1, mask=imask)
+    # Pass-through dims [2*R_HALF, D)
+    keep = offs >= 2 * R_HALF
+    kp_mask = mask & keep
+    wk = tl.load(w_ptr + offs, mask=kp_mask, other=0.0).to(tl.float32)
+    yk = (x * rstd * (1.0 + wk)).to(q_ptr.dtype.element_ty)
+    tl.store(base + offs, yk, mask=kp_mask)
+
+
+def apply_mrope_partial_norm(
+    positions: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    query_weight: torch.Tensor,
+    key_weight: torch.Tensor,
+    inv_freq: torch.Tensor,
+    freq_row: torch.Tensor,
+    rotary_dim: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """In-place fused Gemma RMSNorm + partial MRoPE for q and k (CUDA)."""
+    q_heads = query.shape[1]
+    k_heads = key.shape[1]
+    if not (query.is_cuda and query.stride(-1) == 1 and key.stride(-1) == 1):
+        raise ValueError("fused norm+rope requires CUDA contiguous-last-dim q/k")
+    is_mrope = positions.dim() > 1
+    if is_mrope:
+        stride_stream = positions.stride(0)
+        stride_t = positions.stride(1)
+    else:
+        stride_stream = 0
+        stride_t = positions.stride(0)
+    dim = query.shape[-1]
+    r_half = rotary_dim // 2
+    _norm_rope_partial_head_kernel[(query.shape[0], q_heads + k_heads)](
+        query, query.stride(0), query.stride(1),
+        key, key.stride(0), key.stride(1),
+        positions, stride_stream, stride_t,
+        query_weight, key_weight, inv_freq, freq_row,
+        eps,
+        Q_HEADS=q_heads, D=dim, R_HALF=r_half, IS_MROPE=is_mrope,
+        BLOCK_D=max(16, triton.next_power_of_2(dim)),
+        BLOCK_R=max(16, triton.next_power_of_2(r_half)),
+        num_warps=max(1, min(4, triton.next_power_of_2(dim) // 64)))
+    return query, key

@@ -29,17 +29,23 @@ from kavor.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from kavor.layers.linear import QKVParallelLinear, ReplicatedLinear, RowParallelLinear
 from kavor.kernels.attention.flash_attention_kvcache import store_kvcache
 from kavor.kernels.attention.qsa import (
+    HAS_TRITON,
     QSAIndexerState,
     apply_rotary_pos_emb,
     sparse_attention,
+    _qsa_q_prepare,
 )
 from kavor.kernels.hyperconnection import (
     hc_fused_mix,
+    hc_fused_mix_int8,
     hc_fused_supported,
     hc_inject,
+    hc_inject_weights_dense,
     hc_mix_mean,
+    hc_silu_div,
 )
 from kavor.kernels.layernorm import RMSNormGated, rmsnorm_gemma_grouped
+from kavor.kernels.rotary_embedding import apply_mrope_partial_norm
 from kavor.models.configuration_auto import KavorConfig, register_config, resolve_dtype
 from kavor.models.qwen3_5 import (
     Qwen3_5GatedDeltaNet,
@@ -311,8 +317,10 @@ class NgramEmbeddingTable(nn.Module):
         self._disk_bound = False
         self._fds: dict[str, int] = {}
         self._shard_size = 0
-        self._shard_fds: torch.Tensor | None = None
-        self._shard_bases: torch.Tensor | None = None
+        self._shard_fds_np = None
+        self._shard_bases_np = None
+        self._raw_pinned: torch.Tensor | None = None
+        self._gpu_scale: torch.Tensor | None = None
 
     @property
     def needs_tp_reduce(self) -> bool:
@@ -376,44 +384,37 @@ class NgramEmbeddingTable(nn.Module):
                 raise ValueError(
                     f"n-gram 码表分片 {index} 有 {rows} 行,期望 {expected} 行"
                     f"(总行数 {self.num_embeddings} 分 {count} 片)")
-        fds = torch.zeros(count, dtype=torch.long, device="cpu")
-        bases = torch.zeros(count, dtype=torch.long, device="cpu")
-        for index, (path, offset, _) in self._disk_shards.items():
+        # 分片文件只保留 fd 与文件内偏移,真正读取交给 OpenMP 并行 pread:
+        # 页缓存命中时一行只是一次 pread 拷贝,冷页由线程池并发触发 NVMe 读
+        # (2048 行冷读从串行 mmap 的 ~300ms 降到 ~7ms,热读 ~0.08ms)。
+        import numpy as np
+        fds_np = np.zeros(count, dtype=np.int32)
+        bases_np = np.zeros(count, dtype=np.int64)
+        for index, (path, offset, _) in sorted(self._disk_shards.items()):
             if path not in self._fds:
                 self._fds[path] = os.open(path, os.O_RDONLY)
-            fds[index] = self._fds[path]
-            bases[index] = offset
+            fds_np[index] = self._fds[path]
+            bases_np[index] = offset
         self._shard_size = shard_size
-        self._shard_fds = fds
-        self._shard_bases = bases
+        self._shard_fds_np = fds_np
+        self._shard_bases_np = bases_np
         self._disk_shards.clear()
         self._disk_bound = True
 
     def _read_rows(self, ids: torch.Tensor, rows: torch.Tensor) -> None:
-        """把排序去重后的 ``ids`` 从分片文件读进 uint8 缓冲 ``rows``。"""
+        """把 ``ids`` 从分片文件读进 uint8 缓冲 ``rows``。"""
+        from kavor.utils.fast_gather import read_rows
+
         shard = ids // self._shard_size
         local = ids - shard * self._shard_size
-        fds, bases = self._shard_fds, self._shard_bases
-        row_bytes = rows.shape[1]
-        start = bases[shard] + local * row_bytes
-        page = mmap.PAGESIZE
-        first = start // page
-        last = (start + row_bytes - 1) // page
-        run = torch.ones_like(first, dtype=torch.bool)
-        run[1:] = (first[1:] > last[:-1] + 1) | (shard[1:] != shard[:-1])
-        # 先把每个连续页区间交给内核预取,再做逐行 preadv
-        for fd, lo, hi in zip(
-            fds[shard[run]].tolist(),
-            first[run].tolist(),
-            last[run.roll(-1)].tolist(),
-        ):
-            os.posix_fadvise(fd, lo * page, (hi - lo + 1) * page,
-                             os.POSIX_FADV_WILLNEED)
-        for row, fd, offset in zip(rows.numpy(), fds[shard].tolist(), start.tolist()):
-            if os.preadv(fd, [row], offset) != row_bytes:
-                raise ValueError(
-                    f"n-gram 码表分片文件 {os.readlink(f'/proc/self/fd/{fd}')} "
-                    f"在偏移 {offset} 处被截断")
+        read_rows(
+            rows,
+            self._shard_fds_np,
+            self._shard_bases_np,
+            shard.to(torch.int32).numpy(),
+            local.numpy(),
+            rows.shape[1],
+        )
 
     def _lookup_disk(self, ids: torch.Tensor) -> torch.Tensor:
         """``ids`` 在 CPU 上;从 checkpoint 文件按行读取并反量化,返回 CPU bf16。"""
@@ -424,21 +425,60 @@ class NgramEmbeddingTable(nn.Module):
             flat = ids.reshape(-1).to(torch.long)
             if flat.numel() == 0:
                 return torch.empty(out_shape, dtype=torch.bfloat16, device="cpu")
-            unique, inverse = torch.unique(flat, return_inverse=True)
-            if int(unique[0]) < 0 or int(unique[-1]) >= self.num_embeddings:
+            if int(flat.min()) < 0 or int(flat.max()) >= self.num_embeddings:
                 raise IndexError(
                     f"n-gram id 超出码表范围 [0, {self.num_embeddings}): "
-                    f"[{int(unique[0])}, {int(unique[-1])}]")
+                    f"[{int(flat.min())}, {int(flat.max())}]")
             raw = torch.empty(
-                (unique.numel(), self._row_bytes), dtype=torch.uint8, device="cpu")
-            self._read_rows(unique, raw)
+                (flat.numel(), self._row_bytes), dtype=torch.uint8, device="cpu")
+            self._read_rows(flat, raw)
             rows = raw.view(self.weight.dtype).to(torch.bfloat16) * self.weight_scale
-            return rows[inverse].view(out_shape)
+            return rows.view(out_shape)
 
     def forward(self, ids: torch.Tensor) -> torch.Tensor:
         """``ids`` 在 GPU 上;(T, heads) → (T, heads, dim) bf16,已反量化回 GPU。"""
         if self.disk_offload:
-            return self.lookup_host(ids.to("cpu")).to(ids.device, non_blocking=True)
+            if not ids.is_cuda:
+                return self.lookup_host(ids)
+            out_shape = (*ids.shape, self.embedding_dim)
+            world = (dist.get_world_size()
+                     if dist.is_available() and dist.is_initialized() else 1)
+            if world > 1 and dist.get_rank() != 0:
+                # Only rank 0 reads the 19 GiB table from disk; the full rows are
+                # already replicated, so broadcast the bf16 embeddings instead of
+                # duplicating the random reads on every rank.
+                out = torch.empty(out_shape, dtype=torch.bfloat16, device=ids.device)
+                dist.broadcast(out, src=0)
+                return out
+            flat = ids.reshape(-1).to("cpu", torch.long)
+            if flat.numel() == 0:
+                return torch.empty(
+                    out_shape, dtype=torch.bfloat16, device=ids.device)
+            if int(flat.min()) < 0 or int(flat.max()) >= self.num_embeddings:
+                raise IndexError(
+                    f"n-gram id 超出码表范围 [0, {self.num_embeddings}): "
+                    f"[{int(flat.min())}, {int(flat.max())}]")
+            nbytes = flat.numel() * self._row_bytes
+            pinned = self._raw_pinned
+            if pinned is None or pinned.numel() < nbytes:
+                # 预填充的原始 fp8 行直接 pread 进 pinned 缓冲,再异步搬到
+                # GPU 反量化(比 CPU 反量化 + pageable H2D 少一次拷贝/同步)。
+                self._raw_pinned = pinned = torch.empty(
+                    nbytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+            raw = pinned[:nbytes].view(flat.numel(), self._row_bytes)
+            self._read_rows(flat, raw)
+            gpu_raw = torch.empty(
+                (flat.numel(), self._row_bytes), dtype=torch.uint8, device=ids.device)
+            gpu_raw.copy_(raw, non_blocking=True)
+            scale = self._gpu_scale
+            if scale is None or scale.device != ids.device:
+                scale = self.weight_scale.detach().to(ids.device)
+                self._gpu_scale = scale
+            out = gpu_raw.view(self.weight.dtype).view(out_shape)
+            out = (out.to(torch.bfloat16) * scale).contiguous()
+            if world > 1:
+                dist.broadcast(out, src=0)
+            return out
         # 掩码/查表/反量化都在 CPU 做完再搬一次,避免半张表来回搬
         device = ids.device
         ids = ids.to("cpu")
@@ -679,6 +719,15 @@ class Qwen4MoeTextPLELayer(nn.Module):
         assert embed is not None, "prepare_step 之前要先 bind_graph_embed"
         slot_ids = self._state_slot_ids()
         assert slot_ids is not None, "PLE 需要线性状态块(linear_slot_ids),调度器没分配"
+        table = self.ple_embedding.ngram_embedding
+        tp = (dist.is_available() and dist.is_initialized()
+              and dist.get_world_size() > 1)
+        rank0_reads = tp and getattr(table, "disk_offload", False)
+        if rank0_reads and dist.get_rank() != 0:
+            # Full rows are replicated: rank 1 waits for rank 0's broadcast
+            # instead of duplicating the per-token random disk lookups.
+            dist.broadcast(embed[:bs], src=0)
+            return
 
         prev = self.recurrent_pool[slot_ids[:bs]].cpu().tolist()    # (bs, context_len)
         eos = self.ple_embedding.eos_token_id
@@ -691,7 +740,9 @@ class Qwen4MoeTextPLELayer(nn.Module):
                 (bs, emb.shape[-1]), dtype=emb.dtype, device="cpu", pin_memory=True)
         self._pinned_embed[:bs].copy_(emb)
         embed[:bs].copy_(self._pinned_embed[:bs], non_blocking=True)
-        if self.ple_embedding.ngram_embedding.needs_tp_reduce:
+        if rank0_reads:
+            dist.broadcast(embed[:bs], src=0)
+        elif table.needs_tp_reduce:
             dist.all_reduce(embed[:bs])
 
     def _advance_recurrent_state(self, slot_ids: torch.Tensor | None,
@@ -731,8 +782,12 @@ class Qwen4MoeTextPLELayer(nn.Module):
         """
         context = get_context()
         if context.is_prefill:
-            starts = context.cu_seqlens_q.tolist()
-            ends = context.cu_seqlens_k.tolist()
+            if context.cu_seqlens_q_host is not None:
+                starts = list(context.cu_seqlens_q_host)
+                ends = list(context.cu_seqlens_k_host)
+            else:
+                starts = context.cu_seqlens_q.tolist()
+                ends = context.cu_seqlens_k.tolist()
             return [(starts[i], starts[i + 1],
                      ends[i + 1] - ends[i] - (starts[i + 1] - starts[i]))
                     for i in range(len(starts) - 1)]
@@ -866,6 +921,7 @@ class Qwen4MoeTextQSAIndexer(nn.Module):
         assert self.token_topk % self.compress_ratio == 0
         self.block_topk = self.token_topk // self.compress_ratio    # 512
         self.cache_dtype = getattr(config, "dtype", torch.bfloat16)
+        self.norm_eps = config.rms_norm_eps
 
         # checkpoint 里是 bf16(不在 quantization_config 里),不用量化方法
         self.index_qk_proj = ReplicatedLinear(
@@ -891,6 +947,13 @@ class Qwen4MoeTextQSAIndexer(nn.Module):
         self.state = QSAIndexerState(
             self.compress_ratio, self.index_kv_heads, self.index_head_dim,
             self.block_topk, self.cache_dtype,
+        )
+        self.state.bind_prepare_params(
+            self.k_layernorm.weight,
+            self.rotary_emb.inv_freq,
+            self.rotary_emb.freq_row,
+            config.rms_norm_eps,
+            self.rotary_dim,
         )
 
     def rope(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
@@ -927,8 +990,15 @@ class Qwen4MoeTextQSAIndexer(nn.Module):
         q, raw_keys = qk.split(
             (self.index_n_heads * self.index_head_dim,
              self.index_kv_heads * self.index_head_dim), dim=-1)
-        q = self.q_layernorm(q.view(num_tokens, self.index_n_heads, self.index_head_dim))
-        q = self.rope(position_ids, q)
+        q = q.view(num_tokens, self.index_n_heads, self.index_head_dim)
+        if HAS_TRITON and q.is_cuda:
+            _qsa_q_prepare(
+                q, position_ids, self.q_layernorm.weight,
+                self.rotary_emb.inv_freq, self.rotary_emb.freq_row,
+                self.rotary_dim, self.norm_eps)
+        else:
+            q = self.q_layernorm(q)
+            q = self.rope(position_ids, q)
         raw_keys = raw_keys.view(num_tokens, self.index_kv_heads, self.index_head_dim)
         return self.state.update_and_select(q, raw_keys, position_ids, self._compress)
 
@@ -1026,11 +1096,14 @@ class Qwen4MoeTextAttention(nn.Module):
         context = get_context()
         num_tokens = query.shape[0]
         if context.is_prefill:
-            cu_q = context.cu_seqlens_q
-            lengths = (cu_q[1:] - cu_q[:-1]).to(torch.int64)
-            token_to_req = torch.repeat_interleave(
-                torch.arange(cu_q.numel() - 1, dtype=torch.int32, device=query.device),
-                lengths)
+            if context.prefill_token_req is not None:
+                token_to_req = context.prefill_token_req
+            else:
+                cu_q = context.cu_seqlens_q
+                lengths = (cu_q[1:] - cu_q[:-1]).to(torch.int64)
+                token_to_req = torch.repeat_interleave(
+                    torch.arange(cu_q.numel() - 1, dtype=torch.int32, device=query.device),
+                    lengths)
         else:
             token_to_req = torch.arange(
                 num_tokens, dtype=torch.int32, device=query.device)
@@ -1055,12 +1128,22 @@ class Qwen4MoeTextAttention(nn.Module):
             *input_shape, -1, self.head_dim * 2).chunk(2, dim=-1)
         gate = gate.contiguous()
 
-        query_states = self.q_norm(query_states.view(hidden_shape))
-        key_states = self.k_norm(key_states.view(hidden_shape))
+        query_states = query_states.view(hidden_shape)
+        key_states = key_states.view(hidden_shape)
         value_states = value_states.view(hidden_shape)
 
-        # 原地 partial mrope:kernel 只旋转前 rotary_dim 列,无需切片/拼接
-        self.rotary_emb(position_ids, query_states, key_states)
+        # 融合 q/k Gemma RMSNorm + partial MRoPE 单 kernel(in-place);回退到
+        # 原来的 norm kernel + rope kernel。
+        if query_states.is_cuda and self.rotary_emb.rotary_dim * 2 <= self.head_dim:
+            apply_mrope_partial_norm(
+                position_ids, query_states, key_states,
+                self.q_norm.weight, self.k_norm.weight,
+                self.rotary_emb.inv_freq, self.rotary_emb.freq_row,
+                self.rotary_emb.rotary_dim, self.q_norm.eps)
+        else:
+            query_states = self.q_norm(query_states)
+            key_states = self.k_norm(key_states)
+            self.rotary_emb(position_ids, query_states, key_states)
 
         context = get_context()
         use_cache = (self.k_cache[0].numel() > 0
@@ -1124,22 +1207,40 @@ class Qwen4MoeTextGatedResidual(nn.Module):
                 self.hc_count, self.hidden_size):
             # decode 小 batch:down+silu / up+sigmoid 均值 / injection 三个融合
             # GEMV,silu、两次除 hc、sigmoid、乘 2 都不再单独发 kernel
-            mixed_input, injection_weights = hc_fused_mix(
-                hyper_normed, self.input_mix_weight_down.weight,
-                self.input_mix_weight_up.weight, w_inj,
-                self.hc_count, self.hidden_size)
+            down_i8 = getattr(self, "_int8_down_weight", None)
+            if (down_i8 is not None and not get_context().is_prefill):
+                mixed_input, injection_weights = hc_fused_mix_int8(
+                    hyper_normed, down_i8, self._int8_down_scale,
+                    self._int8_up_weight, self._int8_up_scale, w_inj,
+                    self.hc_count, self.hidden_size)
+            else:
+                mixed_input, injection_weights = hc_fused_mix(
+                    hyper_normed, self.input_mix_weight_down.weight,
+                    self.input_mix_weight_up.weight, w_inj,
+                    self.hc_count, self.hidden_size)
             if injection_weights is None:
                 return mixed_input
             return mixed_input, hyper_input, injection_weights
-        mix_weight = F.silu(self.input_mix_weight_down(hyper_normed) / self.hc_count)
+        down_out = self.input_mix_weight_down(hyper_normed)
+        if down_out.is_cuda and down_out.is_contiguous():
+            mix_weight = hc_silu_div(down_out, self.hc_count)
+        else:
+            mix_weight = F.silu(down_out / self.hc_count)
         up_logits = self.input_mix_weight_up(mix_weight)
         # sigmoid/乘/跨流均值融合成一个 kernel,不物化 (T, hc, hidden) 的中间量
         mixed_input = hc_mix_mean(
             up_logits, hyper_normed, self.hc_count, self.hidden_size)
         if self.block_inject_weight is None:
             return mixed_input
-        injection_weights = 2 * torch.sigmoid(
-            self.block_inject_weight(hyper_normed) / self.hc_count)
+        w_inj = self.block_inject_weight.weight
+        if (hyper_normed.is_cuda and hyper_normed.is_contiguous()
+                and w_inj.is_cuda and w_inj.is_contiguous()
+                and w_inj.dtype == torch.bfloat16):
+            injection_weights = hc_inject_weights_dense(
+                hyper_normed, w_inj, self.hc_count, self.hidden_size)
+        else:
+            injection_weights = 2 * torch.sigmoid(
+                self.block_inject_weight(hyper_normed) / self.hc_count)
         return mixed_input, hyper_input, injection_weights
 
 

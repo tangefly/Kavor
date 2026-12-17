@@ -23,6 +23,7 @@ batch 变大后逐行 GEMV 会重复读权重,只有 cuBLAS 的 GEMM 划算,所�
 """
 
 import torch
+import torch.nn.functional as F
 
 try:
     import triton
@@ -299,3 +300,123 @@ def hc_fused_mix(
         HC=hc_count, BLOCK_K=_hc_fused_block_k(k_normed, _HC_INJ_BLOCK_K),
         num_warps=4)
     return mixed, injection
+
+# ---------------------------------------------------------------------------
+# Decode-time INT8 fused HC GEMV (per-output-row scales)
+# ---------------------------------------------------------------------------
+
+@triton.jit
+def _hc_down_silu_int8_kernel(
+    normed_ptr, w_ptr, scale_ptr, mix_ptr,
+    K, N, stride_x, stride_w, hc_inv,
+    BLOCK_K: tl.constexpr,
+):
+    t = tl.program_id(0)
+    row = tl.program_id(1)
+    x_row = normed_ptr + t.to(tl.int64) * stride_x
+    w_row = w_ptr + row.to(tl.int64) * stride_w
+    acc = tl.zeros((), tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        rk = k0 + tl.arange(0, BLOCK_K)
+        mask = rk < K
+        xv = tl.load(x_row + rk, mask=mask, other=0.0).to(tl.float32)
+        wv = tl.load(w_row + rk, mask=mask, other=0).to(tl.float32)
+        acc += tl.sum(xv * wv, axis=0)
+    acc = acc * tl.load(scale_ptr + row).to(tl.float32)
+    tv = acc.to(tl.bfloat16).to(tl.float32) * hc_inv
+    tl.store(mix_ptr + t * N + row, (tv * tl.sigmoid(tv)).to(tl.bfloat16))
+
+
+@triton.jit
+def _hc_up_mix_int8_kernel(
+    mix_ptr, w_ptr, scale_ptr, normed_ptr, out_ptr,
+    K, stride_x,
+    HC: tl.constexpr, H: tl.constexpr,
+    BLOCK_D: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    t = tl.program_id(0)
+    rd = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask = rd < H
+    acc = tl.zeros((BLOCK_D,), tl.float32)
+    for i in tl.static_range(HC):
+        row = i * H + rd
+        dot = tl.zeros((BLOCK_D,), tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            rk = k0 + tl.arange(0, BLOCK_K)
+            kmask = rk < K
+            w = tl.load(
+                w_ptr + row[:, None].to(tl.int64) * K + rk[None, :],
+                mask=mask[:, None] & kmask[None, :], other=0).to(tl.float32)
+            mv = tl.load(mix_ptr + t * K + rk, mask=kmask, other=0.0).to(tl.float32)
+            dot += tl.sum(w * mv[None, :], axis=1)
+        s = tl.load(scale_ptr + row, mask=mask, other=0.0).to(tl.float32)
+        u = (dot * s).to(tl.bfloat16).to(tl.float32)
+        nv = tl.load(
+            normed_ptr + t.to(tl.int64) * stride_x + row.to(tl.int64),
+            mask=mask, other=0.0)
+        acc += tl.sigmoid(u) * nv.to(tl.float32)
+    tl.store(out_ptr + t * H + rd, (acc * (1.0 / HC)).to(tl.bfloat16), mask=mask)
+
+
+def hc_fused_mix_int8(
+    normed, w_down, s_down, w_up, s_up, w_inj,
+    hc_count, hidden_size,
+):
+    tokens, lowrank = normed.shape[0], w_down.shape[0]
+    k_normed = normed.shape[1]
+    mix = torch.empty((tokens, lowrank), dtype=torch.bfloat16, device=normed.device)
+    _hc_down_silu_int8_kernel[(tokens, lowrank)](
+        normed, w_down, s_down, mix,
+        k_normed, lowrank, normed.stride(0), w_down.stride(0), 1.0 / hc_count,
+        BLOCK_K=_hc_fused_block_k(k_normed, _HC_DOWN_BLOCK_K), num_warps=4)
+    mixed = torch.empty((tokens, hidden_size), dtype=torch.bfloat16,
+                        device=normed.device)
+    _hc_up_mix_int8_kernel[(tokens, triton.cdiv(hidden_size, _HC_UP_BLOCK_D))](
+        mix, w_up, s_up, normed, mixed, lowrank, normed.stride(0),
+        HC=hc_count, H=hidden_size, BLOCK_D=_HC_UP_BLOCK_D,
+        BLOCK_K=_hc_fused_block_k(lowrank, 512), num_warps=4)
+    if w_inj is None:
+        return mixed, None
+    injection = torch.empty((tokens, hc_count), dtype=torch.bfloat16,
+                            device=normed.device)
+    _hc_inject_weight_kernel[(tokens, hc_count)](
+        normed, w_inj, injection, k_normed,
+        normed.stride(0), w_inj.stride(0), 1.0 / hc_count,
+        HC=hc_count, BLOCK_K=_hc_fused_block_k(k_normed, _HC_INJ_BLOCK_K),
+        num_warps=4)
+    return mixed, injection
+
+@triton.jit
+def _hc_silu_div_kernel(x_ptr, out_ptr, n, hc_inv, BLOCK: tl.constexpr):
+    """out = silu(x / hc) for dense (prefill) HC mix weights."""
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < n
+    v = tl.load(x_ptr + idx, mask=mask, other=0.0).to(tl.float32) * hc_inv
+    y = v * tl.sigmoid(v)
+    tl.store(out_ptr + idx, y.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def hc_silu_div(x: torch.Tensor, hc_count: int) -> torch.Tensor:
+    if not (HAS_TRITON and x.is_cuda and x.is_contiguous()):
+        return F.silu(x / hc_count)
+    out = torch.empty_like(x)
+    n = x.numel()
+    if n:
+        block = 1024
+        _hc_silu_div_kernel[((n + block - 1) // block,)](
+            x, out, n, 1.0 / hc_count, BLOCK=block, num_warps=4)
+    return out
+
+
+def hc_inject_weights_dense(
+    normed: torch.Tensor, w_inj: torch.Tensor, hc_count: int, hidden_size: int
+) -> torch.Tensor:
+    """Compute ``2 * sigmoid(linear(normed, w_inj) / hc)`` with one Triton launch."""
+    tokens = normed.shape[0]
+    k = normed.shape[1]
+    out = torch.empty((tokens, hc_count), dtype=torch.bfloat16, device=normed.device)
+    _hc_inject_weight_kernel[(tokens, hc_count)](
+        normed, w_inj, out, k, normed.stride(0), w_inj.stride(0),
+        1.0 / hc_count, HC=hc_count,
+        BLOCK_K=_hc_fused_block_k(k, _HC_INJ_BLOCK_K), num_warps=4)
+    return out

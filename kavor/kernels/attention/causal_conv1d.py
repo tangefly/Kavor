@@ -188,3 +188,171 @@ def varlen_causal_conv1d(
         num_warps=4, num_stages=2,
     )
     return y
+
+@triton.jit
+def _varlen_conv_state_update_kernel(
+    x_ptr, stride_x_t,
+    cu_ptr,
+    state_in_ptr, stride_sn,
+    slots_ptr,
+    pool_ptr, stride_pool_slot,
+    C,
+    BC: tl.constexpr,
+    L: tl.constexpr,
+):
+    """Write each sequence's new conv state (last ``L`` inputs, or old state
+    columns before its start) into the state pool slot, one launch for all
+    sequences. Replaces the eager gather/where/scatter of ``_tail_conv_states``."""
+    i_n = tl.program_id(0)
+    i_c = tl.program_id(1)
+    c = i_c * BC + tl.arange(0, BC)
+    mask_c = c < C
+    start = tl.load(cu_ptr + i_n).to(tl.int64)
+    end = tl.load(cu_ptr + i_n + 1).to(tl.int64)
+    slot = tl.load(slots_ptr + i_n).to(tl.int64)
+    for j in tl.static_range(L):
+        pos = end - L + j
+        valid = pos >= start
+        src_pos = tl.maximum(pos, start)
+        new_v = tl.load(
+            x_ptr + src_pos * stride_x_t + c, mask=mask_c & valid, other=0.0)
+        col = tl.minimum(tl.maximum(pos - start + L, 0), L - 1).to(tl.int64)
+        old_v = tl.load(
+            state_in_ptr + i_n * stride_sn + c * L + col,
+            mask=mask_c, other=0.0)
+        val = tl.where(valid, new_v, old_v)
+        tl.store(
+            pool_ptr + slot * stride_pool_slot + c * L + j,
+            val, mask=mask_c)
+
+
+def varlen_conv_state_update(
+    x: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    states_in: torch.Tensor,
+    state_indices: torch.Tensor,
+    pool: torch.Tensor,
+) -> None:
+    """Update conv state pool rows in place for every variable-length sequence."""
+    total, C = x.shape
+    L = states_in.shape[-1]
+    N = cu_seqlens.numel() - 1
+    assert states_in.shape == (N, C, L) and states_in.is_contiguous()
+    assert pool.stride(1) == L and pool.stride(2) == 1
+    BC = 128
+    _varlen_conv_state_update_kernel[(N, triton.cdiv(C, BC))](
+        x, x.stride(0),
+        cu_seqlens,
+        states_in, states_in.stride(0),
+        state_indices,
+        pool, pool.stride(0),
+        C, BC=BC, L=L, num_warps=4)
+
+@triton.jit
+def _varlen_conv_qkv_l2norm_kernel(
+    x_ptr, q_ptr, k_ptr, v_ptr,
+    s_ptr, cu_ptr, w_ptr, b_ptr,
+    stride_s_n,
+    q_dim, k_dim, v_dim, eps,
+    C: tl.constexpr, BC: tl.constexpr, BT: tl.constexpr, K: tl.constexpr,
+    HAS_BIAS: tl.constexpr, ACT: tl.constexpr,
+):
+    """Prefill conv for GDN's packed q/k/v: computes the dilated conv (+silu)
+    for one 128-channel head tile and writes contiguous q/k/v tensors directly,
+    applying L2 normalization to q/k heads in-register (replaces separate
+    conv + contiguity copies + two l2norm kernels + split views)."""
+    i_n = tl.program_id(0)
+    i_c = tl.program_id(1)
+    i_t = tl.program_id(2)
+    start = tl.load(cu_ptr + i_n)
+    end = tl.load(cu_ptr + i_n + 1)
+    t0 = start + i_t * BT
+    if t0 >= end:
+        return
+    c = i_c * BC + tl.arange(0, BC)
+    mask_c = c < C
+    t = tl.arange(0, BT)
+    mask_t = t0 + t < end
+
+    acc = tl.zeros([BT, BC], dtype=tl.float32)
+    if HAS_BIAS:
+        acc += tl.load(b_ptr + c, mask=mask_c, other=0.0).to(tl.float32)[None, :]
+    for j in tl.static_range(K):
+        a = (t0 - (K - 1) + j + t).to(tl.int64)
+        from_x = a >= start
+        xv = tl.load(
+            x_ptr + a[:, None] * C + c[None, :],
+            mask=(from_x & mask_t)[:, None] & mask_c[None, :], other=0.0).to(tl.float32)
+        sc = a - start + (K - 1)
+        sv = tl.load(
+            s_ptr + i_n * stride_s_n + c[None, :] * (K - 1) + sc[:, None],
+            mask=((~from_x) & (sc >= 0) & (sc < K - 1))[:, None] & mask_c[None, :],
+            other=0.0).to(tl.float32)
+        v = tl.where(from_x[:, None], xv, sv)
+        wj = tl.load(w_ptr + c * K + j, mask=mask_c, other=0.0).to(tl.float32)
+        acc += v * wj[None, :]
+    if ACT:
+        acc = acc.to(q_ptr.dtype.element_ty).to(tl.float32)
+        acc = acc * tl.sigmoid(acc)
+    # Round to bf16 like the eager conv output, then L2-normalize q/k heads.
+    x_bf = acc.to(q_ptr.dtype.element_ty).to(tl.float32)
+    c0 = i_c * BC
+    if c0 < q_dim:
+        rstd = 1.0 / tl.sqrt(tl.sum(x_bf * x_bf, axis=1) + eps)
+        y = (x_bf * rstd[:, None]).to(q_ptr.dtype.element_ty)
+        ta = (t0 + t).to(tl.int64)
+        tl.store(q_ptr + ta[:, None] * q_dim + c[None, :], y,
+                 mask=mask_t[:, None] & mask_c[None, :])
+    elif c0 < q_dim + k_dim:
+        rstd = 1.0 / tl.sqrt(tl.sum(x_bf * x_bf, axis=1) + eps)
+        y = (x_bf * rstd[:, None]).to(k_ptr.dtype.element_ty)
+        cc = c - q_dim
+        ta = (t0 + t).to(tl.int64)
+        tl.store(k_ptr + ta[:, None] * k_dim + cc[None, :], y,
+                 mask=mask_t[:, None] & mask_c[None, :])
+    else:
+        y = x_bf.to(v_ptr.dtype.element_ty)
+        cc = c - q_dim - k_dim
+        ta = (t0 + t).to(tl.int64)
+        tl.store(v_ptr + ta[:, None] * v_dim + cc[None, :], y,
+                 mask=mask_t[:, None] & mask_c[None, :])
+
+
+def varlen_causal_conv1d_qkv_l2norm(
+    x: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    states: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    activation: str | None,
+    q_dim: int,
+    k_dim: int,
+    v_dim: int,
+    eps: float = 1e-6,
+    max_len: int | None = None,
+):
+    total, C = x.shape
+    assert C == q_dim + k_dim + v_dim
+    assert q_dim % 128 == 0 and k_dim % 128 == 0 and v_dim % 128 == 0
+    N = cu_seqlens.numel() - 1
+    K = weight.shape[-1]
+    assert states.shape == (N, C, K - 1) and states.is_contiguous()
+    has_bias = bias is not None
+    if bias is None:
+        bias = x.new_zeros(1)
+    q_out = torch.empty((total, q_dim), dtype=x.dtype, device=x.device)
+    k_out = torch.empty((total, k_dim), dtype=x.dtype, device=x.device)
+    v_out = torch.empty((total, v_dim), dtype=x.dtype, device=x.device)
+    if max_len is None:
+        max_len = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
+    BC, BT = 128, 16
+    _varlen_conv_qkv_l2norm_kernel[
+        (N, triton.cdiv(C, BC), triton.cdiv(max_len, BT))
+    ](
+        x, q_out, k_out, v_out, states, cu_seqlens, weight, bias,
+        states.stride(0),
+        q_dim, k_dim, v_dim, eps,
+        C=C, BC=BC, BT=BT, K=K,
+        HAS_BIAS=has_bias, ACT=activation is not None,
+        num_warps=4, num_stages=2)
+    return q_out, k_out, v_out
