@@ -84,10 +84,19 @@ def register_config(model_type: str):
 
 def read_model_config(model_dir: str) -> dict:
     path = os.path.join(model_dir, "config.json")
-    if not os.path.isfile(path):
-        raise FileNotFoundError(f"no config.json found under {model_dir}")
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    params_path = os.path.join(model_dir, "params.json")
+    if os.path.isfile(params_path):
+        with open(params_path, "r", encoding="utf-8") as f:
+            params = json.load(f)
+        if params.get("hybrid_layer_pattern") and params.get("gdp"):
+            # Mistral-format checkpoint (NemoChonk / Mistral Large 5).
+            from kavor.models.nemochonk import adapt_params_json
+            return adapt_params_json(params, model_dir)
+    raise FileNotFoundError(
+        f"no config.json (or supported params.json) found under {model_dir}")
 
 
 def read_model_type(model_dir: str) -> str:

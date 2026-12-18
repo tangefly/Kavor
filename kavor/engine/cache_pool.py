@@ -41,7 +41,10 @@ class CachePool:
     def plan(self, reserve: int = 0, num_blocks: int | None = None) -> CacheLayout:
         # model config
         text_config = self.config.text_config
-        num_kv_heads = text_config.num_key_value_heads // self.world_size
+        # When the model has fewer KV heads than TP ranks (MQA with TP>1, e.g.
+        # NemoChonk's DSA layers), each rank keeps a replicated copy of the KV
+        # head rather than splitting it.
+        num_kv_heads = max(1, text_config.num_key_value_heads // self.world_size)
         head_dim = getattr(
             text_config, "head_dim", text_config.hidden_size // text_config.num_attention_heads)
         dtype_size = text_config.dtype.itemsize

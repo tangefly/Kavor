@@ -24,6 +24,7 @@ def _w8a16_decode_gemm_kernel(
     M, N, K,
     stride_xm, stride_wn, stride_sn,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    OUT_FP32: tl.constexpr = False,
 ):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -44,7 +45,10 @@ def _w8a16_decode_gemm_kernel(
         x_ptrs += BLOCK_K
         w_ptrs += BLOCK_K
     y_ptrs = y_ptr + offs_m[:, None] * N + offs_n[None, :]
-    tl.store(y_ptrs, acc.to(tl.bfloat16), mask=m_mask)
+    if OUT_FP32:
+        tl.store(y_ptrs, acc, mask=m_mask)
+    else:
+        tl.store(y_ptrs, acc.to(tl.bfloat16), mask=m_mask)
 
 
 def decode_fp8_linear(
@@ -52,6 +56,7 @@ def decode_fp8_linear(
     weight: torch.Tensor,
     scale: torch.Tensor,
     bias: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """x [..., K] bf16 @ (W_fp8 * scale)^T -> bf16 (bias optional)."""
     orig_shape = x.shape[:-1]
@@ -72,13 +77,16 @@ def decode_fp8_linear(
     else:
         block_m = 32
         block_n = 64
-    out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+    out_fp32 = out_dtype is torch.float32
+    out = torch.empty((m, n), dtype=(torch.float32 if out_fp32 else torch.bfloat16),
+                      device=x.device)
     grid = (triton.cdiv(m, block_m), n // block_n)
     _w8a16_decode_gemm_kernel[grid](
         x2, weight, scale, out,
         m, n, k,
         x2.stride(0), weight.stride(0), scale.stride(0),
         BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=128,
+        OUT_FP32=out_fp32,
         num_warps=4, num_stages=3)
     if bias is not None:
         out = out + bias

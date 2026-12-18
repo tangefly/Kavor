@@ -91,6 +91,44 @@ def w8a16_block_gemm(
         tl.atomic_add(acc_ptr + offs_m[:, None] * N + offs_n[None, :], acc, mask=m_mask)
 
 
+@triton.jit
+def w8a16_small_m_gemm(
+    x_ptr, w_ptr, scale_ptr, bias_ptr, y_ptr,
+    M, N, K,
+    stride_xm, stride_wn, stride_sn,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+):
+    """Small-M (decode) W8A16 GEMM without split-K or atomic workspace.
+
+    BLOCK_N divides the 128-row scale block so each tile still uses a single
+    scale scalar, while the extra N tiles provide enough CTAs to fill the GPU
+    without split-K's zero-fill/atomic/cast overhead. Weight rows are loaded
+    in row-major [BLOCK_N, BLOCK_K] tiles (coalesced along K).
+    """
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    m_mask = offs_m[:, None] < M
+    scale_row = scale_ptr + ((pid_n * BLOCK_N) // 128) * stride_sn
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        x = tl.load(
+            x_ptr + offs_m[:, None] * stride_xm + (k0 + offs_k)[None, :],
+            mask=m_mask, other=0.0)
+        w = tl.load(
+            w_ptr + offs_n[:, None] * stride_wn + (k0 + offs_k)[None, :]
+        ).to(tl.bfloat16)
+        s = tl.load(scale_row + k0 // BLOCK_K).to(tl.float32)
+        acc += tl.dot(x, tl.trans(w)) * s
+    if HAS_BIAS:
+        acc += tl.load(bias_ptr + offs_n).to(tl.float32)[None, :]
+    y_ptrs = y_ptr + offs_m[:, None] * N + offs_n[None, :]
+    tl.store(y_ptrs, acc.to(y_ptr.dtype.element_ty), mask=m_mask)
+
+
 def fp8_blockwise_linear(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -104,6 +142,25 @@ def fp8_blockwise_linear(
     K = x.shape[-1]
     N = weight.shape[0]
     x2 = x.reshape(M, K).contiguous()
+
+    # Small decode batches: direct one-pass kernel (no split-K workspace) is
+    # both faster and avoids extra fill/cast kernels in CUDA graphs.
+    if M <= 32 and x.dtype == torch.bfloat16:
+        BLOCK_M = 16 if M <= 16 else 32
+        BLOCK_N = 32
+        assert N % BLOCK_N == 0 and K % 128 == 0
+        y = torch.empty(M, N, dtype=x.dtype, device=x.device)
+        grid = (triton.cdiv(M, BLOCK_M), N // BLOCK_N)
+        w8a16_small_m_gemm[grid](
+            x2, weight, weight_scale,
+            bias if bias is not None else x2,
+            y, M, N, K,
+            x2.stride(0), weight.stride(0), weight_scale.stride(0),
+            BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=128,
+            HAS_BIAS=bias is not None,
+            num_warps=4, num_stages=4,
+        )
+        return y.reshape(*x.shape[:-1], N)
 
     split_k = pick_split_k(M, N, K, get_sm_count(x.device))
     # tensor core 要求各维 >= 16;decode 小 M 用 16,prefill 大 M 用 128

@@ -275,6 +275,8 @@ def enable_decode_fp8(model: nn.Module) -> None:
     """Attach decode-only INT8 copies to eligible dense linear layers + lm_head."""
     if not _decode_fp8_enabled() or not torch.cuda.is_available():
         return
+    if getattr(model, "disable_decode_fp8", False):
+        return
     from kavor.layers.quant.base import UnquantizedLinearMethod
 
     only, skip = _decode_fp8_scope()

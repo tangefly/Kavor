@@ -81,6 +81,14 @@ class MarlinKernel:
             layer, (block_n, block_k), orig_dtype
         )
         layer._marlin_meta = (n, k, padded_n, padded_k)
+        # Each layer owns its spin-lock workspace: Marlin kernels launched
+        # concurrently on different CUDA streams (e.g. the MoE shared expert on
+        # a side stream vs routed layers on the main stream) must not share the
+        # same global barrier counters.
+        device = layer.weight.device
+        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        layer._marlin_workspace = torch.zeros(
+            sms * 4, dtype=torch.int32, device=device)
         if (padded_n, padded_k) != (n, k):
             logger.warning(
                 "Marlin 对权重做了 tile 补零: N %d->%d, K %d->%d;"
@@ -97,9 +105,12 @@ class MarlinKernel:
         size_m = x2.shape[0]
 
         use_atomic = _should_use_atomic_add(size_m, padded_n, padded_k, x.dtype)
+        workspace = getattr(layer, "_marlin_workspace", None)
+        if workspace is None:
+            workspace = _workspace(x.device)
         out = marlin_build.load_marlin().marlin_gemm(
             x2, None, layer.weight, bias, layer.weight_scale_inv,
-            None, None, None, None, None, _workspace(x.device),
+            None, None, None, None, None, workspace,
             size_m, padded_n, padded_k,
             True, use_atomic, True, False)
 

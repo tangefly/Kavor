@@ -30,7 +30,10 @@ class AutoModelForCausalLM:
             getattr(hfconfig, "quantization_config", None)
         )
         model = model_class(hfconfig)
-        cls.load_weight(model, hfconfig.name_or_path, use_tqdm)
+        if "load_weight" in type(model).__dict__:
+            model.load_weight(model, hfconfig.name_or_path, use_tqdm)
+        else:
+            cls.load_weight(model, hfconfig.name_or_path, use_tqdm)
         finalize = getattr(model, "finalize_weight_loading", None)
         if finalize is not None:
             finalize()

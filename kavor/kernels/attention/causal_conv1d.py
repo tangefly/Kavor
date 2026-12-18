@@ -80,10 +80,11 @@ def causal_conv1d_update_inplace(
     B, C = x.shape
     K = weight.shape[-1]
     assert conv_state_pool.stride(1) == K - 1 and conv_state_pool.stride(2) == 1
+    assert x.stride(-1) == 1
     has_bias = bias is not None
     if bias is None:
         bias = x.new_zeros(1)
-    o = torch.empty_like(x)
+    o = torch.empty((B, C), dtype=x.dtype, device=x.device)
     BC = 128
     _causal_conv1d_update_kernel[(B, triton.cdiv(C, BC))](
         x, conv_state_pool, state_indices, weight, bias, o,
@@ -172,10 +173,11 @@ def varlen_causal_conv1d(
     N = cu_seqlens.numel() - 1
     K = weight.shape[-1]
     assert states.shape == (N, C, K - 1) and states.is_contiguous()
+    assert x.stride(-1) == 1
     has_bias = bias is not None
     if bias is None:
         bias = x.new_zeros(1)
-    y = torch.empty_like(x)
+    y = torch.empty((total, C), dtype=x.dtype, device=x.device)
     if max_len is None:
         max_len = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
     BC, BT = 128, 16

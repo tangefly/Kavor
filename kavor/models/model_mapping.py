@@ -6,6 +6,7 @@ MODEL_MAPPING_NAMES = OrderedDict(
     [
         ("ernie4_5", "Ernie4_5ForCausalLM"),
         ("mistral", "MistralForCausalLM"),
+        ("nemochonk", "NemoChonkForCausalLM"),
         ("ouro", "OuroForCausalLM"),
         ("qwen3", "Qwen3ForCausalLM"),
         ("qwen3_vl", "Qwen3VLForCausalLM"),

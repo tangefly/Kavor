@@ -221,7 +221,7 @@ class Sampler(nn.Module):
         rows, local_vocab = logits.shape
         k = min(self.CANDIDATE_TOPK, local_vocab)
         # topk returns (values, indices); we only need values for the threshold.
-        local_vals = torch.topk(logits, k, dim=-1, largest=True, sorted=True).values
+        local_vals = torch.topk(logits, k, dim=-1, largest=True, sorted=False).values
         if self.tp_size > 1:
             gathered = local_vals.new_empty(rows * self.tp_size, k)
             _all_gather_into_tensor(gathered, local_vals.contiguous())

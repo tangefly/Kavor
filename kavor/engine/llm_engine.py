@@ -1,5 +1,6 @@
 import atexit
 import logging
+import os
 import signal
 from time import monotonic, perf_counter
 
@@ -68,10 +69,16 @@ class LLMEngine:
         
         try:
             self.model_runner = ModelRunner(self.config, 0, self.events)
-            self.tokenizer = AutoTokenizer.from_pretrained(
-                self.config.model, use_fast=True,
-                trust_remote_code=self.config.trust_remote_code
-            )
+            tekken_path = os.path.join(self.config.model, "tekken.json")
+            if os.path.isfile(tekken_path) and not os.path.isfile(
+                    os.path.join(self.config.model, "tokenizer_config.json")):
+                from kavor.utils.tekken import TekkenTokenizer
+                self.tokenizer = TekkenTokenizer(tekken_path)
+            else:
+                self.tokenizer = AutoTokenizer.from_pretrained(
+                    self.config.model, use_fast=True,
+                    trust_remote_code=self.config.trust_remote_code
+                )
             self.processor = (
                 AutoProcessor.from_pretrained(
                     self.config.model, 
