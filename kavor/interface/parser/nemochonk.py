@@ -13,7 +13,7 @@ class NemoChonkParser(Parser):
 
     markers = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]")
 
-    def parse(self, text: str, prompt: str = "") -> ParsedOutput:
+    def parse(self, text: str, prompt: str = "", final: bool = True) -> ParsedOutput:
         # 1. reasoning blocks
         reasoning_parts: list[str] = []
         remaining: list[str] = []
@@ -51,9 +51,12 @@ class NemoChonkParser(Parser):
             body_start = idx + len("[TOOL_CALLS]")
             args_pos = content_text.find("[ARGS]", body_start)
             if args_pos == -1:
-                # malformed; keep raw text as content
-                content_parts.append(content_text[idx:])
-                cursor = len(content_text)
+                if final:
+                    # malformed; keep raw text as content
+                    content_parts.append(content_text[idx:])
+                # Streaming: hold the incomplete block back instead of emitting
+                # it as content, which would have to be taken back once [ARGS]
+                # arrives.
                 break
             # optional call id segment (v11 style) is skipped; v15 has none
             name = content_text[body_start:args_pos]
@@ -69,6 +72,10 @@ class NemoChonkParser(Parser):
                 args_str = json.dumps(obj, ensure_ascii=False)
                 cursor = end_pos
             except json.JSONDecodeError:
+                if not final:
+                    # Incomplete JSON arguments: wait until the object is complete so
+                    # the streaming tool call is emitted once with final arguments.
+                    break
                 next_call = content_text.find("[TOOL_CALLS]", arg_start)
                 end_pos = next_call if next_call != -1 else len(content_text)
                 args_str = content_text[arg_start:end_pos].strip()

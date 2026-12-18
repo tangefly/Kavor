@@ -402,6 +402,12 @@ class CachePool:
     def log_summary(self):
         layout = self.layout
         assert layout is not None, "page pool has not been allocated yet"
+        usable_blocks = layout.num_blocks - layout.num_state_groups
+        kv_tokens = usable_blocks * layout.block_size
+        max_model_len = self.config.max_model_len
+        logger.info(
+            "GPU KV cache size: %s tokens, Maximum concurrency for %s tokens per request: %.2fx",
+            f"{kv_tokens:,}", f"{max_model_len:,}", kv_tokens / max_model_len)
         logger.info(
             "Unified page pool: %d blocks x %d layer pages x %.2f MB = %.2f GB "
             "(block_size=%d, %.1f KB per token)",

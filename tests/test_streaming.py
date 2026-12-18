@@ -16,6 +16,7 @@ from kavor.interface.openai.streaming import (
     stream_generate,
 )
 from kavor.interface.parser.base import IncrementalParser, ParsedOutput
+from kavor.interface.parser.nemochonk import NemoChonkParser
 from kavor.interface.parser.qwen3 import Qwen3Paser
 
 
@@ -103,6 +104,54 @@ def test_prompt_already_in_think_state():
     incremental = IncrementalParser(Qwen3Paser(), prompt="<|im_start|>assistant\n<think>")
     out = incremental.feed("思考中")
     assert out.reasoning == "思考中"
+
+
+NEMO_SAMPLES = [
+    (
+        "[THINK]I need inspect the repo.[/THINK]我会先定位配置。"
+        '[TOOL_CALLS]list_files[ARGS]{"path": "/tmp"}'
+    ),
+    (
+        "[THINK]think[/THINK]前文"
+        '[TOOL_CALLS]read[ARGS]{"path": "/a"}[TOOL_CALLS]grep[ARGS]{"q": "x"}'
+        "后文"
+    ),
+    "纯文本回答。",
+    "[THINK]unclosed reasoning",
+    "[TOOL_CALLS]broken no args",                 # malformed block stays in content
+    "[TOOL_CALLS]broken[ARGS]{not json",          # malformed args kept at end of stream
+]
+
+
+@pytest.mark.parametrize("text", NEMO_SAMPLES)
+@pytest.mark.parametrize("chunk_sizes", [(1,), (2, 3, 5), (7, 1, 11)])
+def test_stream_parse_matches_non_stream_nemochonk(text, chunk_sizes):
+    expected = NemoChonkParser().parse(text)
+    actual = stream_parse(text, chunk_sizes, parser=NemoChonkParser())
+
+    assert actual.reasoning == expected.reasoning
+    assert actual.content == expected.content
+    assert [(c.function.name, c.function.arguments)
+            for c in actual.tool_calls or []] == \
+           [(c.function.name, c.function.arguments)
+            for c in expected.tool_calls or []]
+
+
+def test_nemochonk_incomplete_tool_call_is_held_back():
+    incremental = IncrementalParser(NemoChonkParser())
+    out = incremental.feed("[THINK]想[/THINK]先看目录[TOOL_CALLS]list_files")
+    assert out is not None
+    assert out.reasoning == "想"
+    assert out.content == "先看目录"
+    # The incomplete block never leaks as content; it appears once with final args.
+    assert incremental.feed('[ARGS]{"path": "/tmp"') is None
+    out = incremental.feed("}")
+    assert out is not None
+    assert out.content == ""
+    assert len(out.tool_calls or []) == 1
+    assert out.tool_calls[0].function.name == "list_files"
+    assert json.loads(out.tool_calls[0].function.arguments) == {"path": "/tmp"}
+    assert incremental.finish() is None
 
 
 # ---------------------------------------------------------------------------

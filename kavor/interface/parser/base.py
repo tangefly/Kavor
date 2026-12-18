@@ -48,7 +48,7 @@ class Parser(ABC):
         self.special_tokens = collect_special_tokens(tokenizer)
 
     @abstractmethod
-    def parse(self, text: str, prompt: str = "") -> ParsedOutput:
+    def parse(self, text: str, prompt: str = "", final: bool = True) -> ParsedOutput:
         raise NotImplementedError
 
     def strip_special_tokens(self, text: str) -> str:
@@ -88,11 +88,12 @@ class IncrementalParser:
         """Feed a new chunk and return only what was added since the last call
         (None if nothing new)."""
         self.text += text
-        return self._diff(self.parser.parse(self._stable_text(), self.prompt))
+        return self._diff(
+            self.parser.parse(self._stable_text(), self.prompt, final=False))
 
     def finish(self) -> ParsedOutput | None:
         """End of stream: also parse the tail that was held back."""
-        return self._diff(self.parser.parse(self.text, self.prompt))
+        return self._diff(self.parser.parse(self.text, self.prompt, final=True))
 
     def _stable_text(self) -> str:
         # Find the longest suffix that is a prefix of some marker, from longest

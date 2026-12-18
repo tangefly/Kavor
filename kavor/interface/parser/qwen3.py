@@ -33,7 +33,7 @@ class Qwen3Paser(Parser):
         markers = (self.think_begin, self.think_end, self.tool_begin, self.tool_end)
         self.marker_re = re.compile(f"({'|'.join(map(re.escape, markers))})")
 
-    def parse(self, text: str, prompt: str = "") -> ParsedOutput:
+    def parse(self, text: str, prompt: str = "", final: bool = True) -> ParsedOutput:
         reasoning, content, tool_calls = [], [], []
         buf: list[str] = []
         state = "text"
