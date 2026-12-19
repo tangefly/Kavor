@@ -16,7 +16,7 @@ request/step 级数据,可事后派生 goodput 等指标),并自动画 PNG 图�
   python benchs/decode_scaling.py --plot-only results/a.json results/b.json  # 重画/叠加
 
 产物按 run 归档:benchs/results/decode_scaling_{时间戳}_{label}_{模型}/ 下放
-result.json + 两张图(decode_scaling_curve.png / decode_vs_batch.png)。
+result.json + 综合图(decode_scaling_combined.png)。
 """
 
 import argparse
@@ -28,7 +28,13 @@ from pathlib import Path
 
 from kavor import LLM, SamplingParams
 
+try:
+    from plot_utils import plot_scaling
+except ImportError:  # imported as part of the benchs namespace package
+    from benchs.plot_utils import plot_scaling
+
 DEFAULT_CONCURRENCY = "1,2,4,8,16,32,64,128,256"
+DEFAULT_INPUT_LEN = 128 * 1024
 
 
 def parse_args():
@@ -38,7 +44,8 @@ def parse_args():
     parser.add_argument("--label", default="kavor", help="结果标签,进 JSON 与图例")
     parser.add_argument("--tp", type=int, default=1,
                         help="tensor_parallel_size,同时是 per-GPU 归一化分母")
-    parser.add_argument("--input-len", type=int, default=512)
+    parser.add_argument("--input-len", type=int, default=DEFAULT_INPUT_LEN,
+                        help=f"输入 token 数,默认 {DEFAULT_INPUT_LEN}(128K)")
     parser.add_argument("--output-len", type=int, default=512)
     parser.add_argument("--concurrency", default=DEFAULT_CONCURRENCY,
                         help=f"逗号分隔的并发数列表,默认 {DEFAULT_CONCURRENCY}")
@@ -47,7 +54,26 @@ def parse_args():
     parser.add_argument("--enforce-eager", action="store_true")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)
     parser.add_argument("--max-num-seqs", type=int, default=512)
-    parser.add_argument("--max-model-len", type=int, default=4096)
+    parser.add_argument("--max-model-len", type=int, default=None,
+                        help="默认自动取 --input-len + --output-len")
+    parser.add_argument("--max-num-batched-tokens", type=int, default=None,
+                        help="prefill chunk 预算,省略使用 Config 默认值")
+    parser.add_argument("--decode-steps-per-prefill", type=int, default=None,
+                        help="prefill/decode 公平调度步数比,省略使用 Config 默认值")
+    parser.add_argument("--language-model-only", action="store_true")
+    parser.add_argument("--speculative-config", type=json.loads, default=None,
+                        help='推测解码配置 JSON,例如 \'{"method":"mtp","num_speculative_tokens":2}\'')
+    parser.add_argument("--expert-offload", action="store_true")
+    parser.add_argument("--cpu-offload-gb", type=float, default=None)
+    parser.add_argument("--expert-cache-gb", type=float, default=None)
+    parser.add_argument("--max-gpu-experts", type=int, default=None)
+    parser.add_argument("--expert-cache-policy", type=str, default="auto",
+                        choices=("auto", "lru", "adaptive", "static"))
+    parser.add_argument("--expert-offload-mode", type=str, default="swap",
+                        choices=("swap", "cpu", "hybrid", "direct"))
+    parser.add_argument("--expert-profile", type=str, nargs="?", const="", default=None,
+                        help="热专家 profile 路径;省略 PATH 时读默认位置")
+    parser.add_argument("--cpu-moe-threads", type=int, default=None)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out-dir", default=str(Path(__file__).parent / "results"))
     parser.add_argument("--no-plot", action="store_true", help="只出 JSON,不画图")
@@ -58,7 +84,10 @@ def parse_args():
                         help="不跑 bench,从已有结果 JSON 重画/叠加")
     parser.add_argument("--output",
                         help="图表输出目录(默认:run 目录 / 单 JSON 同目录 / 多文件 merged 目录)")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.max_model_len is None:
+        args.max_model_len = args.input_len + args.output_len
+    return args
 
 
 def _percentile(values: list[float], q: float) -> float:
@@ -137,15 +166,30 @@ def summarize_run(request_stats: list[dict], step_stats: list[dict], tp: int) ->
 def run_sweep(args) -> Path:
     import torch
 
-    llm = LLM(
-        args.model,
+    llm_kwargs = dict(
         tensor_parallel_size=args.tp,
         enforce_eager=args.enforce_eager,
         gpu_memory_utilization=args.gpu_memory_utilization,
         max_num_seqs=args.max_num_seqs,
         max_model_len=args.max_model_len,
+        language_model_only=args.language_model_only,
+        expert_offload=args.expert_offload,
+        cpu_offload_gb=args.cpu_offload_gb,
+        expert_cache_gb=args.expert_cache_gb,
+        max_gpu_experts=args.max_gpu_experts,
+        expert_cache_policy=args.expert_cache_policy,
+        expert_offload_mode=args.expert_offload_mode,
+        expert_profile=args.expert_profile,
+        cpu_moe_threads=args.cpu_moe_threads,
         profile=True,
     )
+    if args.max_num_batched_tokens is not None:
+        llm_kwargs["max_num_batched_tokens"] = args.max_num_batched_tokens
+    if args.decode_steps_per_prefill is not None:
+        llm_kwargs["decode_steps_per_prefill"] = args.decode_steps_per_prefill
+    if args.speculative_config is not None:
+        llm_kwargs["speculative_config"] = args.speculative_config
+    llm = LLM(args.model, **llm_kwargs)
 
     # 初始化后读回生效配置。注意:引擎对 max_num_seqs 的收敛按"每序列至少
     # 1 个 KV 块 + num_state_groups 个状态块"算,对本负载过乐观——等长请求
@@ -228,6 +272,15 @@ def run_sweep(args) -> Path:
             "num_kvcache_blocks": llm.config.num_kvcache_blocks,
             "gpu_memory_utilization": args.gpu_memory_utilization,
             "enforce_eager": args.enforce_eager,
+            "language_model_only": llm.config.language_model_only,
+            "decode_steps_per_prefill": llm.config.decode_steps_per_prefill,
+            "speculative_method": llm.config.speculative_method,
+            "speculative_num_tokens": llm.config.speculative_num_tokens,
+            "expert_offload": llm.config.expert_offload,
+            "cpu_offload_gb": llm.config.cpu_offload_gb,
+            "expert_offload_mode": llm.config.expert_offload_mode,
+            "expert_cache_policy": llm.config.expert_cache_policy,
+            "expert_profile": llm.config.expert_profile,
         },
         "workload": {
             "input_len": args.input_len,
@@ -250,90 +303,6 @@ def run_sweep(args) -> Path:
     json_path.write_text(json.dumps(result, indent=2))
     print(f"\nSaved results: {json_path}")
     return run_dir
-
-
-def plot_scaling(json_paths: list[str], out_dir: Path,
-                 x_stat: str = "median", annotate: bool = False):
-    """从结果 JSON 画两张图到 out_dir,每个 JSON 一条曲线:
-    - decode_scaling_curve.png: per-user tok/s vs per-GPU tok/s(吞吐-时延权衡)
-    - decode_vs_batch.png:      batch size vs per-GPU tok/s(吞吐扩展曲线)
-    点为 repeats 均值,误差棒为 std。"""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    series = []
-    for path in json_paths:
-        data = json.loads(Path(path).read_text())
-        # 按 concurrency 聚合 repeats:点 = 均值,误差棒 = std
-        by_n = {}
-        for run in data["runs"]:
-            x = run["summary"]["per_user_tokens_per_s"][x_stat]
-            y = run["summary"]["decode_throughput_per_gpu"]
-            by_n.setdefault(run["concurrency"], ([], []))
-            by_n[run["concurrency"]][0].append(x)
-            by_n[run["concurrency"]][1].append(y)
-        ns = sorted(by_n)
-        series.append({
-            "data": data,
-            "label": (f"{data['label']} ({data['model_name']}, "
-                      f"TP{data['tensor_parallel_size']})"),
-            "ns": ns,
-            "xs": [statistics.mean(by_n[n][0]) for n in ns],
-            "ys": [statistics.mean(by_n[n][1]) for n in ns],
-            "xerr": [statistics.stdev(by_n[n][0]) if len(by_n[n][0]) > 1 else 0.0
-                     for n in ns],
-            "yerr": [statistics.stdev(by_n[n][1]) if len(by_n[n][1]) > 1 else 0.0
-                     for n in ns],
-        })
-
-    if len(series) == 1:
-        d = series[0]["data"]
-        wl = d["workload"]
-        title = (f"Decode Scaling — {d['model_name']} "
-                 f"(TP{d['tensor_parallel_size']}, "
-                 f"in {wl['input_len']} / out {wl['output_len']})")
-    else:
-        title = "Decode Scaling — comparison"
-
-    # 图 1: per-user vs per-GPU(吞吐-时延权衡曲线)
-    fig, ax = plt.subplots(figsize=(8, 5.5), dpi=150)
-    for s in series:
-        ax.errorbar(s["xs"], s["ys"], xerr=s["xerr"], yerr=s["yerr"],
-                    marker="o", capsize=3, label=s["label"])
-        if annotate:
-            for x, y, n in zip(s["xs"], s["ys"], s["ns"]):
-                ax.annotate(f"N={n}", (x, y), textcoords="offset points",
-                            xytext=(5, 5), fontsize=8)
-    ax.set_title(title)
-    ax.set_xlabel("Per-user decode throughput (tokens/s)")
-    ax.set_ylabel("Decode throughput per GPU (tokens/s)")
-    ax.set_xlim(0, None)
-    ax.set_ylim(0, None)
-    ax.grid(alpha=0.3)
-    ax.legend()
-    fig.tight_layout()
-    fig.savefig(out_dir / "decode_scaling_curve.png")
-    plt.close(fig)
-
-    # 图 2: batch size vs per-GPU(吞吐扩展曲线)
-    fig, ax = plt.subplots(figsize=(8, 5.5), dpi=150)
-    for s in series:
-        ax.errorbar(s["ns"], s["ys"], yerr=s["yerr"],
-                    marker="o", capsize=3, label=s["label"])
-    ax.set_title(title)
-    ax.set_xlabel("Batch size (concurrency)")
-    ax.set_ylabel("Decode throughput per GPU (tokens/s)")
-    ax.set_xlim(0, None)
-    ax.set_ylim(0, None)
-    ax.grid(alpha=0.3)
-    ax.legend()
-    fig.tight_layout()
-    fig.savefig(out_dir / "decode_vs_batch.png")
-    plt.close(fig)
-
-    print(f"Saved plots:\n  {out_dir / 'decode_scaling_curve.png'}"
-          f"\n  {out_dir / 'decode_vs_batch.png'}")
 
 
 def main():

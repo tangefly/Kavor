@@ -256,6 +256,7 @@ class LLMEngine:
         scheduled_seqs, is_prefill = self.scheduler.schedule()
         # postprocess zeroes num_scheduled_tokens, so read the count first
         num_tokens = sum(seq.num_scheduled_tokens for seq in scheduled_seqs)
+        before_lens = [seq.num_tokens for seq in scheduled_seqs]
         forward = perf_counter()
         token_ids = self.model_runner.call("run", scheduled_seqs, is_prefill)
         forward_time = perf_counter() - forward
@@ -265,6 +266,12 @@ class LLMEngine:
                         or not self.config.disable_kv_cache):
                     seq.stats.first_token_time = perf_counter()
         self.scheduler.postprocess(scheduled_seqs, token_ids, is_prefill)
+        if not is_prefill:
+            # Speculative decode may commit several accepted tokens in one
+            # step; count actual generated tokens instead of 1 per sequence.
+            num_tokens = sum(
+                seq.num_tokens - before
+                for seq, before in zip(scheduled_seqs, before_lens))
         finished_ids = [seq.seq_id for seq in scheduled_seqs if seq.is_finished]
         if finished_ids and getattr(self.model_runner, "spec", None) is not None:
             self.model_runner.call("release_spec_states", finished_ids)
