@@ -23,7 +23,7 @@ class CacheLayout:
     dtype_size: int
     num_state_groups: int                           # number of state block groups for linear layers
     max_state_bytes: int                            # bytes used by the heaviest linear state
-    extra_bytes: int = 0                            # per-block bytes for module-owned side caches (QSA)
+    extra_bytes: int = 0                            # per-block bytes for module-owned side caches (indexer, KV scales)
 
 
 class CachePool:
@@ -47,7 +47,10 @@ class CachePool:
         num_kv_heads = max(1, text_config.num_key_value_heads // self.world_size)
         head_dim = getattr(
             text_config, "head_dim", text_config.hidden_size // text_config.num_attention_heads)
-        dtype_size = text_config.dtype.itemsize
+        # Models may request a narrower KV cache dtype (e.g. NemoChonk's
+        # dsa_fp8_kv_cache stores E4M3 with per-token side-cache scales).
+        kv_dtype = getattr(self.model, "kv_cache_dtype", None) or text_config.dtype
+        dtype_size = kv_dtype.itemsize
 
         # attenton modules
         attn_slots = self._collect_attention_slots()
@@ -67,8 +70,9 @@ class CachePool:
         num_state_groups = ((len(linear_modules) + num_pools - 1) // num_pools
                             if linear_modules else 0)
         # Side caches that follow the KV block lifecycle but live in their own
-        # tensors (Qwen4's paged compressed index keys). They are budgeted per
-        # block here so ``_probe_num_blocks`` keeps the pool honest.
+        # tensors (paged compressed index keys / FP8 per-token scales). They
+        # are budgeted per block here so ``_probe_num_blocks`` keeps the pool
+        # honest.
         extra_modules = self._collect_extra_cache_modules()
         extra_bytes = sum(m.extra_cache_bytes(block_size) for m in extra_modules)
         num_blocks = (self._probe_num_blocks(num_pools, page_bytes, reserve, extra_bytes)
@@ -89,7 +93,7 @@ class CachePool:
             page_bytes=page_bytes,
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,
-            dtype=text_config.dtype,
+            dtype=kv_dtype,
             dtype_size=dtype_size,
             num_state_groups=num_state_groups,
             max_state_bytes=max_state_bytes,
@@ -410,10 +414,11 @@ class CachePool:
             f"{kv_tokens:,}", f"{max_model_len:,}", kv_tokens / max_model_len)
         logger.info(
             "Unified page pool: %d blocks x %d layer pages x %.2f MB = %.2f GB "
-            "(block_size=%d, %.1f KB per token)",
+            "(block_size=%d, kv_dtype=%s, %.1f KB per token per layer)",
             layout.num_blocks, layout.num_pools, layout.page_bytes / 2**20,
             layout.num_blocks * layout.num_pools * layout.page_bytes / 2**30,
-            layout.block_size, layout.page_bytes / layout.block_size / 1024,
+            layout.block_size, layout.dtype,
+            layout.page_bytes / layout.block_size / 1024,
         )
         if layout.linear_modules:
             logger.info(
@@ -425,7 +430,7 @@ class CachePool:
             )
         if layout.extra_bytes:
             logger.info(
-                "Module-owned side caches (QSA indexer): %.2f MB per block, %.2f GB total",
+                "Module-owned side caches (indexer / KV scales): %.2f MB per block, %.2f GB total",
                 layout.extra_bytes / 2**20,
                 layout.extra_bytes * layout.num_blocks / 2**30,
             )

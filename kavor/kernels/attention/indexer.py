@@ -2,11 +2,16 @@
 
 * ``indexer_write_k_cache``: write normalized indexer keys to the paged
   per-token cache under ``slot_mapping`` (-1 skips padding rows) without any
-  host synchronization.
+  host synchronization.  When the cache is FP8 E4M3 a per-token scale is
+  stored alongside it.
 * ``indexer_decode_scores``: score every visible key of each decode request
   over the static block-table width (``max_keys = width * block_size``),
   producing ``[tokens, max_keys]`` fp32 scores with ``-inf`` past
   ``context_lens`` / invalid blocks.  Fixed output shape, no host sync.
+* ``indexer_prefill_scores``: score one query chunk against one contiguous
+  logical key range.  Keys are gathered through the block table and scored
+  with bf16 tensor-core dots accumulated in fp32, so callers can stream the
+  key dimension in tiles instead of materialising ``[Q * H, S]`` fp32 at once.
 """
 
 import torch
@@ -19,6 +24,13 @@ except ImportError:
     triton = None
     tl = None
     HAS_TRITON = False
+
+FP8_MAX = 448.0
+_QUANT_EPS = 1e-12
+
+
+def _is_fp8_dtype(dtype: torch.dtype) -> bool:
+    return dtype == torch.float8_e4m3fn
 
 
 if HAS_TRITON:
@@ -37,9 +49,30 @@ if HAS_TRITON:
         tl.store(cache_ptr + slot * D + offs, v, mask=mask)
 
     @triton.jit
+    def _indexer_write_fp8_kernel(
+        k_ptr, slot_ptr, cache_ptr, scale_ptr, floor,
+        D: tl.constexpr, BLOCK_D: tl.constexpr,
+    ):
+        t = tl.program_id(0).to(tl.int64)
+        slot = tl.load(slot_ptr + t).to(tl.int64)
+        if slot < 0:
+            return
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        v = tl.load(k_ptr + t * D + offs, mask=mask, other=0.0).to(tl.float32)
+        amax = tl.maximum(tl.max(tl.abs(v), axis=0), floor)
+        raw = amax / 448.0
+        bits = raw.to(tl.uint32, bitcast=True)
+        scale = ((bits + 0x007FFFFF) & 0x7F800000).to(tl.float32, bitcast=True)
+        inv = tl.where(scale == 0.0, 0.0, 1.0 / scale)
+        q = tl.minimum(tl.maximum(v * inv, -448.0), 448.0).to(tl.float8e4nv)
+        tl.store(cache_ptr + slot * D + offs, q, mask=mask)
+        tl.store(scale_ptr + slot, scale)
+
+    @triton.jit
     def _indexer_decode_scores_kernel(
         q_ptr, weights_ptr, k_cache_ptr, block_table_ptr, context_lens_ptr,
-        scores_ptr,
+        scores_ptr, k_scale_ptr,
         q_stride_t, q_stride_h,
         block_stride, token_stride,
         block_table_stride,
@@ -47,6 +80,7 @@ if HAS_TRITON:
         block_size, max_keys, width,
         H: tl.constexpr, D: tl.constexpr,
         BLOCK_H: tl.constexpr, BLOCK_S: tl.constexpr, BLOCK_D: tl.constexpr,
+        FP8_K: tl.constexpr,
     ):
         t = tl.program_id(0).to(tl.int64)
         s0 = tl.program_id(1).to(tl.int64) * BLOCK_S
@@ -74,7 +108,13 @@ if HAS_TRITON:
             k_cache_ptr + row_off[None, :] + offs_d[:, None],
             mask=valid[None, :] & mask_d[:, None], other=0.0,
         )
+        if FP8_K:
+            k = k.to(tl.bfloat16)
+            slot = tl.where(valid, row_off // D, 0)
+            ks = tl.load(k_scale_ptr + slot, mask=valid, other=1.0).to(tl.float32)
         qk = tl.dot(q, k).to(tl.float32)
+        if FP8_K:
+            qk = qk * ks[None, :]
         qk = tl.maximum(qk, 0.0)
         w = tl.load(weights_ptr + t * H + offs_h, mask=mask_h, other=0.0)
         score = tl.sum(qk * w[:, None], axis=0)
@@ -84,6 +124,70 @@ if HAS_TRITON:
             score, mask=mask_s,
         )
 
+    @triton.jit
+    def _indexer_prefill_scores_kernel(
+        q_ptr, w_ptr, k_ptr, k_scale_ptr, blocks_ptr, qpos_ptr, scores_ptr,
+        q_len, key_start, key_len, num_blocks_bt, block_size,
+        q_stride_t, q_stride_h, scores_stride,
+        H: tl.constexpr, D: tl.constexpr,
+        BLOCK_Q: tl.constexpr, BLOCK_K: tl.constexpr,
+        FP8_K: tl.constexpr,
+    ):
+        pid_q = tl.program_id(0)
+        pid_k = tl.program_id(1)
+        q_rows = pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q)
+        q_mask = q_rows < q_len
+        q_rows64 = q_rows.to(tl.int64)
+        d = tl.arange(0, D).to(tl.int64)
+
+        offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+        offs_k64 = offs_k.to(tl.int64)
+        k_mask = offs_k < key_len
+        key_pos = key_start + offs_k64
+        blk_idx = key_pos // block_size
+        in_blk = key_pos - blk_idx * block_size
+        blk_ok = k_mask & (blk_idx < num_blocks_bt)
+        phys = tl.load(
+            blocks_ptr + blk_idx, mask=blk_ok, other=-1,
+        ).to(tl.int64)
+        k_valid = blk_ok & (phys >= 0)
+        slot = phys * block_size + in_blk
+
+        k_mat = tl.load(
+            k_ptr + slot[:, None] * D + d[None, :],
+            mask=k_valid[:, None], other=0.0,
+        )
+        if FP8_K:
+            k_bf = k_mat.to(tl.bfloat16)
+            scale_slot = tl.where(k_valid, slot, 0)
+            ks = tl.load(
+                k_scale_ptr + scale_slot, mask=k_valid, other=1.0,
+            ).to(tl.float32)
+        else:
+            k_bf = k_mat
+
+        qp = tl.load(qpos_ptr + q_rows64, mask=q_mask, other=-1)
+        score_acc = tl.zeros((BLOCK_Q, BLOCK_K), dtype=tl.float32)
+        for h in tl.static_range(H):
+            qh = tl.load(
+                q_ptr + q_rows64[:, None] * q_stride_t + h * q_stride_h + d[None, :],
+                mask=q_mask[:, None], other=0.0,
+            )
+            dot = tl.dot(qh, tl.trans(k_bf)).to(tl.float32)
+            if FP8_K:
+                dot = dot * ks[None, :]
+            dot = tl.maximum(dot, 0.0)
+            wh = tl.load(
+                w_ptr + q_rows64 * H + h, mask=q_mask, other=0.0,
+            ).to(tl.float32)
+            score_acc += dot * wh[:, None]
+
+        mask = q_mask[:, None] & k_valid[None, :] & (key_pos[None, :] <= qp[:, None])
+        score_acc = tl.where(mask, score_acc, -float("inf"))
+        tl.store(
+            scores_ptr + q_rows64[:, None] * scores_stride + offs_k64[None, :],
+            score_acc, mask=q_mask[:, None] & k_mask[None, :],
+        )
 
     @triton.jit
     def _topk_to_offsets_kernel(
@@ -145,33 +249,64 @@ def topk_to_cache_offsets(
 
 
 def indexer_write_k_cache(k: torch.Tensor, cache: torch.Tensor,
-                          slot_mapping: torch.Tensor) -> None:
-    """Write normalized indexer keys ``k [T, D]`` into ``cache [rows, D]``."""
+                          slot_mapping: torch.Tensor,
+                          scale: torch.Tensor | None = None,
+                          scale_floor: float = 0.0) -> None:
+    """Write normalized indexer keys ``k [T, D]`` into ``cache [rows, D]``.
+
+    For an FP8 E4M3 cache the per-token scale is an upward power-of-two
+    (UE8M0) of ``max(amax, scale_floor) / 448``, matching the reference
+    ``dsa_fp8_indexer`` cache.
+    """
     if k.numel() == 0 or cache.numel() == 0:
         return
+    fp8 = _is_fp8_dtype(cache.dtype)
+    if fp8 and scale is None:
+        raise ValueError("FP8 indexer cache requires a per-token scale tensor")
     if not (HAS_TRITON and k.is_cuda):
         slots = slot_mapping.long()
         valid = slots >= 0
-        if valid.any():
-            cache[slots[valid]] = k[valid]
+        if not valid.any():
+            return
+        rows = k[valid].float().reshape(-1, k.shape[-1])
+        if fp8:
+            amax = rows.abs().amax(dim=-1)
+            amax = torch.maximum(
+                amax, torch.full_like(amax, float(scale_floor)))
+            raw = amax / FP8_MAX
+            bits = raw.view(torch.int32)
+            s = ((bits + 0x007FFFFF) & 0x7F800000).view(torch.float32)
+            inv = torch.where(s == 0, torch.zeros_like(s), 1.0 / s)
+            q = (rows * inv[:, None]).clamp(-FP8_MAX, FP8_MAX).to(
+                torch.float8_e4m3fn)
+            cache[slots[valid]] = q
+            scale[slots[valid]] = s
+        else:
+            cache[slots[valid]] = k[valid].to(cache.dtype)
         return
     D = k.shape[1]
     BLOCK_D = triton.next_power_of_2(D)
-    _indexer_write_kernel[(k.shape[0],)](
-        k.contiguous(), slot_mapping.contiguous(), cache,
-        D=D, BLOCK_D=BLOCK_D, num_warps=1,
-    )
-
+    if fp8:
+        _indexer_write_fp8_kernel[(k.shape[0],)](
+            k.contiguous(), slot_mapping.contiguous(), cache, scale,
+            float(scale_floor), D=D, BLOCK_D=BLOCK_D, num_warps=1,
+        )
+    else:
+        _indexer_write_kernel[(k.shape[0],)](
+            k.contiguous(), slot_mapping.contiguous(), cache,
+            D=D, BLOCK_D=BLOCK_D, num_warps=1,
+        )
 
 def indexer_decode_scores(
     q: torch.Tensor,            # [T, H, D] bf16
     weights: torch.Tensor,      # [T, H] fp32 already scaled
-    k_cache: torch.Tensor,      # [num_rows, D] bf16
+    k_cache: torch.Tensor,      # [num_rows, D] bf16 or fp8_e4m3fn
     block_table: torch.Tensor,  # [T, W] int32
     context_lens: torch.Tensor, # [T] int32
     block_stride: int,
     token_stride: int,
     block_size: int,
+    k_scale: torch.Tensor | None = None,  # [num_rows] fp32 for FP8 cache
 ) -> torch.Tensor:
     """Return ``[T, W*block_size]`` fp32 indexer scores (graph-safe)."""
     T, H, D = q.shape
@@ -180,6 +315,9 @@ def indexer_decode_scores(
     scores = torch.empty((T, max_keys), dtype=torch.float32, device=q.device)
     if T == 0 or max_keys == 0:
         return scores
+    fp8 = _is_fp8_dtype(k_cache.dtype)
+    if fp8 and k_scale is None:
+        raise ValueError("FP8 indexer cache requires a per-token scale tensor")
     if not (HAS_TRITON and q.is_cuda):
         # Pure-torch fallback (CPU/tests).
         keys = torch.arange(max_keys, device=q.device)
@@ -190,6 +328,9 @@ def indexer_decode_scores(
         slots = phys * block_size + in_blk[None, :]
         k = k_cache.index_select(0, slots.clamp_min(0).reshape(-1)).view(
             T, max_keys, D).float()
+        if fp8:
+            k = k * k_scale.index_select(
+                0, slots.clamp_min(0).reshape(-1)).view(T, max_keys, 1).float()
         qf = q.float()
         dots = torch.einsum("thd,tkd->thk", qf, k).clamp_min(0)
         scores = (dots * weights[:, :, None]).sum(1)
@@ -199,6 +340,7 @@ def indexer_decode_scores(
     wc = weights.contiguous()
     _indexer_decode_scores_kernel[(T, triton.cdiv(max_keys, 64))](
         qc, wc, k_cache, block_table, context_lens, scores,
+        k_scale if fp8 else k_cache,
         qc.stride(0), qc.stride(1),
         block_stride, token_stride,
         block_table.stride(0),
@@ -208,6 +350,74 @@ def indexer_decode_scores(
         BLOCK_H=min(16, triton.next_power_of_2(H)),
         BLOCK_S=64,
         BLOCK_D=triton.next_power_of_2(D),
+        FP8_K=fp8,
+        num_warps=4, num_stages=2,
+    )
+    return scores
+
+
+def indexer_prefill_scores(
+    q: torch.Tensor,            # [Q, H, D] bf16
+    weights: torch.Tensor,      # [Q, H] fp32 already scaled
+    k_cache: torch.Tensor,      # [num_rows, D] bf16 or fp8_e4m3fn
+    k_scale: torch.Tensor | None,
+    blocks: torch.Tensor,       # [num_blocks] physical block ids for the sequence
+    query_positions: torch.Tensor,  # [Q] logical positions
+    key_start: int,
+    key_len: int,
+    block_size: int,
+) -> torch.Tensor:
+    """Score one query chunk against logical keys ``[key_start, key_start+key_len)``.
+
+    Returns ``[Q, key_len]`` fp32 scores with causal / invalid-block / out-of-range
+    entries set to ``-inf``.  Memory is O(Q * key_len) independent of the full
+    context length, so the prefill caller can merge top-k across key tiles.
+    """
+    Q, H, D = q.shape
+    scores = torch.empty((Q, key_len), dtype=torch.float32, device=q.device)
+    if Q == 0 or key_len == 0:
+        return scores
+    fp8 = _is_fp8_dtype(k_cache.dtype)
+    if fp8 and k_scale is None:
+        raise ValueError("FP8 indexer cache requires a per-token scale tensor")
+    if not (HAS_TRITON and q.is_cuda):
+        pos = torch.arange(key_start, key_start + key_len, device=q.device)
+        blk_idx = pos // block_size
+        in_blk = pos - blk_idx * block_size
+        num_bt = blocks.numel()
+        if num_bt == 0:
+            blk_ok = torch.zeros_like(pos, dtype=torch.bool)
+            phys = torch.full_like(pos, -1)
+        else:
+            blk_ok = blk_idx < num_bt
+            phys = blocks[blk_idx.clamp_max(num_bt - 1)].to(torch.long)
+        k_valid = blk_ok & (phys >= 0)
+        slot = (phys * block_size + in_blk).clamp_min(0)
+        k = k_cache.index_select(0, slot).float()
+        if fp8:
+            k = k * k_scale.index_select(0, slot).float()[:, None]
+        qf = q.float()
+        wf = weights.float()
+        acc = torch.zeros((Q, key_len), dtype=torch.float32, device=q.device)
+        for h in range(H):
+            dot = (qf[:, h] @ k.t()).clamp_min(0.0)
+            acc += dot * wf[:, h:h + 1]
+        mask = (pos[None, :] <= query_positions.long()[:, None]) & k_valid[None, :]
+        return acc.masked_fill(~mask, float("-inf"))
+    assert D == triton.next_power_of_2(D), f"indexer head_dim {D} must be a power of two"
+    qc = q.contiguous()
+    wc = weights.contiguous()
+    blocks_c = blocks.contiguous()
+    qpos = query_positions.long().contiguous()
+    BLOCK_Q, BLOCK_K = 32, 64
+    _indexer_prefill_scores_kernel[
+        (triton.cdiv(Q, BLOCK_Q), triton.cdiv(key_len, BLOCK_K))
+    ](
+        qc, wc, k_cache, k_scale if fp8 else k_cache,
+        blocks_c, qpos, scores,
+        Q, int(key_start), int(key_len), blocks_c.numel(), int(block_size),
+        qc.stride(0), qc.stride(1), scores.stride(0),
+        H=H, D=D, BLOCK_Q=BLOCK_Q, BLOCK_K=BLOCK_K, FP8_K=fp8,
         num_warps=4, num_stages=2,
     )
     return scores

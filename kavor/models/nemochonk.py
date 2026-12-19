@@ -17,11 +17,15 @@ Architecture summary (from the checkpoint's ``params.json``):
   latent->hidden up-projection, plus a shared clamped-ReLU^2 expert.
 * No multimodal / MTP (ignored at load time).
 
-Trunk linears are loaded through an online FP8 quantization path (Kavor's
-128x128 block FP8 kernels) to fit the checkpoint in 32 GB GPUs, except weights
-formed by norms, the MoE router, embeddings and the output head. The output
-head keeps an online INT8 copy and the GDP/DSA projections are fused after
-loading to reduce launches and improve weight-read bandwidth.
+Trunk linears follow the checkpoint's reference precision: the linears that
+carry `qscale_weight` (DSA attention, indexer wq_b, dense and shared experts)
+are converted to MXFP8 (E4M3 values + 1x32 UE8M0 scales) with those exact
+checkpoint scales; GDP projections, routed-expert latent projections, the MoE
+router, embeddings and the output head stay BF16. `dsa.fp8_indexer` and
+`dsa.fp8_kv_cache` use the reference FP8 cache layouts (UE8M0 per-token
+indexer scales, per-128 UE8M0 scales for the DSA K/V cache). GDP/DSA
+projections are fused after loading to reduce launches; the output head keeps
+the checkpoint BF16 weights and computes logits in fp32 (`unemb_logits_in_fp32`).
 """
 
 import math
@@ -42,9 +46,13 @@ from kavor.kernels.attention.causal_conv1d import (
     varlen_causal_conv1d,
     varlen_conv_state_update,
 )
-from kavor.kernels.attention.flash_attention_kvcache import store_kvcache
+from kavor.kernels.attention.flash_attention_kvcache import (
+    store_kvcache,
+    store_kvcache_fp8,
+)
 from kavor.kernels.attention.indexer import (
     indexer_decode_scores,
+    indexer_prefill_scores,
     indexer_write_k_cache,
     topk_to_cache_offsets,
 )
@@ -55,13 +63,14 @@ from kavor.kernels.attention.gdp import (
     gdp_prefill,
 )
 from kavor.kernels.attention.sparse_mqa import sparse_mqa_attention
-from kavor.kernels.fp8.triton_w8a16 import fp8_blockwise_linear
+from kavor.kernels.fp8.mxfp8 import mxfp8_w8a16_linear, quantize_weight_to_mxfp8
 from kavor.kernels.layernorm import RMSNorm
 from kavor.kernels.mxfp4_moe import mxfp4_fused_moe
 from kavor.kernels.nemochonk_ops import (
     clamped_relu2,
     grouped_rmsnorm_gated,
     layer_norm as fused_layer_norm,
+    quantize_indexer_q_ue8m0,
     router_sigmoid_topk,
     wide_read_norm,
     wide_read_norm_dual,
@@ -75,7 +84,7 @@ from kavor.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from kavor.layers.quant.fp8 import Fp8BlockLinearMethod, quantize_weight_blocks_int8
+from kavor.layers.quant.fp8 import Mxfp8LinearMethod
 from kavor.models.configuration_auto import KavorConfig, register_config
 from kavor.utils.context import get_context
 
@@ -159,6 +168,9 @@ def adapt_params_json(params: dict, model_dir: str = "") -> dict:
         block_sharing = [mode for mode, ch in zip(sub, pattern) if ch in ("M", "*")]
         idx_map = {"full": "F", "shared": "S", "off": "D"}
         index_topk_pattern = [idx_map.get(mode, "D") for mode in block_sharing]
+        if "S" in index_topk_pattern:
+            raise NotImplementedError(
+                "dsa.sharing='shared' indexers are not supported")
     else:
         index_topk_pattern = [
             "F" if lt == "full_attention" else "D" for lt in layer_types]
@@ -223,12 +235,20 @@ def adapt_params_json(params: dict, model_dir: str = "") -> dict:
         "indexer_norm_eps": float(dsa.get("norm_eps", 1e-6)),
         "dsa_fp8_indexer": bool(dsa.get("fp8_indexer", True)),
         "dsa_fp8_kv_cache": bool(dsa.get("fp8_kv_cache", False)),
+        "dsa_fp8_kv_cache_scale_floor": float(
+            dsa.get("fp8_kv_cache_scale_floor") or 0.0),
+        "dsa_fp8_indexer_k_amax_floor": float(
+            dsa.get("fp8_indexer_k_amax_floor") or 0.0),
+        "dsa_fp8_indexer_q_amax_floor": float(
+            dsa.get("fp8_indexer_q_amax_floor") or 0.0),
         "index_topk_pattern": index_topk_pattern,
         "head_dtype": "float32" if params.get("unemb_logits_in_fp32") else None,
-        # trunk quantization: use Kavor's fp8 kernels for selected linears
+        # Trunk quantization: only the linears that ship `qscale_weight` in the
+        # checkpoint are MXFP8 (1x32 UE8M0); the rest stay BF16.
         "quantization_config": {
-            "quant_method": "fp8",
-            "weight_block_size": [128, 128],
+            "quant_method": "mxfp8",
+            "weight_block_size": [1, 32],
+            "use_ue8m0_for_qscales": True,
             "modules_to_not_convert": [],
         },
     }
@@ -242,16 +262,19 @@ class NemoChonkConfig(KavorConfig):
 
 def _fp8_quant_config(config, out_dim: int, in_dim: int,
                       sharded_out: bool = False, sharded_in: bool = False):
-    """Return the Kavor Fp8Config when this linear should be stored in FP8."""
+    """Return the MXFP8 config for linears that use MXFP8 weights.
+
+    Only the checkpoint's `qscale_weight`-bearing linears (DSA attention,
+    indexer wq_b, dense/shared experts) pass through this helper; GDP
+    projections, the routed latent projections and the LM head stay BF16.
+    """
     quant_config = getattr(config, "quant_config", None)
-    if quant_config is None or not torch.cuda.is_available():
+    if quant_config is None or not getattr(quant_config, "is_mxfp8", False):
         return None
     tp = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
     out_local = out_dim // tp if sharded_out else out_dim
     in_local = in_dim // tp if sharded_in else in_dim
-    if out_local % 128 or in_local % 128:
-        return None
-    if out_local == 0 or in_local == 0:
+    if out_local == 0 or in_local == 0 or in_local % 32:
         return None
     return quant_config
 
@@ -322,10 +345,11 @@ class WideResidualConnection(WideResidualReadout):
         self.retention_logit = nn.Parameter(
             torch.empty(num_streams, dtype=torch.float32))
 
-    def write(self, streams: torch.Tensor, update: torch.Tensor) -> torch.Tensor:
+    def write(self, streams: torch.Tensor, update: torch.Tensor,
+              extra_update: torch.Tensor | None = None) -> torch.Tensor:
         return wide_write(streams, update, self.write_logit,
                           self.retention_logit, self.max_forget,
-                          self.num_streams)
+                          self.num_streams, extra_update=extra_update)
 
 
 # ---------------------------------------------------------------------------
@@ -366,29 +390,23 @@ class NemoChonkGDPAttention(nn.Module):
         self.output_dim = self.local_heads * self.head_v_dim
         self.conv_dim = self.q_dim + self.k_dim + self.v_dim
 
-        def qc(out_dim, in_dim, sharded_out=False, sharded_in=False):
-            return _fp8_quant_config(config, out_dim, in_dim,
-                                     sharded_out, sharded_in)
-
+        # The GDP checkpoint projections have no qscale_weight: reference
+        # keeps them in BF16.
         self.wq = ColumnParallelLinear(
-            self.hidden_size, self.q_dim_total, bias=False,
-            quant_config=qc(self.q_dim_total, self.hidden_size, True, False))
+            self.hidden_size, self.q_dim_total, bias=False, quant_config=None)
         self.wk = ColumnParallelLinear(
-            self.hidden_size, self.k_dim_total, bias=False,
-            quant_config=qc(self.k_dim_total, self.hidden_size, True, False))
+            self.hidden_size, self.k_dim_total, bias=False, quant_config=None)
         self.wv = ColumnParallelLinear(
-            self.hidden_size, self.v_dim_total, bias=False,
-            quant_config=qc(self.v_dim_total, self.hidden_size, True, False))
+            self.hidden_size, self.v_dim_total, bias=False, quant_config=None)
         self.w_gate = ColumnParallelLinear(
-            self.hidden_size, self.output_dim_total, bias=False,
-            quant_config=qc(self.output_dim_total, self.hidden_size, True, False))
+            self.hidden_size, self.output_dim_total, bias=False, quant_config=None)
         self.w_beta = ColumnParallelLinear(
             self.hidden_size, self.num_v_heads * n, bias=False, quant_config=None)
         self.w_decay = ColumnParallelLinear(
             self.hidden_size, self.num_v_heads, bias=False, quant_config=None)
         self.o_proj = RowParallelLinear(
             self.output_dim_total, self.hidden_size, bias=False,
-            quant_config=qc(self.hidden_size, self.output_dim_total, False, True))
+            quant_config=None)
 
         # depthwise causal conv filter stacked [q, k, v] for this rank's heads
         self.conv_weight = nn.Parameter(
@@ -429,8 +447,7 @@ class NemoChonkGDPAttention(nn.Module):
         T = hidden_states.shape[0]
         fused = getattr(self, "_fused_qkvg", None)
         if fused is not None:
-            fw, fs, splits = fused
-            qkvg = fp8_blockwise_linear(hidden_states, fw, fs, None)
+            qkvg = F.linear(hidden_states, fused)
             # q/k/v are the leading conv_dim columns (strided view, no cat copy)
             mixed = qkvg[:, :self.conv_dim]
             gate = qkvg[:, self.conv_dim:]
@@ -458,7 +475,8 @@ class NemoChonkGDPAttention(nn.Module):
             conv_out = self._prefill_conv(mixed, context, slots)
         else:
             conv_out = causal_conv1d_update_inplace(
-                mixed, self.conv_pool, slots, self.conv_weight, None, "silu")
+                mixed, self.conv_pool, slots, self.conv_weight, None, "silu",
+                round_before_act=False)
 
         q_part, k_part, v_part = conv_out.split(
             [self.q_dim, self.k_dim, self.v_dim], dim=-1)
@@ -501,7 +519,7 @@ class NemoChonkGDPAttention(nn.Module):
             max_len = int((cu_q[1:] - cu_q[:-1]).max().item())
         conv_out = varlen_causal_conv1d(
             mixed, cu_q, conv_states, self.conv_weight, None, "silu",
-            max_len=max_len)
+            max_len=max_len, round_before_act=False)
         if slots is not None:
             varlen_conv_state_update(mixed, cu_q, conv_states, slots, self.conv_pool)
         return conv_out
@@ -533,6 +551,38 @@ class NemoChonkGDPAttention(nn.Module):
 # DSA sparse attention + indexer
 # ---------------------------------------------------------------------------
 
+# Prefill indexer streaming tile sizes.  The score tile is
+# [query_chunk, key_tile] fp32 (~8 MiB at the defaults) instead of
+# [query_chunk * n_heads, full_context] fp32; top-k is merged exactly across
+# key tiles, so selection semantics match the previous dense computation.
+_INDEXER_PREFILL_Q_CHUNK = 256
+_INDEXER_PREFILL_KEY_TILE = 8192
+
+
+def _prefill_token_meta(context, num_tokens: int, device):
+    """Positions / request ids for prefill tokens, deriving them for warmup."""
+    token_positions = context.prefill_token_pos
+    token_reqs = context.prefill_token_req
+    if token_positions is None:
+        cu_q = context.cu_seqlens_q
+        cu_k = context.cu_seqlens_k
+        lengths = (cu_q[1:] - cu_q[:-1]).long()
+        starts = (cu_k[1:] - cu_k[:-1]).long() - lengths
+        row_starts = cu_q[:-1].long()
+        token_positions = (
+            torch.repeat_interleave(starts, lengths)
+            + torch.arange(num_tokens, device=device)
+            - torch.repeat_interleave(row_starts, lengths))
+        token_reqs = torch.repeat_interleave(
+            torch.arange(lengths.numel(), device=device, dtype=torch.long),
+            lengths)
+    if token_reqs is None:
+        token_reqs = torch.arange(num_tokens, device=device, dtype=torch.long)
+    else:
+        token_reqs = token_reqs.long()
+    return token_positions.long(), token_reqs
+
+
 class NemoChonkIndexer(nn.Module):
     """Lightning indexer: scores keys and selects top-k token positions."""
 
@@ -553,22 +603,38 @@ class NemoChonkIndexer(nn.Module):
             self.hidden_size, self.n_heads, bias=False, quant_config=None)
         self.k_norm = LayerNorm(self.head_dim, eps=eps)
         self.weights_scale = self.head_dim ** -0.5 * self.n_heads ** -0.5
+        self.fp8_cache = bool(getattr(config, "dsa_fp8_indexer", False))
+        self.k_amax_floor = float(
+            getattr(config, "dsa_fp8_indexer_k_amax_floor", 0.0))
+        self.q_amax_floor = float(
+            getattr(config, "dsa_fp8_indexer_q_amax_floor", 0.0))
         self.block_size = 0
         self.num_rows = 0
         self.register_buffer("k_cache", torch.empty(0), persistent=False)
+        self.register_buffer("k_scale", torch.empty(0), persistent=False)
 
     # CachePool extra-cache protocol
     def extra_cache_bytes(self, block_size: int) -> int:
+        if self.fp8_cache:
+            # E4M3 keys + one fp32 scale per token.
+            return block_size * self.head_dim + block_size * 4
         return block_size * self.head_dim * 2
 
     def bind_extra_cache(self, layout):
         self.block_size = layout.block_size
         self.num_rows = layout.num_blocks * layout.block_size
-        self.k_cache = torch.empty(
-            self.num_rows, self.head_dim, dtype=torch.bfloat16)
+        if self.fp8_cache:
+            self.k_cache = torch.zeros(
+                self.num_rows, self.head_dim, dtype=torch.float8_e4m3fn)
+            self.k_scale = torch.ones(self.num_rows, dtype=torch.float32)
+        else:
+            self.k_cache = torch.empty(
+                self.num_rows, self.head_dim, dtype=torch.bfloat16)
+            self.k_scale = torch.empty(0)
 
     def release_extra_cache(self):
         self.k_cache = torch.empty(0)
+        self.k_scale = torch.empty(0)
         self.block_size = 0
         self.num_rows = 0
 
@@ -590,51 +656,49 @@ class NemoChonkIndexer(nn.Module):
             hidden_normed, block_table, token_positions, token_reqs,
             slot_mapping, k_proj=k_proj)
 
+    def _write_k_cache(self, k, slot_mapping) -> None:
+        if slot_mapping is None or slot_mapping.numel() != k.shape[0]:
+            return
+        indexer_write_k_cache(
+            k, self.k_cache, slot_mapping,
+            scale=self.k_scale if self.fp8_cache else None,
+            scale_floor=self.k_amax_floor)
+
     def _forward_decode(self, hidden_normed, block_table, slot_mapping,
                         context_lens, k_proj=None):
         T = hidden_normed.shape[0]
         k = self.k_norm(k_proj if k_proj is not None else self.wk(hidden_normed))
-        if slot_mapping is not None and slot_mapping.numel() == T:
-            indexer_write_k_cache(k, self.k_cache, slot_mapping)
+        self._write_k_cache(k, slot_mapping)
         max_keys = block_table.shape[1] * self.block_size
         if max_keys <= self.topk:
             return None
         q_in = self.q_input_norm(hidden_normed)
         q = self.wq_b(q_in).view(T, self.n_heads, self.head_dim)
+        if self.fp8_cache:
+            q = quantize_indexer_q_ue8m0(q, self.q_amax_floor)
         w = self.weights_proj(hidden_normed).float() * self.weights_scale
         scores = indexer_decode_scores(
             q, w, self.k_cache, block_table, context_lens,
-            self.block_size * self.head_dim, self.head_dim, self.block_size)
+            self.block_size * self.head_dim, self.head_dim, self.block_size,
+            k_scale=self.k_scale if self.fp8_cache else None)
         return torch.topk(scores, k=self.topk, dim=-1,
                           sorted=False).indices.to(torch.int32)
 
     def _forward_prefill(self, hidden_normed, block_table, token_positions,
                          token_reqs, slot_mapping, k_proj=None):
         T = hidden_normed.shape[0]
+        device = hidden_normed.device
         if token_positions is None:
-            # warmup / synthetic batch: derive positions from cu_seqlens
-            cu_q = get_context().cu_seqlens_q
-            cu_k = get_context().cu_seqlens_k
-            lengths = (cu_q[1:] - cu_q[:-1]).long()
-            starts = (cu_k[1:] - cu_k[:-1]).long() - lengths
-            row_starts = cu_q[:-1].long()
-            token_positions = (
-                torch.repeat_interleave(starts, lengths)
-                + torch.arange(T, device=hidden_normed.device)
-                - torch.repeat_interleave(row_starts, lengths))
-            token_reqs = torch.repeat_interleave(
-                torch.arange(lengths.numel(), device=hidden_normed.device,
-                             dtype=torch.long),
-                lengths)
-        if token_reqs is None:
-            token_reqs = torch.arange(T, device=hidden_normed.device, dtype=torch.long)
+            token_positions, token_reqs = _prefill_token_meta(
+                get_context(), T, device)
+        elif token_reqs is None:
+            token_reqs = torch.arange(T, device=device, dtype=torch.long)
         else:
             token_reqs = token_reqs.long()
         token_positions = token_positions.long()
 
         k = self.k_norm(k_proj if k_proj is not None else self.wk(hidden_normed))
-        if slot_mapping is not None and slot_mapping.numel() == T:
-            indexer_write_k_cache(k, self.k_cache, slot_mapping)
+        self._write_k_cache(k, slot_mapping)
 
         visible = token_positions + 1
         max_visible = int(visible.max().item()) if T > 0 else 0
@@ -643,59 +707,80 @@ class NemoChonkIndexer(nn.Module):
 
         q_in = self.q_input_norm(hidden_normed)
         q = self.wq_b(q_in).view(T, self.n_heads, self.head_dim)
+        if self.fp8_cache:
+            q = quantize_indexer_q_ue8m0(q, self.q_amax_floor)
         w = self.weights_proj(hidden_normed).float() * self.weights_scale
         selected = torch.full(
-            (T, self.topk), -1, dtype=torch.int32, device=k.device)
-        counts = torch.minimum(
-            visible, torch.tensor(self.topk, device=k.device)).to(torch.int32)
+            (T, self.topk), -1, dtype=torch.int32, device=device)
+        counts = torch.zeros(T, dtype=torch.int32, device=device)
         block_size = self.block_size
         k_cache = self.k_cache
-        device = k.device
+        k_scale = self.k_scale if self.fp8_cache else None
         num_seqs = int(token_reqs.max().item()) + 1 if T > 0 else 0
         for r in range(num_seqs):
             rows = torch.nonzero(token_reqs == r, as_tuple=False).squeeze(1)
             if rows.numel() == 0:
                 continue
-            p_rows = token_positions[rows]
-            max_p = int(p_rows.max().item())
-            S = max_p + 1
-            num_blocks = (S + block_size - 1) // block_size
-            blocks = block_table[r, :num_blocks].long()
-            key_pos_all = torch.arange(S, device=device)
-            slot_blocks = blocks.index_select(
-                0, (key_pos_all // block_size).clamp_max(num_blocks - 1))
-            key_slots = slot_blocks * block_size + key_pos_all % block_size
-            block_valid = slot_blocks >= 0
-            k_all = k_cache[key_slots.clamp_min(0)].float()   # [S, D]
-            q_rows = rows
-            chunk = 256
-            for start in range(0, q_rows.numel(), chunk):
-                r_idx = q_rows[start:start + chunk]
+            p_all = token_positions[rows]
+            max_p_seq = int(p_all.max().item())
+            num_blocks = (max_p_seq + 1 + block_size - 1) // block_size
+            blocks = block_table[r, :num_blocks].to(torch.long).contiguous()
+            for start in range(0, rows.numel(), _INDEXER_PREFILL_Q_CHUNK):
+                r_idx = rows[start:start + _INDEXER_PREFILL_Q_CHUNK]
                 Q = r_idx.numel()
-                qf = q[r_idx].float().reshape(Q * self.n_heads, self.head_dim)
-                dots = torch.matmul(qf, k_all.T).view(Q, self.n_heads, S)
-                scores = (dots.relu() * w[r_idx].unsqueeze(-1)).sum(dim=1)
-                p = token_positions[r_idx]
-                key_mask = key_pos_all.unsqueeze(0) <= p.unsqueeze(1)
-                key_mask = key_mask & block_valid.unsqueeze(0)
-                scores = scores.masked_fill(~key_mask, float("-inf"))
-                k_sel = min(self.topk, S)
-                _, top_idx = torch.topk(scores, k=k_sel, dim=-1, largest=True,
-                                        sorted=False)
-                picked = torch.gather(key_mask, 1, top_idx)
-                counts[r_idx] = picked.sum(dim=-1).to(torch.int32)
+                p_rows = token_positions[r_idx]
+                max_p = int(p_rows.max().item())
+                q_chunk = q[r_idx].contiguous()
+                w_chunk = w[r_idx].contiguous()
+                run_val = None
+                run_idx = None
+                for key_start in range(
+                        0, max_p + 1, _INDEXER_PREFILL_KEY_TILE):
+                    key_len = min(
+                        _INDEXER_PREFILL_KEY_TILE, max_p + 1 - key_start)
+                    scores = indexer_prefill_scores(
+                        q_chunk, w_chunk, k_cache, k_scale, blocks,
+                        p_rows, key_start, key_len, block_size)
+                    k_take = min(self.topk, key_len)
+                    tile_val, tile_idx = torch.topk(
+                        scores, k=k_take, dim=-1, largest=True, sorted=False)
+                    tile_idx = tile_idx + key_start
+                    if run_val is None:
+                        run_val, run_idx = tile_val, tile_idx
+                    else:
+                        all_val = torch.cat((run_val, tile_val), dim=1)
+                        all_idx = torch.cat((run_idx, tile_idx), dim=1)
+                        keep = min(self.topk, all_val.shape[1])
+                        run_val, sel = torch.topk(
+                            all_val, k=keep, dim=-1,
+                            largest=True, sorted=False)
+                        run_idx = all_idx.gather(1, sel)
+                # Keep the same selected layout as the dense path: valid
+                # logical positions first, then -1 padding, with the exact
+                # count of visible picked keys.
+                vis = p_rows + 1
+                pos_safe = run_idx.clamp_min(0)
+                blk_idx = pos_safe // block_size
+                if blocks.numel() > 0:
+                    blk_ok = blk_idx < blocks.numel()
+                    phys = blocks[blk_idx.clamp_max(blocks.numel() - 1)]
+                    picked = (run_idx >= 0) & (pos_safe < vis[:, None]) & blk_ok & (phys >= 0)
+                else:
+                    picked = torch.zeros_like(run_idx, dtype=torch.bool)
+                counts[r_idx] = picked.sum(dim=1).to(torch.int32)
                 order = torch.argsort(
                     (~picked).to(torch.int8), dim=-1, stable=True)
-                top_idx = top_idx.gather(1, order)
+                run_idx = run_idx.gather(1, order)
                 picked = picked.gather(1, order)
-                top_idx = torch.where(
-                    picked, top_idx.to(torch.int32),
-                    torch.full_like(top_idx, -1, dtype=torch.int32))
-                if k_sel < self.topk:
+                out = torch.where(
+                    picked, run_idx.to(torch.int32),
+                    torch.full_like(run_idx, -1, dtype=torch.int32))
+                if out.shape[1] < self.topk:
                     pad = torch.full(
-                        (Q, self.topk - k_sel), -1, dtype=torch.int32, device=device)
-                    top_idx = torch.cat((top_idx, pad), dim=-1)
-                selected[r_idx] = top_idx
+                        (Q, self.topk - out.shape[1]), -1,
+                        dtype=torch.int32, device=device)
+                    out = torch.cat((out, pad), dim=-1)
+                selected[r_idx] = out
         return selected, counts
 
 
@@ -741,10 +826,103 @@ class NemoChonkDSAAttention(nn.Module):
         self.indexer = NemoChonkIndexer(
             config, quant_config=qc(config.index_n_heads * config.index_head_dim,
                                     config.hidden_size))
+        self.fp8_kv = bool(getattr(config, "dsa_fp8_kv_cache", False))
+        # Reference fp8_ds_mla layout: one power-of-two scale per 128 values
+        # of K and V (2 groups for head_dim 256).
+        assert self.head_dim % 128 == 0, self.head_dim
+        self.num_kv_groups = self.head_dim // 128
+        self.kv_scale_floor = float(
+            getattr(config, "dsa_fp8_kv_cache_scale_floor", 0.0))
         # CachePool binds k_cache/v_cache to this module's single KV slot
         self.num_kv_slots = 1
         self.k_cache = [torch.tensor([]) for _ in range(self.num_kv_slots)]
         self.v_cache = [torch.tensor([]) for _ in range(self.num_kv_slots)]
+        self.register_buffer("k_scale", torch.empty(0), persistent=False)
+        self.register_buffer("v_scale", torch.empty(0), persistent=False)
+
+    # CachePool extra-cache protocol: FP8 KV per-128 power-of-two scales
+    def extra_cache_bytes(self, block_size: int) -> int:
+        if not self.fp8_kv:
+            return 0
+        return block_size * 2 * self.num_kv_groups * 4
+
+    def bind_extra_cache(self, layout):
+        if not self.fp8_kv:
+            return
+        num_rows = layout.num_blocks * layout.block_size
+        self.k_scale = torch.ones(
+            num_rows, self.num_kv_groups, dtype=torch.float32)
+        self.v_scale = torch.ones(
+            num_rows, self.num_kv_groups, dtype=torch.float32)
+
+    def release_extra_cache(self):
+        self.k_scale = torch.empty(0)
+        self.v_scale = torch.empty(0)
+
+    def _dense_fp8_attention(self, q, k_cache, v_cache, context):
+        """Short-context (< topk) attention over an FP8 paged cache.
+
+        FlashAttention cannot consume the E4M3 cache directly, so this path
+        builds all-visible row offsets and reuses the scale-aware sparse MQA
+        kernel (graph-safe: shapes derive only from the block table).
+        """
+        block_size = k_cache.shape[1]
+        stride_block = k_cache.stride(0)
+        stride_token = k_cache.stride(1)
+        scale_kwargs = {"k_scale": self.k_scale, "v_scale": self.v_scale}
+        T = q.shape[0]
+        if T == 0:
+            return q
+        if context.is_prefill:
+            token_positions, token_reqs = _prefill_token_meta(
+                context, T, q.device)
+            out = torch.empty_like(q)
+            chunk = 1024
+            for start in range(0, T, chunk):
+                end = min(start + chunk, T)
+                p_chunk = token_positions[start:end]
+                req_chunk = token_reqs[start:end]
+                visible = p_chunk + 1
+                cols = int(visible.max().item())
+                if cols == 0:
+                    out[start:end].zero_()
+                    continue
+                pos = torch.arange(cols, device=q.device)
+                bt_rows = context.block_tables.index_select(0, req_chunk.long())
+                max_blocks = bt_rows.shape[1]
+                blk_idx = (pos // block_size).clamp_max(max_blocks - 1)
+                blocks = torch.gather(
+                    bt_rows.long(), 1, blk_idx.unsqueeze(0).expand(end - start, -1))
+                valid = (pos.unsqueeze(0) < visible[:, None]) & (blocks >= 0)
+                row_offsets = (blocks * stride_block
+                               + (pos.unsqueeze(0) % block_size) * stride_token)
+                row_offsets = torch.where(
+                    valid, row_offsets,
+                    torch.full_like(row_offsets, -1)).to(torch.int32)
+                counts = visible.clamp_max(cols).to(torch.int32)
+                out[start:end] = sparse_mqa_attention(
+                    q[start:end], k_cache, v_cache, row_offsets, counts,
+                    self.scaling, **scale_kwargs)
+            return out
+        max_keys = context.block_tables.shape[1] * block_size
+        if max_keys == 0:
+            return torch.zeros_like(q)
+        pos = torch.arange(max_keys, device=q.device)
+        width = context.block_tables.shape[1]
+        blk_idx = (pos // block_size).clamp_max(width - 1)
+        blocks = torch.gather(
+            context.block_tables.long(), 1,
+            blk_idx.unsqueeze(0).expand(T, -1))
+        valid = (pos.unsqueeze(0) < context.context_lens[:, None].long()) & (blocks >= 0)
+        row_offsets = (blocks * stride_block
+                       + (pos.unsqueeze(0) % block_size) * stride_token)
+        row_offsets = torch.where(
+            valid, row_offsets,
+            torch.full_like(row_offsets, -1)).to(torch.int32)
+        counts = context.context_lens.clamp_max(max_keys).to(torch.int32)
+        return sparse_mqa_attention(
+            q, k_cache, v_cache, row_offsets, counts, self.scaling,
+            **scale_kwargs)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         T = hidden_states.shape[0]
@@ -752,14 +930,12 @@ class NemoChonkDSAAttention(nn.Module):
         idx_k = None
         if fused is not None:
             fw, fs, splits = fused
-            qkv = fp8_blockwise_linear(hidden_states, fw, fs, None)
+            qkv = mxfp8_w8a16_linear(hidden_states, fw, fs, None)
             q_size, kv_size = splits[0], splits[1]
             q = qkv[:, :q_size].view(T, self.num_heads, self.head_dim)
             k = qkv[:, q_size:q_size + kv_size].view(T, 1, self.head_dim)
             v = qkv[:, q_size + kv_size:q_size + 2 * kv_size].view(
                 T, 1, self.head_dim)
-            if len(splits) > 3:
-                idx_k = qkv[:, q_size + 2 * kv_size:]
         else:
             q = self.wq(hidden_states).view(T, self.num_heads, self.head_dim)
             k = self.wk(hidden_states).view(T, 1, self.head_dim)
@@ -774,7 +950,13 @@ class NemoChonkDSAAttention(nn.Module):
             and context.slot_mapping is not None
             and context.slot_mapping.numel() == T)
         if cache_ready:
-            store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
+            if self.fp8_kv:
+                store_kvcache_fp8(
+                    k, v, k_cache, v_cache, context.slot_mapping,
+                    self.k_scale, self.v_scale,
+                    scale_floor=self.kv_scale_floor)
+            else:
+                store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
 
         # indexer input is the RMSNorm'd mixer input (hidden_states itself)
         selection = None
@@ -795,6 +977,9 @@ class NemoChonkDSAAttention(nn.Module):
             block_size = k_cache.shape[1]
             stride_block = k_cache.stride(0)
             stride_token = k_cache.stride(1)
+            scale_kwargs = (
+                {"k_scale": self.k_scale, "v_scale": self.v_scale}
+                if self.fp8_kv else {})
             if context.is_prefill:
                 selected_pos, counts = selection
                 token_reqs = context.prefill_token_req
@@ -816,7 +1001,8 @@ class NemoChonkDSAAttention(nn.Module):
                     valid, row_offsets,
                     torch.full_like(row_offsets, -1)).to(torch.int32)
                 attn_out = sparse_mqa_attention(
-                    q, k_cache, v_cache, row_offsets, counts, self.scaling)
+                    q, k_cache, v_cache, row_offsets, counts, self.scaling,
+                    **scale_kwargs)
             else:
                 # decode: logical key positions (topk) -> cache row offsets,
                 # fixed topk loop -> CUDA-graph friendly
@@ -825,9 +1011,12 @@ class NemoChonkDSAAttention(nn.Module):
                     block_size, stride_block, stride_token)
                 attn_out = sparse_mqa_attention(
                     q, k_cache, v_cache, row_offsets, None, self.scaling,
-                    fixed_topk=True)
+                    fixed_topk=True, **scale_kwargs)
         else:
-            if context.is_prefill:
+            if self.fp8_kv and cache_ready:
+                attn_out = self._dense_fp8_attention(
+                    q, k_cache, v_cache, context)
+            elif context.is_prefill:
                 if cache_ready and context.block_tables is not None:
                     attn_out = flash_attn_varlen_func(
                         q, k_cache, v_cache,
@@ -976,18 +1165,13 @@ class NemoChonkMoE(nn.Module):
         self.router_bias_space = config.router_bias_space
         self.scoring_func = getattr(config, "scoring_func", "sigmoid")
 
-        def qc(out_dim, in_dim, sharded_out=False, sharded_in=False):
-            return _fp8_quant_config(config, out_dim, in_dim,
-                                     sharded_out, sharded_in)
-
         self.tp_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+        # Latent projections have no qscale_weight in the checkpoint: BF16.
         self.routed_expert_down_proj = ReplicatedLinear(
-            hidden, latent, bias=False,
-            quant_config=qc(latent, hidden))
+            hidden, latent, bias=False, quant_config=None)
         self.routed_expert_norm = RMSNorm(latent, eps=config.rms_norm_eps)
         self.routed_expert_up_proj = ReplicatedLinear(
-            latent, hidden, bias=False,
-            quant_config=qc(hidden, latent))
+            latent, hidden, bias=False, quant_config=None)
         self.experts = NemoChonkMxfp4Experts(config)
         # The shared expert runs on a side stream while routed experts execute
         # on the main stream. Its row-parallel all-reduce is deferred to the
@@ -1038,7 +1222,10 @@ class NemoChonkMoE(nn.Module):
             dist.all_reduce(shared)
         else:
             shared = self.shared_experts(ffn_input)
-        return routed + shared
+        # Return the two partial updates separately so the wide-residual write
+        # adds them in fp32 (reference fused write kernel) instead of rounding
+        # their sum to bf16 first.
+        return routed, shared
 
 
 class NemoChonkDecoderLayer(nn.Module):
@@ -1100,9 +1287,10 @@ class NemoChonkDecoderLayer(nn.Module):
             self.post_attention_layernorm.eps,
             self.attention_wide_residual.num_streams)
         if isinstance(self.mlp, NemoChonkMoE):
-            ffn_out = self.mlp(ffn_input, shortcut)
-        else:
-            ffn_out = self.mlp(ffn_input)
+            routed_out, shared_out = self.mlp(ffn_input, shortcut)
+            return self.ffn_wide_residual.write(
+                streams, routed_out, extra_update=shared_out)
+        ffn_out = self.mlp(ffn_input)
         return self.ffn_wide_residual.write(streams, ffn_out)
 
 
@@ -1129,25 +1317,16 @@ class NemoChonkTextModel(nn.Module):
         streams = h.repeat(1, self.num_streams)
         for layer in self.layers:
             streams = layer(streams)
-        out = self.wide_residual_readout.read(streams).to(self.norm.weight.dtype)
-        return self.norm(out)
+        # Reference fuses this readout with the final RMSNorm (single bf16
+        # cast after the weight multiply), same helper as inter-block reads.
+        return wide_read_norm(
+            streams, self.wide_residual_readout.read_logit,
+            self.norm.weight, self.norm.eps, self.num_streams)
 
 
 # ---------------------------------------------------------------------------
 # Weight loading
 # ---------------------------------------------------------------------------
-
-def _quantize_fp8_block128(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    n, k = weight.shape
-    assert n % 128 == 0 and k % 128 == 0, (n, k)
-    wf = weight.to(torch.float32)
-    wb = wf.view(n // 128, 128, k // 128, 128)
-    amax = wb.abs().amax(dim=(1, 3)).clamp_min(1e-12)
-    scale = amax / 448.0
-    q = (wb / scale[:, None, :, None]).clamp(-448.0, 448.0).to(
-        torch.float8_e4m3fn).view(n, k)
-    return q, scale
-
 
 def _map_sublayer_rest(rest: str) -> str | None:
     """Map a sublayer-relative checkpoint name to our module path."""
@@ -1214,6 +1393,12 @@ class NemoChonkForCausalLM(nn.Module):
             config.vocab_size, config.hidden_size)
         self._sublayer_blocks = blocks_of_sublayers(config.hybrid_layer_pattern)
         self.head_dtype_fp32 = getattr(config, "head_dtype", None) == "float32"
+        base_dtype = getattr(config, "dtype", torch.bfloat16)
+        if not isinstance(base_dtype, torch.dtype):
+            base_dtype = torch.bfloat16
+        self.kv_cache_dtype = (
+            torch.float8_e4m3fn
+            if getattr(config, "dsa_fp8_kv_cache", False) else base_dtype)
 
     def forward(self, input_ids: torch.Tensor,
                 positions: torch.Tensor | None = None) -> torch.Tensor:
@@ -1227,12 +1412,8 @@ class NemoChonkForCausalLM(nn.Module):
         else:
             hidden_states = hidden_states.contiguous()
         flat = hidden_states.reshape(-1, hidden_states.shape[-1])
-        int8_weight = getattr(self.lm_head, "_int8_weight", None)
-        if int8_weight is not None:
-            from kavor.kernels.fp8.decode_gemm import decode_fp8_linear
-            return decode_fp8_linear(
-                flat, int8_weight, self.lm_head._int8_scale, None,
-                out_dtype=torch.float32)
+        # Reference serves the output head in BF16 (excluded from quantization)
+        # and accumulates logits in fp32 (`unemb_logits_in_fp32`).
         if self.head_dtype_fp32:
             logits = torch.mm(flat, self.lm_head.weight.t(),
                               out_dtype=torch.float32)
@@ -1255,36 +1436,35 @@ class NemoChonkForCausalLM(nn.Module):
         layer_re = re.compile(r"^layers\.(\d+)\.(.+)$")
         skipped_bytes = 0
         skipped_count = 0
-        qscale_count = 0
         loaded_names: set[str] = set()
         iterable = tqdm(files, desc="Loading weights") if use_tqdm else files
+
+        # The checkpoint stores MXFP8 trunk weights as BF16 + FP32 power-of-two
+        # `qscale_weight` [N, K // 32]. Read the tiny scales first so each
+        # weight can be converted with the checkpoint's own UE8M0 scales.
+        qscales: dict[str, torch.Tensor] = {}
+        for file in files:
+            with safe_open(file, "pt", "cpu") as f:
+                for raw_name in f.keys():
+                    if raw_name.startswith(cls.ignore_weight_prefixes):
+                        continue
+                    if not raw_name.endswith(".qscale_weight"):
+                        continue
+                    sc = f.get_tensor(raw_name).float()
+                    bits = sc.view(torch.int32)
+                    exp = (bits >> 23) & 0xFF
+                    if not bool(((bits & 0x807FFFFF) == 0).all()) or not bool(
+                            ((exp >= 1) & (exp <= 254)).all()):
+                        raise RuntimeError(
+                            f"{raw_name}: qscale_weight is not a positive "
+                            "power-of-two FP32 scale")
+                    qscales[raw_name[:-len(".qscale_weight")]] = sc
+        qscale_total = len(qscales)
 
         def load_linear_or_param(param_path: str, raw_name: str,
                                  loaded_weight: torch.Tensor):
             mod_path, _, leaf = param_path.rpartition(".")
             module = model.get_submodule(mod_path) if mod_path else model
-            method = getattr(module, "quant_method", None)
-            if isinstance(method, Fp8BlockLinearMethod):
-                if leaf != "weight":
-                    return
-                w = loaded_weight
-                if isinstance(module, ColumnParallelLinear):
-                    tp = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
-                    rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
-                    local = w.shape[0] // tp
-                    w = w.narrow(0, rank * local, local)
-                elif isinstance(module, RowParallelLinear):
-                    tp = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
-                    rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
-                    local = w.shape[1] // tp
-                    w = w.narrow(1, rank * local, local)
-                w = w.contiguous().to(module.weight.device)
-                q, scale = _quantize_fp8_block128(w)
-                module.weight.data.copy_(q)
-                module.weight_scale_inv.data.copy_(scale)
-                loaded_names.add(param_path)
-                loaded_names.add(f"{mod_path}.weight_scale_inv")
-                return
             loaded_names.add(param_path)
             param = model.get_parameter(param_path)
             loader = getattr(param, "weight_loader", None)
@@ -1292,6 +1472,44 @@ class NemoChonkForCausalLM(nn.Module):
                 loader(param, loaded_weight)
             else:
                 param.data.copy_(loaded_weight)
+
+        def load_mxfp8_linear(module, mod_path: str, raw_base: str,
+                              param_path: str, loaded_weight: torch.Tensor):
+            qscale = qscales.pop(raw_base, None)
+            if qscale is None:
+                raise RuntimeError(
+                    f"{param_path}: missing qscale_weight for MXFP8 layer "
+                    f"{raw_base}")
+            tp = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+            rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+            w, sc = loaded_weight, qscale
+            if isinstance(module, ReplicatedLinear):
+                pass
+            elif isinstance(module, ColumnParallelLinear):
+                local = w.shape[0] // tp
+                w = w.narrow(0, rank * local, local)
+                sc = sc.narrow(0, rank * local, local)
+            elif isinstance(module, RowParallelLinear):
+                local = w.shape[1] // tp
+                w = w.narrow(1, rank * local, local)
+                local_sc = sc.shape[1] // tp
+                sc = sc.narrow(1, rank * local_sc, local_sc)
+            else:
+                raise TypeError(
+                    f"MXFP8 layer {mod_path} has unsupported type {type(module)}")
+            assert w.shape == module.weight.shape, (
+                f"{param_path}: sharded weight {tuple(w.shape)} != "
+                f"param {tuple(module.weight.shape)}")
+            assert (sc.shape[0], sc.shape[1] * 32) == w.shape, (
+                f"{param_path}: qscale {tuple(sc.shape)} does not match weight "
+                f"{tuple(w.shape)}")
+            dev = module.weight.device
+            qw, e8m0 = quantize_weight_to_mxfp8(
+                w.contiguous().to(dev), sc.contiguous().to(dev))
+            module.weight.data.copy_(qw)
+            module.weight_scale.data.copy_(e8m0)
+            loaded_names.add(param_path)
+            loaded_names.add(f"{mod_path}.weight_scale")
 
         def load_gdp_param(module, leaf: str, sub: str | None,
                            loaded_weight: torch.Tensor):
@@ -1339,7 +1557,6 @@ class NemoChonkForCausalLM(nn.Module):
                             pass
                         continue
                     if raw_name.endswith(".qscale_weight") or raw_name.endswith(".qscale_act"):
-                        qscale_count += 1
                         continue
                     if raw_name.startswith("mm_embeddings.tok_embeddings.weight"):
                         raw_name = "tok_embeddings.weight"
@@ -1427,8 +1644,14 @@ class NemoChonkForCausalLM(nn.Module):
 
                     mod_path = target_path.rpartition(".")[0]
                     mod = model.get_submodule(mod_path) if mod_path else model
-                    if isinstance(getattr(mod, "quant_method", None), Fp8BlockLinearMethod):
-                        loaded_names.add(f"{mod_path}.weight_scale_inv")
+                    if isinstance(getattr(mod, "quant_method", None), Mxfp8LinearMethod):
+                        if not raw_name.endswith(".weight"):
+                            raise RuntimeError(
+                                f"unexpected parameter for MXFP8 layer: {raw_name}")
+                        load_mxfp8_linear(
+                            mod, mod_path, raw_name[:-len(".weight")],
+                            target_path, loaded)
+                        continue
                     load_linear_or_param(target_path, raw_name, loaded)
                     loaded_names.add(target_path)
 
@@ -1438,57 +1661,35 @@ class NemoChonkForCausalLM(nn.Module):
             raise RuntimeError(
                 f"{len(missing)} NemoChonk parameters were not loaded: "
                 + ", ".join(missing[:8]))
-        # The head only ever computes logits for the last token(s) of a step
-        # (M <= max_num_seqs), so decode-time bandwidth dominates. Keep an
-        # INT8 128x128-block copy (near-lossless vs E4M3) and release the BF16
-        # weights; logits stay fp32.
-        if torch.cuda.is_available():
-            head_w = model.lm_head.weight
-            if (head_w.dtype == torch.bfloat16 and head_w.dim() == 2
-                    and head_w.shape[0] % 128 == 0 and head_w.shape[1] % 128 == 0):
-                with torch.no_grad():
-                    q, scale = quantize_weight_blocks_int8(head_w)
-                    model.lm_head._int8_weight = q
-                    model.lm_head._int8_scale = scale
-                    del head_w
-                    model.lm_head.weight = nn.Parameter(
-                        torch.empty(0, dtype=torch.int8, device=q.device),
-                        requires_grad=False)
-        # Fuse the GDP per-layer projections: q/k/v/gate into one FP8 GEMM
-        # (single launch, larger N fills the GPU) and beta/decay into one bf16
-        # GEMM. Old parameters are freed immediately after copying.
+        if qscales:
+            raise RuntimeError(
+                f"{len(qscales)} qscale_weight tensors were not consumed by an "
+                "MXFP8 layer: " + ", ".join(sorted(qscales)[:8]))
+        # Fuse the GDP per-layer projections (BF16, as in the reference) and
+        # the DSA MXFP8 q/k/v projections into single GEMMs. Old parameters are
+        # freed right after copying.
         if torch.cuda.is_available():
             with torch.no_grad():
                 for layer in model.model.layers:
                     attn = layer.self_attn
                     if isinstance(attn, NemoChonkGDPAttention):
                         mods = [attn.wq, attn.wk, attn.wv, attn.w_gate]
-                        if all(isinstance(getattr(m, "quant_method", None), Fp8BlockLinearMethod)
-                               and getattr(m, "weight", None) is not None
-                               and m.weight.dtype == torch.float8_e4m3fn for m in mods):
-                            Ns = [m.weight.shape[0] for m in mods]
-                            Ntot = sum(Ns)
+                        if all(getattr(m, "weight", None) is not None
+                               and m.weight.dim() == 2
+                               and m.weight.dtype == torch.bfloat16
+                               and m.weight.numel() > 0 for m in mods):
                             K = mods[0].weight.shape[1]
-                            if Ntot % 128 == 0:
-                                dev = mods[0].weight.device
-                                fw = torch.empty((Ntot, K), dtype=torch.float8_e4m3fn, device=dev)
-                                fs = torch.empty((Ntot // 128, K // 128),
-                                                 dtype=torch.float32, device=dev)
-                                off = soff = 0
-                                for m, n in zip(mods, Ns):
-                                    fw[off:off + n].copy_(m.weight.data)
-                                    fs[soff:soff + n // 128].copy_(m.weight_scale_inv.data)
-                                    off += n
-                                    soff += n // 128
-                                attn._fused_qkvg = (fw, fs, tuple(Ns))
+                            if all(m.weight.shape[1] == K for m in mods):
+                                fw = torch.cat(
+                                    [m.weight.data for m in mods], dim=0
+                                ).contiguous()
+                                attn._fused_qkvg = fw
+                                dev = fw.device
                                 for m in mods:
                                     m.weight = nn.Parameter(
-                                        torch.empty(0, dtype=torch.float8_e4m3fn, device=dev),
+                                        torch.empty(0, dtype=torch.bfloat16,
+                                                    device=dev),
                                         requires_grad=False)
-                                    m.weight_scale_inv = nn.Parameter(
-                                        torch.empty(0, dtype=torch.float32, device=dev),
-                                        requires_grad=False)
-                                    m.quant_method = None
                         wb, wd = attn.w_beta.weight, attn.w_decay.weight
                         if (wb is not None and wd is not None
                                 and wb.dtype == torch.bfloat16 and wd.dtype == torch.bfloat16
@@ -1509,40 +1710,38 @@ class NemoChonkForCausalLM(nn.Module):
                                 requires_grad=False)
                     elif isinstance(attn, NemoChonkDSAAttention):
                         mods = [attn.wq, attn.wk, attn.wv]
-                        if all(isinstance(getattr(m, "quant_method", None), Fp8BlockLinearMethod)
+                        if all(isinstance(getattr(m, "quant_method", None), Mxfp8LinearMethod)
                                and getattr(m, "weight", None) is not None
-                               and m.weight.dtype == torch.float8_e4m3fn for m in mods):
+                               and m.weight.dtype == torch.float8_e4m3fn
+                               and m.weight.numel() > 0 for m in mods):
                             Ns = [m.weight.shape[0] for m in mods]
-                            Ntot = sum(Ns)
                             K = mods[0].weight.shape[1]
-                            if Ntot % 128 == 0:
+                            if all(m.weight.shape[1] == K for m in mods):
                                 dev = mods[0].weight.device
-                                fw = torch.empty((Ntot, K), dtype=torch.float8_e4m3fn, device=dev)
-                                fs = torch.empty((Ntot // 128, K // 128),
-                                                 dtype=torch.float32, device=dev)
-                                off = soff = 0
-                                for m, n in zip(mods, Ns):
-                                    fw[off:off + n].copy_(m.weight.data)
-                                    fs[soff:soff + n // 128].copy_(m.weight_scale_inv.data)
-                                    off += n
-                                    soff += n // 128
+                                fw = torch.cat(
+                                    [m.weight.data for m in mods], dim=0
+                                ).contiguous()
+                                fs = torch.cat(
+                                    [m.weight_scale.data for m in mods], dim=0
+                                ).contiguous()
                                 attn._fused_qkv = (fw, fs, tuple(Ns))
                                 for m in mods:
                                     m.weight = nn.Parameter(
-                                        torch.empty(0, dtype=torch.float8_e4m3fn, device=dev),
+                                        torch.empty(0, dtype=torch.float8_e4m3fn,
+                                                    device=dev),
                                         requires_grad=False)
-                                    m.weight_scale_inv = nn.Parameter(
-                                        torch.empty(0, dtype=torch.float32, device=dev),
+                                    m.weight_scale = nn.Parameter(
+                                        torch.empty(0, dtype=torch.uint8,
+                                                    device=dev),
                                         requires_grad=False)
                                     m.quant_method = None
         if use_tqdm or skipped_count:
             from kavor.utils.logger import logger
             logger.info(
                 "NemoChonk weight load: ignored %d tensors (%.1f GB vision/MTP), "
-                "%d qscale tensors consumed by online FP8 quantization",
-                skipped_count, skipped_bytes / 2**30, qscale_count)
+                "%d qscale_weight scales converted MXFP8 1x32 trunk linears",
+                skipped_count, skipped_bytes / 2**30, qscale_total)
         if torch.cuda.is_available():
-            # The head swap and GDP fusion free multi-GB of tensors into the
-            # caching allocator; release them so KV-cache planning can use the
-            # memory.
+            # Fusion frees tensors into the caching allocator; release them so
+            # KV-cache planning can use the memory.
             torch.cuda.empty_cache()

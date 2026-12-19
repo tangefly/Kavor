@@ -69,16 +69,19 @@ if HAS_TRITON:
         base = t * stride_t
         for s in tl.static_range(NUM_STREAMS):
             logit = tl.load(read_logit_ptr + s).to(tl.float32)
-            factor = (1.0 / (1.0 + tl.exp(-logit)))
+            factor = tl.math.div_rn(
+                tl.full((), 1.0, tl.float32), 1.0 + tl.exp(-logit))
             factor = factor.to(tl.bfloat16).to(tl.float32)
             x = tl.load(streams_ptr + base + s * H + cols, mask=mask, other=0.0)
-            mix += factor * x.to(tl.float32)
-        # match torch.matmul bf16 output rounding
+            mix = tl.fma(factor, x.to(tl.float32), mix)
+        # Reference `_rms_norm_store`: round the mix to bf16, normalize in fp32
+        # and cast once after multiplying the weight.
         mix = mix.to(tl.bfloat16).to(tl.float32)
-        var = tl.sum(mix * mix, axis=0) * (1.0 / H)
+        var = tl.math.div_rn(
+            tl.sum(mix * mix, axis=0), tl.full((), H, tl.float32))
         rstd = tl.rsqrt(var + eps)
         w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        y = (mix * rstd).to(tl.bfloat16).to(tl.float32) * w
+        y = mix * rstd * w
         tl.store(out_ptr + t * H + cols, y.to(out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
@@ -97,25 +100,29 @@ if HAS_TRITON:
         for s in tl.static_range(NUM_STREAMS):
             x = tl.load(streams_ptr + base + s * H + cols, mask=mask, other=0.0)
             la = tl.load(read_logit_a_ptr + s).to(tl.float32)
-            fa = 1.0 / (1.0 + tl.exp(-la))
+            fa = tl.math.div_rn(
+                tl.full((), 1.0, tl.float32), 1.0 + tl.exp(-la))
             fa = fa.to(tl.bfloat16).to(tl.float32)
-            mix_a += fa * x.to(tl.float32)
+            mix_a = tl.fma(fa, x.to(tl.float32), mix_a)
             lb = tl.load(read_logit_b_ptr + s).to(tl.float32)
-            fb = 1.0 / (1.0 + tl.exp(-lb))
+            fb = tl.math.div_rn(
+                tl.full((), 1.0, tl.float32), 1.0 + tl.exp(-lb))
             fb = fb.to(tl.bfloat16).to(tl.float32)
-            mix_b += fb * x.to(tl.float32)
+            mix_b = tl.fma(fb, x.to(tl.float32), mix_b)
         mix_a = mix_a.to(tl.bfloat16).to(tl.float32)
-        var_a = tl.sum(mix_a * mix_a, axis=0) * (1.0 / H)
+        var_a = tl.math.div_rn(
+            tl.sum(mix_a * mix_a, axis=0), tl.full((), H, tl.float32))
         rstd_a = tl.rsqrt(var_a + eps_a)
         wa = tl.load(w_a_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        ya = (mix_a * rstd_a).to(tl.bfloat16).to(tl.float32) * wa
+        ya = mix_a * rstd_a * wa
         tl.store(out_a_ptr + t * H + cols,
                  ya.to(out_a_ptr.dtype.element_ty), mask=mask)
         mix_b = mix_b.to(tl.bfloat16).to(tl.float32)
-        var_b = tl.sum(mix_b * mix_b, axis=0) * (1.0 / H)
+        var_b = tl.math.div_rn(
+            tl.sum(mix_b * mix_b, axis=0), tl.full((), H, tl.float32))
         rstd_b = tl.rsqrt(var_b + eps_b)
         wb = tl.load(w_b_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        yb = (mix_b * rstd_b).to(tl.bfloat16).to(tl.float32) * wb
+        yb = mix_b * rstd_b * wb
         tl.store(out_b_ptr + t * H + cols,
                  yb.to(out_b_ptr.dtype.element_ty), mask=mask)
 
@@ -124,40 +131,45 @@ if HAS_TRITON:
     # ------------------------------------------------------------------
     @triton.jit
     def _wide_write_kernel(
-        streams_ptr, update_ptr,
+        streams_ptr, update_ptr, extra_update_ptr,
         write_logit_ptr, retention_logit_ptr, max_forget,
         new_streams_ptr, out_norm_ptr, read_logit_ptr, norm_w_ptr,
         stride_t, eps,
         NUM_STREAMS: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr,
-        DO_READ: tl.constexpr,
+        DO_READ: tl.constexpr, HAS_EXTRA: tl.constexpr,
     ):
         t = tl.program_id(0).to(tl.int64)
         cols = tl.arange(0, BLOCK)
         mask = cols < H
         base = t * stride_t
         update = tl.load(update_ptr + t * H + cols, mask=mask, other=0.0).to(tl.float32)
+        if HAS_EXTRA:
+            update += tl.load(
+                extra_update_ptr + t * H + cols, mask=mask, other=0.0
+            ).to(tl.float32)
         mix = tl.zeros((BLOCK,), dtype=tl.float32)
         for s in tl.static_range(NUM_STREAMS):
             x = tl.load(streams_ptr + base + s * H + cols, mask=mask, other=0.0)
             wl = tl.load(write_logit_ptr + s).to(tl.float32)
             rl = tl.load(retention_logit_ptr + s).to(tl.float32)
-            write = (2.0 * (1.0 / (1.0 + tl.exp(-wl)))).to(tl.bfloat16).to(tl.float32)
-            retention = (1.0 - max_forget * (1.0 / (1.0 + tl.exp(rl)))).to(
-                tl.bfloat16).to(tl.float32)
-            y = x.to(tl.float32) * retention + update * write
+            write = 2.0 * tl.sigmoid(wl)
+            retention = tl.fma(tl.sigmoid(-rl), -max_forget, 1.0)
+            y = tl.fma(update, write, x.to(tl.float32) * retention)
             y_store = y.to(new_streams_ptr.dtype.element_ty)
             tl.store(new_streams_ptr + base + s * H + cols, y_store, mask=mask)
             if DO_READ:
                 logit = tl.load(read_logit_ptr + s).to(tl.float32)
-                factor = (1.0 / (1.0 + tl.exp(-logit)))
+                factor = tl.math.div_rn(
+                    tl.full((), 1.0, tl.float32), 1.0 + tl.exp(-logit))
                 factor = factor.to(tl.bfloat16).to(tl.float32)
-                mix += factor * y_store.to(tl.float32)
+                mix = tl.fma(factor, y_store.to(tl.float32), mix)
         if DO_READ:
             mix = mix.to(tl.bfloat16).to(tl.float32)
-            var = tl.sum(mix * mix, axis=0) * (1.0 / H)
+            var = tl.math.div_rn(
+                tl.sum(mix * mix, axis=0), tl.full((), H, tl.float32))
             rstd = tl.rsqrt(var + eps)
             w = tl.load(norm_w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-            out = (mix * rstd).to(tl.bfloat16).to(tl.float32) * w
+            out = mix * rstd * w
             tl.store(out_norm_ptr + t * H + cols,
                      out.to(out_norm_ptr.dtype.element_ty), mask=mask)
 
@@ -191,8 +203,8 @@ if HAS_TRITON:
         mask = idx < numel
         x = tl.load(x_ptr + idx, mask=mask, other=0.0).to(tl.float32)
         v = clamp * tl.extra.cuda.libdevice.tanh(x * inv_clamp)
-        v = v.to(out_ptr.dtype.element_ty).to(tl.float32)
         v = tl.maximum(v, 0.0)
+        # Reference dense/shared MLP kernel squares in fp32 and casts once.
         tl.store(out_ptr + idx, (v * v).to(out_ptr.dtype.element_ty), mask=mask)
 
 
@@ -299,7 +311,9 @@ def wide_read_norm(streams: torch.Tensor, read_logit: torch.Tensor,
     rs = streams.unflatten(-1, (num_streams, H))
     factors = torch.sigmoid(read_logit.float()).to(rs.dtype)
     mix = torch.matmul(factors, rs).to(weight.dtype)
-    return mix * torch.rsqrt(mix.float().pow(2).mean(-1, keepdim=True) + eps).to(mix.dtype) * weight
+    xf = mix.float()
+    var = xf.pow(2).mean(-1, keepdim=True)
+    return (xf * torch.rsqrt(var + eps) * weight.float()).to(weight.dtype)
 
 
 def wide_read_norm_dual(
@@ -331,28 +345,38 @@ def wide_read_norm_dual(
 
 def wide_write(streams: torch.Tensor, update: torch.Tensor,
                write_logit: torch.Tensor, retention_logit: torch.Tensor,
-               max_forget: float, num_streams: int) -> torch.Tensor:
+               max_forget: float, num_streams: int,
+               extra_update: torch.Tensor | None = None) -> torch.Tensor:
     T, width = streams.shape
     H = width // num_streams
     if (HAS_TRITON and streams.is_cuda and streams.is_contiguous()
             and update.is_contiguous() and streams.dtype == torch.bfloat16
-            and update.dtype == torch.bfloat16 and H <= 8192):
+            and update.dtype == torch.bfloat16 and H <= 8192
+            and (extra_update is None or (
+                extra_update.is_contiguous()
+                and extra_update.dtype == torch.bfloat16))):
         out = torch.empty_like(streams)
         BLOCK = triton.next_power_of_2(H)
         _wide_write_kernel[(T,)](
-            streams, update, write_logit, retention_logit, max_forget,
+            streams, update,
+            update if extra_update is None else extra_update,
+            write_logit, retention_logit, max_forget,
             out, out, update, update,
             streams.stride(0), 0.0,
             NUM_STREAMS=num_streams, H=H, BLOCK=BLOCK,
-            DO_READ=False, num_warps=4)
+            DO_READ=False, HAS_EXTRA=extra_update is not None,
+            num_warps=4)
         return out
     rs = streams.unflatten(-1, (num_streams, H))
     shape = (1,) * (rs.ndim - 2) + (num_streams, 1)
-    write = (2.0 * torch.sigmoid(write_logit.float())).to(rs.dtype).view(shape)
-    retention = (1.0 - max_forget * torch.sigmoid(-retention_logit.float())).to(
-        rs.dtype).view(shape)
-    return torch.addcmul(rs * retention, update.to(rs.dtype).unsqueeze(-2),
-                         write).flatten(-2)
+    write = (2.0 * torch.sigmoid(write_logit.float())).view(shape)
+    retention = (
+        1.0 - max_forget * torch.sigmoid(-retention_logit.float())).view(shape)
+    upd = update.float()
+    if extra_update is not None:
+        upd = upd + extra_update.float()
+    y = rs.float() * retention + upd.unsqueeze(-2) * write
+    return y.to(streams.dtype).flatten(-2)
 
 
 def wide_write_read(
@@ -371,11 +395,11 @@ def wide_write_read(
         normed = torch.empty((T, H), dtype=weight.dtype, device=streams.device)
         BLOCK = triton.next_power_of_2(H)
         _wide_write_kernel[(T,)](
-            streams, update, write_logit, retention_logit, max_forget,
+            streams, update, update, write_logit, retention_logit, max_forget,
             new_streams, normed, read_logit, weight,
             streams.stride(0), eps,
             NUM_STREAMS=num_streams, H=H, BLOCK=BLOCK,
-            DO_READ=True, num_warps=4)
+            DO_READ=True, HAS_EXTRA=False, num_warps=4)
         return new_streams, normed
     new_streams = wide_write(streams, update, write_logit, retention_logit,
                              max_forget, num_streams)
@@ -417,5 +441,63 @@ def clamped_relu2(x: torch.Tensor, clamp: float | None) -> torch.Tensor:
             BLOCK=BLOCK, num_warps=4)
         return out
     c = clamp * torch.tanh(x.float() / clamp)
-    c = c.to(x.dtype)
-    return F.relu(c).square()
+    return F.relu(c).square().to(x.dtype)
+
+
+# ------------------------------------------------------------------
+# Indexer query FP8 quantization (UE8M0, reference `dsa_fp8_indexer`)
+# ------------------------------------------------------------------
+if HAS_TRITON:
+    @triton.jit
+    def _indexer_q_quant_kernel(
+        q_ptr, out_ptr, floor,
+        D: tl.constexpr, BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        v = tl.load(q_ptr + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+        amax = tl.maximum(tl.max(tl.abs(v), axis=0), floor)
+        scale_raw = amax / 448.0
+        bits = scale_raw.to(tl.uint32, bitcast=True)
+        scale_bits = (bits + 0x007FFFFF) & 0x7F800000
+        scale = scale_bits.to(tl.float32, bitcast=True)
+        inv = tl.where(scale == 0.0, 0.0, 1.0 / scale)
+        q = tl.minimum(tl.maximum(v * inv, -448.0), 448.0).to(tl.float8e4nv)
+        # Fold the power-of-two scale back into the BF16 value consumed by the
+        # score kernels: q_dequant == q_fp8 * scale exactly.
+        q_deq = q.to(tl.float32) * scale
+        tl.store(
+            out_ptr + row * D + offs, q_deq.to(out_ptr.dtype.element_ty),
+            mask=mask)
+
+
+def quantize_indexer_q_ue8m0(
+    q: torch.Tensor, floor: float = 0.0,
+) -> torch.Tensor:
+    """Quantize indexer queries to E4M3 with UE8M0 per-head scales (in place safe).
+
+    Returns a BF16 tensor holding the exact dequantized FP8 values
+    ``round_e4m3(q / scale) * scale`` so the existing BF16 indexer score
+    kernels match the reference FP8 indexer scores.
+    """
+    orig_shape = q.shape
+    D = q.shape[-1]
+    q2 = q.reshape(-1, D)
+    if not (HAS_TRITON and q.is_cuda):
+        qf = q2.float()
+        amax = qf.abs().amax(dim=-1).clamp_min(0.0)
+        amax = torch.maximum(amax, torch.tensor(float(floor), device=q.device))
+        raw = amax / 448.0
+        bits = raw.view(torch.int32)
+        scale = ((bits + 0x007FFFFF) & 0x7F800000).view(torch.float32)
+        inv = torch.where(scale == 0, torch.zeros_like(scale), 1.0 / scale)
+        q8 = (qf * inv[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        return (q8.float() * scale[:, None]).to(q.dtype).view(orig_shape)
+    assert D == triton.next_power_of_2(D), f"indexer head_dim {D}"
+    qc = q2.contiguous()
+    out = torch.empty_like(qc)
+    BLOCK_D = triton.next_power_of_2(D)
+    _indexer_q_quant_kernel[(qc.shape[0],)](
+        qc, out, float(floor), D=D, BLOCK_D=BLOCK_D, num_warps=1)
+    return out.view(orig_shape)

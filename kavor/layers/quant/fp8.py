@@ -79,6 +79,44 @@ class Fp8BlockLinearMethod:
         return self.kernel.apply(layer, x, bias)
 
 
+class Mxfp8LinearMethod:
+    """MXFP8 weights: E4M3 values with one uint8 E8M0 scale per 32 columns.
+
+    Matches the NemoChonk / Mistral 5 checkpoint convention (``qscale_weight``
+    with block shape [1, 32] and UE8M0 scales). Activations stay BF16.
+    """
+
+    def __init__(self, quant_config=None, prefix: str = ""):
+        self.quant_config = quant_config
+        self.prefix = prefix
+        self.weight_block_size = (1, 32)
+
+    def create_weights(self, layer, input_size, output_size, weight_loader):
+        assert input_size % 32 == 0, (
+            f"MXFP8 weight [{output_size}, {input_size}] input dim is not "
+            "aligned to 32")
+        layer.orig_dtype = torch.get_default_dtype()
+        weight = nn.Parameter(
+            torch.empty(output_size, input_size, dtype=torch.float8_e4m3fn),
+            requires_grad=False,
+        )
+        weight.weight_loader = weight_loader
+        layer.weight = weight
+        layer.weight_block_size = self.weight_block_size
+
+        scale = nn.Parameter(
+            torch.empty(output_size, input_size // 32, dtype=torch.uint8),
+            requires_grad=False,
+        )
+        scale.weight_loader = weight_loader
+        layer.register_parameter("weight_scale", scale)
+
+    def apply(self, layer, x, bias):
+        from kavor.kernels.fp8.mxfp8 import mxfp8_w8a16_linear
+
+        return mxfp8_w8a16_linear(x, layer.weight, layer.weight_scale, bias)
+
+
 class Fp8BlockMoeMethod:
     """FP8 E4M3 expert weights with 128x128 blockwise scales, stacked per expert.
 
@@ -162,7 +200,8 @@ class Fp8Config:
         weight_block_size, 
         modules_to_not_convert,
         fp8_backend="auto", 
-        activation_scheme=None
+        activation_scheme=None,
+        is_mxfp8: bool = False,
     ):
         from kavor.kernels.fp8.registry import BACKENDS
 
@@ -173,12 +212,22 @@ class Fp8Config:
         self.fp8_backend = fp8_backend
         # Only recorded for logs; ``fp8_backend`` picks the actual route.
         self.activation_scheme = activation_scheme
+        self.is_mxfp8 = is_mxfp8
 
     @classmethod
     def from_config(cls, quantization_config: dict | None, fp8_backend: str = "auto"):
         if not quantization_config:
             return None
         method = quantization_config.get("quant_method")
+        if method == "mxfp8":
+            block_size = tuple(
+                quantization_config.get("weight_block_size", (1, 32)))
+            assert block_size == (1, 32), (
+                f"only 1x32 MXFP8 blocks are supported, got {block_size}")
+            return cls(
+                block_size, quantization_config.get("modules_to_not_convert"),
+                fp8_backend, quantization_config.get("activation_scheme"),
+                is_mxfp8=True)
         assert method == "fp8", f"only fp8 quantization is implemented, got {method!r}"
         # 有些 FP8 checkpoint(Qwen4 这一版)不带 fmt 字段,缺省就是 e4m3
         assert quantization_config.get("fmt", "e4m3") == "e4m3", "only e4m3 is supported"
@@ -205,11 +254,17 @@ class Fp8Config:
     def get_linear_method(self, prefix: str):
         if self.is_layer_skipped(prefix):
             return UnquantizedLinearMethod()
+        if self.is_mxfp8:
+            return Mxfp8LinearMethod(self, prefix=prefix)
         return Fp8BlockLinearMethod(self, prefix=prefix)
 
     def get_moe_method(self, prefix: str):
         if self.is_layer_skipped(prefix):
             return UnquantizedMoeMethod()
+        if self.is_mxfp8:
+            raise NotImplementedError(
+                "MXFP8 config is for dense linears only; MoE experts are "
+                "handled by the model")
         return Fp8BlockMoeMethod(self, prefix=prefix)
 
 # ---------------------------------------------------------------------------

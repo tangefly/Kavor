@@ -117,3 +117,98 @@ def test_copy_linear_states_without_pending_copies_issues_nothing(make_seq, monk
     monkeypatch.setattr(plain, "copy_blocks",
                         lambda src, dst: pytest.fail("full attention 模型不该发拷贝"))
     plain.copy_linear_states([make_seq([1])])
+
+
+# ---------------------------------------------------------------- FP8 KV layout
+
+class _FakeFP8Attn:
+    """Minimal attention module for CachePool layout tests (no GPU)."""
+    num_kv_slots = 1
+
+    def __init__(self, fp8):
+        self.fp8 = fp8
+        self.k_cache = [torch.tensor([])]
+        self.v_cache = [torch.tensor([])]
+
+    def extra_cache_bytes(self, block_size):
+        # per-128 UE8M0 scales: 2 groups for K + 2 for V, fp32 each
+        return block_size * 16 if self.fp8 else 0
+
+    def bind_extra_cache(self, layout):
+        if self.fp8:
+            n = layout.num_blocks * layout.block_size
+            self.k_scale = torch.ones(n, 2, dtype=torch.float32)
+            self.v_scale = torch.ones(n, 2, dtype=torch.float32)
+
+    def release_extra_cache(self):
+        self.k_scale = torch.empty(0)
+        self.v_scale = torch.empty(0)
+
+
+class _FakeLinearState:
+    # same byte size as NemoChonk's GDP state (~0.42 MB)
+    state_shapes = ((8448, 3), (12, 128, 64))
+    state_dtypes = (torch.bfloat16, torch.float32)
+
+
+class _FakeModel:
+    def __init__(self, fp8):
+        self.kv_cache_dtype = torch.float8_e4m3fn if fp8 else None
+        self.attn = _FakeFP8Attn(fp8)
+        self.linear = _FakeLinearState()
+
+    def modules(self):
+        yield self.attn
+        yield self.linear
+
+
+def _plan_layout(fp8, monkeypatch):
+    from types import SimpleNamespace
+
+    class _TextCfg:
+        num_key_value_heads = 1
+        head_dim = 256
+        hidden_size = 3072
+        num_attention_heads = 16
+        dtype = torch.bfloat16
+
+    cfg = SimpleNamespace(
+        text_config=_TextCfg(), kvcache_block_size=256,
+        gpu_memory_utilization=0.97, max_model_len=262144)
+    pool = CachePool(_FakeModel(fp8), cfg, world_size=1)
+    monkeypatch.setattr(
+        pool, "_probe_num_blocks",
+        lambda num_pools, page_bytes, reserve=0, extra_bytes=0: 520)
+    return pool, pool.plan()
+
+
+def test_fp8_kv_layout_doubles_block_size_to_fit_linear_state(monkeypatch):
+    pool, layout = _plan_layout(True, monkeypatch)
+    # FP8 halves bytes/token, so block_size doubles to 1024 and keeps the page
+    # at 0.5 MiB (the linear state page needs ~0.42 MB).
+    assert layout.dtype == torch.float8_e4m3fn
+    assert layout.dtype_size == 1
+    assert layout.block_size == 1024
+    assert layout.page_bytes == 512 * 1024
+    assert layout.extra_bytes == 1024 * 16
+    assert layout.max_state_bytes > 256 * 1024
+
+    pool.allocate(num_blocks=8)
+    attn = pool.model.attn
+    assert attn.k_cache[0].dtype == torch.float8_e4m3fn
+    assert attn.k_cache[0].shape == (8, 1024, 1, 256)
+    # K/V each take half of the 0.5 MiB page; V starts after K's block_elems.
+    assert attn.k_cache[0].stride(0) == layout.page_bytes
+    assert attn.v_cache[0].storage_offset() - attn.k_cache[0].storage_offset() == 1024 * 256
+    assert attn.k_scale.shape == (8 * 1024, 2)
+    assert attn.v_scale.shape == (8 * 1024, 2)
+    assert pool.model.linear.conv_pool.shape == (8, 8448, 3)
+
+
+def test_bf16_layout_keeps_original_block_size_and_has_no_fp8_scales(monkeypatch):
+    _, layout = _plan_layout(False, monkeypatch)
+    assert layout.dtype == torch.bfloat16
+    assert layout.dtype_size == 2
+    assert layout.block_size == 512
+    assert layout.page_bytes == 512 * 1024
+    assert layout.extra_bytes == 0

@@ -6,8 +6,10 @@ decode:`causal_conv1d_update_inplace` 单 kernel 完成「读状态池 → 卷�
 prefill:`varlen_causal_conv1d` 对打包的变长 token 流一次算完,序列头部不足
 kernel_size-1 的窗口从各序列的 conv 状态(state)取,和 F.conv1d 前缀拼接语义一致。
 
-数值路径与 eager 对齐:F.conv1d 的 bf16 累加在 fp32 做、输出先落回原 dtype,
-silu 再按 fp32 opmath 计算后落回原 dtype。
+默认数值路径与 eager F.conv1d 对齐:bf16 累加在 fp32 做、输出先落回原 dtype,
+silu 再按 fp32 opmath 计算后落回原 dtype。``round_before_act=False`` 跳过早于
+silu 的中间舍入,与 vLLM/Mistral 5 参考 causal_conv1d kernel 的 fp32 silu 一致
+(NemoChonk 使用该路径)。
 """
 
 import torch
@@ -32,6 +34,7 @@ def _causal_conv1d_update_kernel(
     K: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     ACT: tl.constexpr,
+    ROUND_ACT: tl.constexpr,
 ):
     i_n = tl.program_id(0)
     i_c = tl.program_id(1)
@@ -54,9 +57,13 @@ def _causal_conv1d_update_kernel(
             v = tl.load(p_s + j, mask=mask_c, other=0.0).to(tl.float32)
         acc += wj * v
     if ACT:
-        # conv 输出先落原 dtype(同 F.conv1d),silu 按原 dtype 的 fp32 opmath
-        acc = acc.to(o_ptr.dtype.element_ty).to(tl.float32)
-        acc = acc * tl.sigmoid(acc)
+        if ROUND_ACT:
+            # eager F.conv1d path: conv output rounds to the storage dtype
+            # before silu.
+            acc = acc.to(o_ptr.dtype.element_ty).to(tl.float32)
+        # Reference causal_conv1d kernels keep the conv/silu in fp32 and cast
+        # once at the store (NemoChonk / Mistral 5 uses ROUND_ACT=False).
+        acc = acc / (1.0 + tl.exp(-acc))
     tl.store(o_ptr + i_n * stride_o_b + c, acc.to(o_ptr.dtype.element_ty), mask=mask_c)
 
     # 新状态 = xw[1:],整体前移一格;原地写回池
@@ -75,6 +82,7 @@ def causal_conv1d_update_inplace(
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
     activation: str | None = "silu",
+    round_before_act: bool = True,
 ):
     """decode 单步:输入 [B, C],状态在池内原地前移,返回卷积输出 [B, C]。"""
     B, C = x.shape
@@ -93,6 +101,7 @@ def causal_conv1d_update_inplace(
         C, BC=BC, K=K,
         HAS_BIAS=has_bias,
         ACT=activation is not None,
+        ROUND_ACT=round_before_act,
         num_warps=1, num_stages=2,
     )
     return o
@@ -115,6 +124,7 @@ def _varlen_causal_conv1d_kernel(
     K: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     ACT: tl.constexpr,
+    ROUND_ACT: tl.constexpr,
 ):
     i_n = tl.program_id(0)
     i_c = tl.program_id(1)
@@ -146,8 +156,9 @@ def _varlen_causal_conv1d_kernel(
         wj = tl.load(w_ptr + c * K + j, mask=mask_c, other=0.0).to(tl.float32)
         acc += v * wj[None, :]
     if ACT:
-        acc = acc.to(y_ptr.dtype.element_ty).to(tl.float32)
-        acc = acc * tl.sigmoid(acc)
+        if ROUND_ACT:
+            acc = acc.to(y_ptr.dtype.element_ty).to(tl.float32)
+        acc = acc / (1.0 + tl.exp(-acc))
     ta = (t0 + t).to(tl.int64)
     tl.store(y_ptr + ta[:, None] * stride_y_t + c[None, :],
              acc.to(y_ptr.dtype.element_ty),
@@ -162,6 +173,7 @@ def varlen_causal_conv1d(
     bias: torch.Tensor | None = None,
     activation: str | None = "silu",
     max_len: int | None = None,
+    round_before_act: bool = True,
 ) -> torch.Tensor:
     """prefill:打包变长 token 流一次卷完,返回 [total, C]。
 
@@ -187,6 +199,7 @@ def varlen_causal_conv1d(
         C, BC=BC, BT=BT, K=K,
         HAS_BIAS=has_bias,
         ACT=activation is not None,
+        ROUND_ACT=round_before_act,
         num_warps=4, num_stages=2,
     )
     return y
