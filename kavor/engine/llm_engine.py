@@ -179,6 +179,9 @@ class LLMEngine:
                         or not self.config.disable_kv_cache):
                     seq.stats.first_token_time = perf_counter()
         self.scheduler.postprocess(scheduled_seqs, token_ids, is_prefill)
+        finished_ids = [seq.seq_id for seq in scheduled_seqs if seq.is_finished]
+        if finished_ids and getattr(self.model_runner, "spec", None) is not None:
+            self.model_runner.call("release_spec_states", finished_ids)
         for seq in scheduled_seqs:
             if seq.is_finished:
                 self.log_request_stats(seq, perf_counter())
@@ -259,6 +262,9 @@ class LLMEngine:
                         or not self.config.disable_kv_cache):
                     seq.stats.first_token_time = perf_counter()
         self.scheduler.postprocess(scheduled_seqs, token_ids, is_prefill)
+        finished_ids = [seq.seq_id for seq in scheduled_seqs if seq.is_finished]
+        if finished_ids and getattr(self.model_runner, "spec", None) is not None:
+            self.model_runner.call("release_spec_states", finished_ids)
         now = perf_counter()
         self.step_stats.append({
             "ts": now,

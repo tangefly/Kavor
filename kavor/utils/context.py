@@ -37,13 +37,28 @@ class Context:
     dense_prefill_chunks: tuple | None = None
     # GDP prefill 的 cu_seqlens CPU 副本,供 FLA prepare_chunk_indices 免同步复用。
     gdp_cu_seqlens_cpu: torch.Tensor | None = None
+    # Speculative verification processes a multi-token suffix through the
+    # prefill kernel path, but only the accepted prefix becomes live state.
+    # Stateful layers (GDP) defer state writes and capture their mixer inputs
+    # so the accepted prefix can be replayed into the pool after acceptance.
+    defer_linear_state: bool = False
+    gdp_input_capture: list | None = None
+    # Speculative verify runs multi-token rows through the fast decode kernels
+    # for attention/MoE while stateful GDP mixers still process their per-token
+    # recurrence. ``gdp_capture_store`` collects the projected q/k/v + decay/
+    # beta so the accepted prefix can be replayed without re-running the trunk.
+    verify_tokens: bool = False
+    gdp_capture_store: object | None = None
+    # Verification needs logits for every query token, not only each
+    # sequence's last token.
+    logits_all: bool = False
 
 _CONTEXT = Context()
 
 def get_context():
     return _CONTEXT
 
-def set_context(is_prefill, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=0, max_seqlen_k=0, slot_mapping=None, context_lens=None, block_tables=None, linear_slot_ids=None, cu_seqlens_q_host=None, cu_seqlens_k_host=None, has_prefix=False, gdn_chunk_indices=None, prefill_token_pos=None, prefill_token_req=None, prefill_token_pos_host=None, prefill_token_req_host=None):
+def set_context(is_prefill, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=0, max_seqlen_k=0, slot_mapping=None, context_lens=None, block_tables=None, linear_slot_ids=None, cu_seqlens_q_host=None, cu_seqlens_k_host=None, has_prefix=False, gdn_chunk_indices=None, prefill_token_pos=None, prefill_token_req=None, prefill_token_pos_host=None, prefill_token_req_host=None, defer_linear_state=False, gdp_input_capture=None, verify_tokens=False, gdp_capture_store=None, logits_all=False):
     global _CONTEXT
     _CONTEXT = Context(
         is_prefill=is_prefill,
@@ -63,6 +78,11 @@ def set_context(is_prefill, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=0
         prefill_token_req=prefill_token_req,
         prefill_token_pos_host=prefill_token_pos_host,
         prefill_token_req_host=prefill_token_req_host,
+        defer_linear_state=defer_linear_state,
+        gdp_input_capture=gdp_input_capture,
+        verify_tokens=verify_tokens,
+        gdp_capture_store=gdp_capture_store,
+        logits_all=logits_all,
     )
 
 def reset_context():

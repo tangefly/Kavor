@@ -13,6 +13,7 @@ from kavor.engine.mm_cache import MMCache
 from kavor.engine.sequence import Sequence
 from kavor.kernels.sampler import Sampler
 from kavor.models import AutoModelForCausalLM
+from kavor.spec_decode import SpeculativeEngine
 from kavor.utils.context import get_context, reset_context, set_context
 from kavor.utils.logger import logger
 
@@ -62,6 +63,31 @@ class ModelRunner:
                     "This model disables CUDA graphs: its forward still has host-side "
                     "synchronization. KV cache / chunked prefill are unaffected.")
         self.sampler = self.build_sampler()
+        self.spec = None
+        if getattr(config, "speculative_method", "none") != "none":
+            if self.config.disable_kv_cache:
+                raise ValueError(
+                    "speculative decoding requires a paged KV cache "
+                    "(the model disabled it)")
+            if getattr(self.model, "mtp", None) is None:
+                raise ValueError(
+                    f"speculative method {config.speculative_method!r} requires "
+                    "the checkpoint to ship MTP weights and the model to build "
+                    "an MTP head")
+            self.spec = SpeculativeEngine(self, config, self.model)
+            if self.enable_log:
+                logger.info(
+                    "Speculative decoding enabled: method=%s, drafts=%d, "
+                    "MTP depth=%d, cuda_graph=%s",
+                    config.speculative_method,
+                    self.spec.max_spec_tokens,
+                    getattr(self.model, "mtp_depth", 0),
+                    "off" if self.enforce_eager else "on")
+            self.spec_verify_graphs = None
+            self.spec_mtp_refresh_graphs = None
+            self.spec_mtp_decode_graphs = None
+            self.spec_repair_graphs = None
+            self.spec_graph_pool = None
         # Penalty state is tracked per sequence id on every rank when a request
         # asks for repetition/presence/frequency penalties. Those requests use
         # the eager path (penalties need host-side token history).
@@ -81,7 +107,10 @@ class ModelRunner:
         self.mm_assembler = MMInputAssembler(
             self.model, config, self.mm_cache, self.rank, self.world_size, self.enable_log)
         if not self.enforce_eager:
-            self.capture_cudagraph()
+            if self.spec is not None:
+                self.capture_spec_cudagraph()
+            else:
+                self.capture_cudagraph()
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)
 
@@ -111,8 +140,15 @@ class ModelRunner:
             if self.rank == 0:
                 self.shm.unlink()
         if not self.enforce_eager:
-            del self.graphs, self.graph_pool
-            del self.graph_block_tables, self.graph_widths_by_bs
+            if hasattr(self, "graphs"):
+                del self.graphs, self.graph_pool
+                del self.graph_block_tables, self.graph_widths_by_bs
+            if self.spec is not None:
+                self.spec_verify_graphs = None
+                self.spec_mtp_refresh_graphs = None
+                self.spec_mtp_decode_graphs = None
+                self.spec_repair_graphs = None
+                self.spec_graph_pool = None
         torch.cuda.synchronize()
         dist.destroy_process_group()
 
@@ -250,13 +286,24 @@ class ModelRunner:
             graph_pool = sum(
                 measure(lambda b=bs, w=w: self.profile_decode(b, w))
                 for bs, w in self.graph_combos())
-        reserve = graph_pool + max(prefill_peak, decode_peak)
+        spec_extra = 0
+        if self.spec is not None and not self.enforce_eager:
+            # Verify graphs process (draft+1) rows per sequence and keep their
+            # own captured buffers; budget conservatively alongside the
+            # ordinary decode graph pool.
+            # Width-4 verify graphs share the capture pool with normal decode
+            # graphs; one extra pool's worth covers the wider captured shapes
+            # without over-reserving KV cache capacity at long context.
+            spec_extra = graph_pool * (1 if self.spec.max_spec_tokens <= 3 else 2)
+        reserve = graph_pool + spec_extra + max(prefill_peak, decode_peak)
         if self.enable_log:
             logger.info(
                 "Reserving %.2f GiB for activations: prefill %.2f GiB, "
-                "decode %.2f GiB at bs=%d, CUDA graph pool %.2f GiB",
+                "decode %.2f GiB at bs=%d, CUDA graph pool %.2f GiB, "
+                "speculative graph %.2f GiB",
                 reserve / 2**30, prefill_peak / 2**30,
-                decode_peak / 2**30, max_bs, graph_pool / 2**30)
+                decode_peak / 2**30, max_bs, graph_pool / 2**30,
+                spec_extra / 2**30)
         return reserve
 
     def build_sampler(self) -> Sampler:
@@ -447,6 +494,9 @@ class ModelRunner:
 
     @torch.inference_mode()
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
+        if self.spec is not None and self.spec.enabled:
+            return (self._spec_run_prefill(seqs) if is_prefill
+                    else self._spec_run_decode(seqs))
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
         penalty_active = any(self._penalty_active(seq) for seq in seqs)
         full_vocab = any(self._needs_full_vocab_sampling(seq) for seq in seqs)
@@ -494,6 +544,238 @@ class ModelRunner:
                 token_ids = tokens.tolist() if self.rank == 0 else None
         reset_context()
         return token_ids
+
+    @torch.inference_mode()
+    def capture_spec_cudagraph(self):
+        """Capture verify + draft CUDA graphs for fixed-width speculative steps."""
+        W = self.spec.max_spec_tokens + 1
+        self.spec_verify_W = W
+        max_bs = self.plan_bs
+        rows_max = max_bs * W
+        text_config = self.config.text_config
+        H = text_config.hidden_size
+        G = self.cache.num_state_groups if self.cache is not None else 0
+        dev = torch.device("cuda", self.rank)
+        dtype = text_config.dtype
+
+        # Verify graph metadata buffers.
+        self.spec_verify_input_ids = torch.zeros(rows_max, dtype=torch.int64, device=dev)
+        self.spec_verify_positions = torch.zeros(rows_max, dtype=torch.int64, device=dev)
+        self.spec_verify_slots = torch.zeros(rows_max, dtype=torch.int32, device=dev)
+        self.spec_verify_context_lens = torch.ones(rows_max, dtype=torch.int32, device=dev)
+        self.spec_verify_hidden = torch.zeros(rows_max, H, dtype=dtype, device=dev)
+        self.spec_verify_cu_q = torch.tensor(
+            [i * W for i in range(max_bs + 1)], dtype=torch.int32, device=dev)
+        self.spec_verify_cu_k = torch.tensor(
+            [i * (W + 1) for i in range(max_bs + 1)], dtype=torch.int32, device=dev)
+        if self.cache is not None and self.cache.linear_padding_slots is not None:
+            self.spec_padding_slot_row = torch.tensor(
+                self.cache.linear_padding_slots, dtype=torch.int64, device=dev)
+            self.spec_verify_linear_slots = (
+                self.spec_padding_slot_row.unsqueeze(0)
+                .expand(max_bs, -1).contiguous())
+        else:
+            self.spec_padding_slot_row = None
+            self.spec_verify_linear_slots = torch.zeros(
+                max_bs, G, dtype=torch.int64, device=dev)
+
+        # MTP context-refresh buffers (bs * W rows) and recursive decode buffers.
+        self.spec_refresh_hidden_in = torch.zeros(rows_max, H, dtype=dtype, device=dev)
+        self.spec_refresh_input_ids = torch.zeros(rows_max, dtype=torch.int64, device=dev)
+        self.spec_refresh_slots = torch.zeros(rows_max, dtype=torch.int32, device=dev)
+        self.spec_refresh_context_lens = torch.ones(rows_max, dtype=torch.int32, device=dev)
+        self.spec_refresh_hidden_out = torch.zeros(rows_max, H, dtype=dtype, device=dev)
+        self.spec_decode_hidden_in = torch.zeros(max_bs, H, dtype=dtype, device=dev)
+        self.spec_decode_input_ids = torch.zeros(max_bs, dtype=torch.int64, device=dev)
+        self.spec_decode_slots = torch.zeros(max_bs, dtype=torch.int32, device=dev)
+        self.spec_decode_context_lens = torch.ones(max_bs, dtype=torch.int32, device=dev)
+        self.spec_decode_hidden_out = torch.zeros(max_bs, H, dtype=dtype, device=dev)
+
+        combos = self.graph_combos()
+        widths = sorted({width for _, width in combos})
+        self.spec_verify_bt = {
+            width: torch.zeros(rows_max, width, dtype=torch.int32, device=dev)
+            for width in widths}
+        self.spec_refresh_bt = {
+            width: torch.zeros(rows_max, width, dtype=torch.int32, device=dev)
+            for width in widths}
+        self.spec_decode_bt = {
+            width: torch.zeros(max_bs, width, dtype=torch.int32, device=dev)
+            for width in widths}
+        self.spec_verify_graphs = {}
+        self.spec_mtp_refresh_graphs = {}
+        self.spec_mtp_decode_graphs = {}
+        self.spec_graph_widths_by_bs = {bs: [] for bs in self.graph_batch_sizes()}
+        self.spec_graph_bs = self.graph_batch_sizes()
+        self.spec_graph_pool = None
+
+        combos.sort(key=lambda item: (item[1], item[0]), reverse=True)
+        pbar = tqdm(combos, total=len(combos), desc="Capturing spec CUDA graphs",
+                    dynamic_ncols=True, disable=not self.enable_log)
+
+        def verify_context(bs, width):
+            rows = bs * W
+            cu_q_host = tuple(i * W for i in range(bs + 1))
+            cu_k_host = tuple(i * (W + 1) for i in range(bs + 1))
+            set_context(
+                False, self.spec_verify_cu_q[:bs + 1], self.spec_verify_cu_k[:bs + 1],
+                W, W, self.spec_verify_slots[:rows],
+                self.spec_verify_context_lens[:rows],
+                self.spec_verify_bt[width][:rows],
+                self.spec_verify_linear_slots[:bs],
+                cu_seqlens_q_host=cu_q_host,
+                cu_seqlens_k_host=cu_k_host,
+                has_prefix=True,
+                gdn_chunk_indices=None,
+                prefill_token_pos=None, prefill_token_req=None,
+                prefill_token_pos_host=None, prefill_token_req_host=None,
+                defer_linear_state=True, gdp_input_capture=None,
+                verify_tokens=True,
+                gdp_capture_store=self.spec.capture_store,
+                logits_all=True)
+
+        def refresh_context(bs, width):
+            rows = bs * W
+            set_context(
+                False,
+                slot_mapping=self.spec_refresh_slots[:rows],
+                context_lens=self.spec_refresh_context_lens[:rows],
+                block_tables=self.spec_refresh_bt[width][:rows],
+                linear_slot_ids=None)
+
+        def decode_context(bs, width):
+            set_context(
+                False,
+                slot_mapping=self.spec_decode_slots[:bs],
+                context_lens=self.spec_decode_context_lens[:bs],
+                block_tables=self.spec_decode_bt[width][:bs],
+                linear_slot_ids=None)
+
+        for bs, width in pbar:
+            rows = bs * W
+            # Verify graph only when the GDP recurrent small-W kernel applies.
+            capture_verify = rows <= 64
+            if capture_verify:
+                verify_context(bs, width)
+                _ = self.model(self.spec_verify_input_ids[:rows],
+                               self.spec_verify_positions[:rows])
+                torch.cuda.synchronize()
+                reset_context()
+                verify_context(bs, width)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, self.spec_graph_pool):
+                    self.spec_verify_hidden[:rows].copy_(
+                        self.model(self.spec_verify_input_ids[:rows],
+                                   self.spec_verify_positions[:rows]))
+                if self.spec_graph_pool is None:
+                    self.spec_graph_pool = graph.pool()
+                self.spec_verify_graphs[(bs, width)] = graph
+                torch.cuda.synchronize()
+                reset_context()
+
+            # MTP context-refresh graph (bs*W rows).
+            refresh_context(bs, width)
+            _ = self.spec.adapter.mtp_forward(
+                self.spec_refresh_hidden_in[:rows],
+                self.spec_refresh_input_ids[:rows], 0)
+            torch.cuda.synchronize()
+            reset_context()
+            refresh_context(bs, width)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, self.spec_graph_pool):
+                self.spec_refresh_hidden_out[:rows].copy_(
+                    self.spec.adapter.mtp_forward(
+                        self.spec_refresh_hidden_in[:rows],
+                        self.spec_refresh_input_ids[:rows], 0))
+            if self.spec_graph_pool is None:
+                self.spec_graph_pool = graph.pool()
+            self.spec_mtp_refresh_graphs[(bs, width)] = graph
+            torch.cuda.synchronize()
+            reset_context()
+
+            # Recursive MTP single-token draft graph (bs rows).
+            decode_context(bs, width)
+            _ = self.spec.adapter.mtp_forward(
+                self.spec_decode_hidden_in[:bs],
+                self.spec_decode_input_ids[:bs], 0)
+            torch.cuda.synchronize()
+            reset_context()
+            decode_context(bs, width)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, self.spec_graph_pool):
+                self.spec_decode_hidden_out[:bs].copy_(
+                    self.spec.adapter.mtp_forward(
+                        self.spec_decode_hidden_in[:bs],
+                        self.spec_decode_input_ids[:bs], 0))
+            if self.spec_graph_pool is None:
+                self.spec_graph_pool = graph.pool()
+            self.spec_mtp_decode_graphs[(bs, width)] = graph
+            torch.cuda.synchronize()
+            reset_context()
+            self.spec_graph_widths_by_bs[bs].append(width)
+        for vals in self.spec_graph_widths_by_bs.values():
+            vals.sort()
+        # Repair graphs (independent of block-table width): state kernels read
+        # the captured projection buffers and per-batch acceptance metadata.
+        self.spec_repair_graphs = {}
+        if self.spec.capture_store is not None:
+            self.spec_repair_counts = torch.zeros(max_bs, dtype=torch.int32, device=dev)
+            if self.spec_padding_slot_row is not None:
+                self.spec_repair_slots = (
+                    self.spec_padding_slot_row.unsqueeze(0)
+                    .expand(max_bs, -1).contiguous())
+            else:
+                self.spec_repair_slots = torch.zeros(
+                    max_bs, G, dtype=torch.int64, device=dev)
+            for bs_rep in sorted({bs for bs, _ in combos}):
+                self.spec_repair_counts.zero_()
+                if self.spec_padding_slot_row is not None:
+                    self.spec_repair_slots[:bs_rep].copy_(
+                        self.spec_padding_slot_row)
+                self.spec.adapter.repair_verify_state(
+                    self.spec.capture_store,
+                    self.spec_repair_counts[:bs_rep],
+                    self.spec_repair_slots[:bs_rep], W)
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, self.spec_graph_pool):
+                    self.spec.adapter.repair_verify_state(
+                        self.spec.capture_store,
+                        self.spec_repair_counts[:bs_rep],
+                        self.spec_repair_slots[:bs_rep], W)
+                if self.spec_graph_pool is None:
+                    self.spec_graph_pool = graph.pool()
+                self.spec_repair_graphs[bs_rep] = graph
+                torch.cuda.synchronize()
+            # Warm the W=1 specialization (Triton specializes integer arg 1).
+            self.spec_repair_counts.zero_()
+            self.spec.adapter.repair_verify_state(
+                self.spec.capture_store, self.spec_repair_counts[:1],
+                self.spec_repair_slots[:1], 1)
+            torch.cuda.synchronize()
+        if self.enable_log:
+            logger.info(
+                "Captured %d verify, %d MTP refresh, %d MTP decode, "
+                "%d repair CUDA graphs",
+                len(self.spec_verify_graphs),
+                len(self.spec_mtp_refresh_graphs),
+                len(self.spec_mtp_decode_graphs),
+                len(self.spec_repair_graphs))
+
+    def _select_spec_graph(self, graphs, bs, needed_blocks):
+        if not graphs:
+            return None
+        bs_key = next((x for x in self.spec_graph_bs if x >= bs), None)
+        if bs_key is None:
+            return None
+        widths = self.spec_graph_widths_by_bs.get(bs_key, [])
+        width = next((w for w in widths if w >= needed_blocks), None)
+        if width is None:
+            return None
+        graph = graphs.get((bs_key, width))
+        if graph is None:
+            return None
+        return graph, bs_key, width
 
     @torch.inference_mode()
     def capture_cudagraph(self):
@@ -686,6 +968,8 @@ class ModelRunner:
         self.cache.plan()
         self.plan_bs = min(self.config.max_num_seqs, 512, self.cache.max_concurrent())
         self.plan_blocks = self.cache.num_blocks
+        if self.spec is not None:
+            self.spec.setup_capture(self.plan_bs)
 
         # 2) Temporary pool just big enough for the prefill profiling pass, since
         #    prefill slot_mapping must land inside the pool. The probe forwards also
@@ -852,3 +1136,512 @@ class ModelRunner:
         if seq.is_multimodal:
             return self.model.mm_position_ids(seq)[:, start:end] 
         return torch.arange(start, end).unsqueeze(0).expand(3, -1)
+
+    # ------------------------------------------------------------------
+    # Speculative decoding helpers
+    # ------------------------------------------------------------------
+
+    def release_spec_states(self, seq_ids: list[int]) -> None:
+        if self.spec is not None:
+            self.spec.release(seq_ids)
+
+    @staticmethod
+    def _slots_for_positions(seq: Sequence, positions: list[int],
+                             block_size: int) -> list[int]:
+        slots = []
+        for pos in positions:
+            blk_idx = pos // block_size
+            assert blk_idx < len(seq.block_table), (
+                f"seq {seq.seq_id}: position {pos} needs KV block {blk_idx}, "
+                f"but block_table has {len(seq.block_table)} blocks")
+            slots.append(seq.block_table[blk_idx] * block_size + pos % block_size)
+        return slots
+
+    @torch.inference_mode()
+    def _spec_mtp_prefill_windows(self, seqs, hidden_rows_list,
+                                  input_ids_list, start_positions,
+                                  layer_idx: int = 0):
+        """Run the draft head over packed variable-length context windows."""
+        assert len(seqs) == len(hidden_rows_list) == len(input_ids_list)
+        assert len(seqs) == len(start_positions)
+        hidden_parts = []
+        input_parts = []
+        positions = []
+        req_ids = []
+        slot_mapping = []
+        cu_q = [0]
+        cu_k = [0]
+        lengths = []
+        max_q = 0
+        max_k = 0
+        for r, (seq, hidden, input_ids, start) in enumerate(
+                zip(seqs, hidden_rows_list, input_ids_list, start_positions)):
+            length = int(hidden.shape[0])
+            assert length > 0 and input_ids.numel() == length
+            lengths.append(length)
+            hidden_parts.append(hidden.to(torch.bfloat16))
+            input_parts.append(input_ids.to(torch.int64).to(hidden.device))
+            pos = list(range(int(start), int(start) + length))
+            positions.extend(pos)
+            req_ids.extend([r] * length)
+            slot_mapping.extend(
+                self._slots_for_positions(seq, pos, self.block_size))
+            cu_q.append(cu_q[-1] + length)
+            cu_k.append(cu_k[-1] + int(start) + length)
+            max_q = max(max_q, length)
+            max_k = max(max_k, int(start) + length)
+        dev = hidden_parts[0].device
+        hidden_cat = torch.cat(hidden_parts, dim=0).contiguous()
+        input_cat = torch.cat(input_parts, dim=0).contiguous()
+        pos_t = torch.tensor(positions, dtype=torch.int64, pin_memory=True).to(
+            dev, non_blocking=True)
+        req_t = torch.tensor(req_ids, dtype=torch.int32, pin_memory=True).to(
+            dev, non_blocking=True)
+        cu_q_t = torch.tensor(cu_q, dtype=torch.int32, pin_memory=True).to(
+            dev, non_blocking=True)
+        cu_k_t = torch.tensor(cu_k, dtype=torch.int32, pin_memory=True).to(
+            dev, non_blocking=True)
+        slots_t = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).to(
+            dev, non_blocking=True)
+        block_tables = self.prepare_block_tables(seqs)
+        set_context(
+            True, cu_q_t, cu_k_t, max_q, max_k, slots_t, None,
+            block_tables, None,
+            cu_seqlens_q_host=tuple(cu_q),
+            cu_seqlens_k_host=tuple(cu_k),
+            has_prefix=any(int(s) > 0 for s in start_positions),
+            gdn_chunk_indices=None,
+            prefill_token_pos=pos_t,
+            prefill_token_req=req_t,
+            prefill_token_pos_host=tuple(positions),
+            prefill_token_req_host=tuple(req_ids),
+            defer_linear_state=False,
+            gdp_input_capture=None,
+            logits_all=False)
+        try:
+            out = self.spec.adapter.mtp_forward(
+                hidden_cat, input_cat, layer_idx)
+            return list(out.split(lengths, dim=0))
+        finally:
+            reset_context()
+
+    @torch.inference_mode()
+    def _spec_mtp_refresh(self, seqs, hidden_list, input_list, starts,
+                          sequence_width: int, layer_idx: int = 0):
+        """Refresh MTP KV for accepted context windows using decode rows.
+
+        Each sequence contributes ``sequence_width`` decode-style rows (the
+        accepted prefix padded with dummy rows); every real row has its own
+        ``context_lens`` so real causal attention ignores padded rows.
+        """
+        bs = len(seqs)
+        W = int(sequence_width)
+        rows = bs * W
+        dev = hidden_list[0].device
+        H = hidden_list[0].shape[1]
+        last_indices = []
+        slots_cpu = [-1] * rows
+        lens_cpu = [0] * rows
+        for i, seq in enumerate(seqs):
+            L = int(hidden_list[i].shape[0])
+            assert 1 <= L <= W, (L, W)
+            base = i * W
+            start = int(starts[i])
+            slots_cpu[base:base + L] = self._slots_for_positions(
+                seq, list(range(start, start + L)), self.block_size)
+            lens_cpu[base:base + L] = [start + t + 1 for t in range(L)]
+            last_indices.append(base + L - 1)
+        last_t = torch.tensor(
+            last_indices, dtype=torch.int64, pin_memory=True).to(
+            dev, non_blocking=True)
+
+        needed_blocks = max(len(seq.block_table) for seq in seqs)
+        info = self._select_spec_graph(
+            self.spec_mtp_refresh_graphs, bs, needed_blocks)
+        if info is not None and layer_idx == 0:
+            graph, bs_key, width = info
+            rows_key = bs_key * W
+            hi = self.spec_refresh_hidden_in[:rows_key]
+            ii = self.spec_refresh_input_ids[:rows_key]
+            sl = self.spec_refresh_slots[:rows_key]
+            ln = self.spec_refresh_context_lens[:rows_key]
+            bt = self.spec_refresh_bt[width][:rows_key]
+            hi.zero_()
+            ii.zero_()
+            sl.fill_(-1)
+            ln.zero_()
+            bt.fill_(-1)
+            for i, seq in enumerate(seqs):
+                L = int(hidden_list[i].shape[0])
+                base = i * W
+                hi[base:base + L].copy_(hidden_list[i].to(torch.bfloat16))
+                ii[base:base + L].copy_(input_list[i].to(torch.int64))
+            sl[:rows].copy_(torch.tensor(
+                slots_cpu, dtype=torch.int32, pin_memory=True).to(
+                dev, non_blocking=True))
+            ln[:rows].copy_(torch.tensor(
+                lens_cpu, dtype=torch.int32, pin_memory=True).to(
+                dev, non_blocking=True))
+            bt_cpu = [[-1] * width for _ in range(rows_key)]
+            for i, seq in enumerate(seqs):
+                row = seq.block_table + [-1] * (width - len(seq.block_table))
+                base = i * W
+                for t in range(W):
+                    bt_cpu[base + t] = row
+            bt.copy_(torch.tensor(
+                bt_cpu, dtype=torch.int32, pin_memory=True).to(
+                dev, non_blocking=True))
+            graph.replay()
+            return self.spec_refresh_hidden_out[:rows].index_select(0, last_t)
+
+        # Eager fallback (variable/full-width or non-graph mode).
+        hidden = torch.zeros((rows, H), dtype=torch.bfloat16, device=dev)
+        input_ids = torch.zeros(rows, dtype=torch.int64, device=dev)
+        slots = torch.tensor(slots_cpu, dtype=torch.int32, pin_memory=True).to(
+            dev, non_blocking=True)
+        lens = torch.tensor(lens_cpu, dtype=torch.int32, pin_memory=True).to(
+            dev, non_blocking=True)
+        for i, seq in enumerate(seqs):
+            L = int(hidden_list[i].shape[0])
+            base = i * W
+            hidden[base:base + L] = hidden_list[i].to(torch.bfloat16)
+            input_ids[base:base + L] = input_list[i].to(torch.int64)
+        bt_rows = []
+        for seq in seqs:
+            bt_rows.extend([seq.block_table] * W)
+        max_len = max(len(row) for row in bt_rows)
+        bt_cpu = [row + [-1] * (max_len - len(row)) for row in bt_rows]
+        block_tables = torch.tensor(
+            bt_cpu, dtype=torch.int32, pin_memory=True).to(
+            dev, non_blocking=True)
+        set_context(False, slot_mapping=slots, context_lens=lens,
+                    block_tables=block_tables, linear_slot_ids=None)
+        try:
+            out = self.spec.adapter.mtp_forward(hidden, input_ids, layer_idx)
+            return out.index_select(0, last_t)
+        finally:
+            reset_context()
+
+    @torch.inference_mode()
+    def _spec_mtp_decode_step(self, seqs, hidden, input_ids, positions,
+                              context_lens, layer_idx: int = 0):
+        """One draft step per sequence (recursive MTP drafting)."""
+        bs = len(seqs)
+        slots = []
+        for seq, pos in zip(seqs, positions):
+            slots.extend(self._slots_for_positions(
+                seq, [int(pos)], self.block_size))
+        dev = hidden.device
+        needed_blocks = max(len(seq.block_table) for seq in seqs)
+        info = self._select_spec_graph(
+            self.spec_mtp_decode_graphs, bs, needed_blocks)
+        if info is not None and layer_idx == 0:
+            graph, bs_key, width = info
+            hi = self.spec_decode_hidden_in[:bs_key]
+            ii = self.spec_decode_input_ids[:bs_key]
+            sl = self.spec_decode_slots[:bs_key]
+            ln = self.spec_decode_context_lens[:bs_key]
+            bt = self.spec_decode_bt[width][:bs_key]
+            hi.zero_()
+            ii.zero_()
+            sl.fill_(-1)
+            ln.zero_()
+            bt.fill_(-1)
+            hi[:bs].copy_(hidden.to(torch.bfloat16).contiguous())
+            ii[:bs].copy_(input_ids.to(dev).to(torch.int64).contiguous())
+            sl[:bs].copy_(torch.tensor(
+                slots, dtype=torch.int32, pin_memory=True).to(
+                dev, non_blocking=True))
+            ln[:bs].copy_(torch.tensor(
+                context_lens, dtype=torch.int32, pin_memory=True).to(
+                dev, non_blocking=True))
+            bt_cpu = [[-1] * width for _ in range(bs_key)]
+            for i, seq in enumerate(seqs):
+                bt_cpu[i] = seq.block_table + [-1] * (
+                    width - len(seq.block_table))
+            bt.copy_(torch.tensor(
+                bt_cpu, dtype=torch.int32, pin_memory=True).to(
+                dev, non_blocking=True))
+            graph.replay()
+            return self.spec_decode_hidden_out[:bs]
+        slots_t = torch.tensor(slots, dtype=torch.int32, pin_memory=True).to(
+            dev, non_blocking=True)
+        lens_t = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).to(
+            dev, non_blocking=True)
+        block_tables = self.prepare_block_tables(seqs)
+        set_context(False, slot_mapping=slots_t, context_lens=lens_t,
+                    block_tables=block_tables, linear_slot_ids=None)
+        try:
+            return self.spec.adapter.mtp_forward(
+                hidden.contiguous(),
+                input_ids.to(dev, non_blocking=True).contiguous(),
+                layer_idx)
+        finally:
+            reset_context()
+
+    @torch.inference_mode()
+    def _spec_run_prefill(self, seqs: list[Sequence]):
+        input_ids, positions = self.prepare_prefill(seqs)
+        penalty_active = any(self._penalty_active(seq) for seq in seqs)
+        full_vocab = any(self._needs_full_vocab_sampling(seq) for seq in seqs)
+        if penalty_active:
+            self._refresh_penalty_state(seqs, True)
+        try:
+            mm_kwargs = self.mm_assembler.prepare(seqs)
+            sample_tensors = self.prepare_sample(seqs)
+            hidden = self.model(input_ids, positions, **mm_kwargs)
+            logits = self.model.compute_logits(hidden)
+            if self.cache is not None:
+                self.cache.record_linear_states(seqs)
+            if penalty_active:
+                self._apply_penalties(logits, seqs)
+            tokens = self.sampler(
+                logits,
+                sample_tensors["temperatures"],
+                sample_tensors["top_ps"],
+                sample_tensors["top_ks"],
+                sample_tensors["min_ps"],
+                full_vocab=full_vocab,
+            )
+            if penalty_active:
+                tokens_list = tokens.tolist()
+                self._update_penalty_state(seqs, tokens_list, True)
+
+            # Populate the draft KV cache for prompt rows whose following
+            # token is already known; the last prompt token's row is deferred
+            # until the first token is sampled and becomes part of MTP state.
+            mtp_seqs = []
+            mtp_hidden = []
+            mtp_inputs = []
+            mtp_starts = []
+            finishing = []
+            offset = 0
+            for i, seq in enumerate(seqs):
+                start = seq.num_cached_tokens
+                qlen = seq.num_scheduled_tokens
+                end = start + qlen
+                offset += 0
+                prompt_end = seq.num_tokens
+                finishing_prompt = end == prompt_end
+                count = qlen - 1 if finishing_prompt else qlen
+                if count > 0:
+                    h_rows = hidden[offset:offset + count]
+                    next_ids = [
+                        seq.token_ids[pos + 1]
+                        for pos in range(start, start + count)]
+                    mtp_seqs.append(seq)
+                    mtp_hidden.append(h_rows)
+                    mtp_inputs.append(torch.tensor(
+                        next_ids, dtype=torch.int64, device=h_rows.device))
+                    mtp_starts.append(start)
+                if finishing_prompt:
+                    last_row = offset + qlen - 1
+                    finishing.append(
+                        (i, seq, last_row, start + qlen - 1))
+                offset += qlen
+            if mtp_seqs:
+                self.spec.update_prefill_windows(
+                    mtp_seqs, mtp_hidden, mtp_inputs, mtp_starts, 0)
+            for i, seq, last_row, pos in finishing:
+                self.spec.set_state(
+                    seq.seq_id,
+                    hidden[last_row:last_row + 1].clone(),
+                    tokens[i].reshape(1).to(torch.int64).clone(),
+                    pos)
+        finally:
+            self.mm_assembler.release_pins()
+        token_ids = tokens.tolist() if self.rank == 0 else None
+        reset_context()
+        return token_ids
+
+    @torch.inference_mode()
+    def _spec_verify_forward(self, seqs, W, input_ids, positions, slot_mapping,
+                             context_lens, cu_q, cu_k, linear_slots,
+                             block_tables_expanded, dev):
+        bs = len(seqs)
+        rows = bs * W
+        needed_blocks = block_tables_expanded.shape[1]
+        info = self._select_spec_graph(
+            self.spec_verify_graphs, bs, needed_blocks)
+        if info is not None and W == self.spec_verify_W:
+            graph, bs_key, width = info
+            rows_key = bs_key * W
+            inp = self.spec_verify_input_ids[:rows_key]
+            pos = self.spec_verify_positions[:rows_key]
+            sl = self.spec_verify_slots[:rows_key]
+            ln = self.spec_verify_context_lens[:rows_key]
+            bt = self.spec_verify_bt[width][:rows_key]
+            inp.zero_()
+            pos.zero_()
+            sl.fill_(-1)
+            ln.zero_()
+            bt.fill_(-1)
+            inp[:rows].copy_(torch.tensor(
+                input_ids, dtype=torch.int64, pin_memory=True).to(
+                dev, non_blocking=True))
+            pos[:rows].copy_(torch.tensor(
+                positions, dtype=torch.int64, pin_memory=True).to(
+                dev, non_blocking=True))
+            sl[:rows].copy_(torch.tensor(
+                slot_mapping, dtype=torch.int32, pin_memory=True).to(
+                dev, non_blocking=True))
+            ln[:rows].copy_(torch.tensor(
+                context_lens, dtype=torch.int32, pin_memory=True).to(
+                dev, non_blocking=True))
+            bt[:rows, :needed_blocks].copy_(block_tables_expanded)
+            if linear_slots is not None:
+                self.spec_verify_linear_slots[:bs].copy_(linear_slots)
+                if bs_key > bs:
+                    if self.spec_padding_slot_row is not None:
+                        self.spec_verify_linear_slots[bs:bs_key].copy_(
+                            self.spec_padding_slot_row)
+                    else:
+                        self.spec_verify_linear_slots[bs:bs_key].zero_()
+            cu_k_full = list(cu_k)
+            while len(cu_k_full) < bs_key + 1:
+                cu_k_full.append(cu_k_full[-1] + W)
+            self.spec_verify_cu_k[:bs_key + 1].copy_(torch.tensor(
+                cu_k_full, dtype=torch.int32, pin_memory=True).to(
+                dev, non_blocking=True))
+            graph.replay()
+            return self.spec_verify_hidden[:rows]
+
+        input_ids_t = torch.tensor(
+            input_ids, dtype=torch.int64, pin_memory=True).to(
+            dev, non_blocking=True)
+        positions_t = torch.tensor(
+            positions, dtype=torch.int64, pin_memory=True).to(
+            dev, non_blocking=True)
+        slots_t = torch.tensor(
+            slot_mapping, dtype=torch.int32, pin_memory=True).to(
+            dev, non_blocking=True)
+        context_lens_t = torch.tensor(
+            context_lens, dtype=torch.int32, pin_memory=True).to(
+            dev, non_blocking=True)
+        cu_q_t = torch.tensor(
+            cu_q, dtype=torch.int32, pin_memory=True).to(
+            dev, non_blocking=True)
+        cu_k_t = torch.tensor(
+            cu_k, dtype=torch.int32, pin_memory=True).to(
+            dev, non_blocking=True)
+        set_context(
+            False, cu_q_t, cu_k_t, W, W, slots_t, context_lens_t,
+            block_tables_expanded, linear_slots,
+            cu_seqlens_q_host=tuple(cu_q),
+            cu_seqlens_k_host=tuple(cu_k),
+            has_prefix=True,
+            gdn_chunk_indices=None,
+            prefill_token_pos=None,
+            prefill_token_req=None,
+            prefill_token_pos_host=None,
+            prefill_token_req_host=None,
+            defer_linear_state=True,
+            gdp_input_capture=None,
+            verify_tokens=True,
+            gdp_capture_store=self.spec.capture_store,
+            logits_all=True)
+        try:
+            return self.model(input_ids_t, positions_t)
+        finally:
+            reset_context()
+
+    @torch.inference_mode()
+    def _spec_run_decode(self, seqs: list[Sequence]):
+        if self.cache is not None:
+            # Frozen chunk/prefix state is copied into the sequence's own
+            # blocks before any speculative work touches it.
+            self.cache.copy_linear_states(seqs)
+            self.cache.check_linear_states(seqs)
+        old_cached = [seq.num_cached_tokens for seq in seqs]
+        drafts, draft_logits = self.spec.propose(seqs)
+
+        try:
+            # Uniform suffix width across the batch (the scheduler clamps it);
+            # one decode-style row per verified token lets attention/MoE use
+            # the fast decode kernels and makes the forward graph-capturable.
+            seq_widths = [len(dr) + 1 for dr in drafts]
+            assert seq_widths and all(w == seq_widths[0] for w in seq_widths), (
+                f"speculative verify requires uniform suffix width, got {seq_widths}")
+            W = seq_widths[0]
+            bs = len(seqs)
+            input_ids = []
+            positions = []
+            slot_mapping = []
+            context_lens = []
+            cu_q = [0]
+            cu_k = [0]
+            for i, seq in enumerate(seqs):
+                old = old_cached[i]
+                toks = [int(seq.last_token)] + [int(t) for t in drafts[i]]
+                pos = list(range(old, old + W))
+                input_ids.extend(toks)
+                positions.extend(pos)
+                context_lens.extend(old + t + 1 for t in range(W))
+                slot_mapping.extend(
+                    self._slots_for_positions(seq, pos, self.block_size))
+                cu_q.append(cu_q[-1] + W)
+                cu_k.append(cu_k[-1] + old + W)
+            dev = torch.device("cuda", self.rank)
+            block_tables = self.prepare_block_tables(seqs)
+            block_tables = block_tables.repeat_interleave(W, dim=0).contiguous()
+            linear_slots = (None if self.cache is None
+                            else self.cache.prepare_linear_slot_ids(seqs))
+            hidden = self._spec_verify_forward(
+                seqs, W, input_ids, positions, slot_mapping, context_lens,
+                cu_q, cu_k, linear_slots, block_tables, dev)
+            logits_all_fn = getattr(self.model, "compute_logits_all", None)
+            target_logits = (logits_all_fn(hidden) if logits_all_fn is not None
+                             else self.model.compute_logits(hidden))
+            result = self.spec.verify(
+                seqs, drafts, draft_logits, target_logits, old_cached)
+            reset_context()
+
+            # Restore both GDP state regions to the accepted prefix using the
+            # projections captured during verify.
+            if self.spec.capture_store is not None:
+                repair_graph = None
+                bs_key = None
+                if (self.spec_repair_graphs and W == self.spec_verify_W):
+                    bs_key = next(
+                        (x for x in self.spec_graph_bs if x >= bs), None)
+                    repair_graph = (
+                        self.spec_repair_graphs.get(bs_key)
+                        if bs_key is not None else None)
+                if repair_graph is not None:
+                    self.spec_repair_counts[:bs_key].zero_()
+                    self.spec_repair_counts[:bs].copy_(torch.tensor(
+                        result.accept_lengths, dtype=torch.int32,
+                        device=dev))
+                    if linear_slots is not None:
+                        self.spec_repair_slots[:bs].copy_(linear_slots)
+                        if bs_key > bs:
+                            if self.spec_padding_slot_row is not None:
+                                self.spec_repair_slots[bs:bs_key].copy_(
+                                    self.spec_padding_slot_row)
+                            else:
+                                self.spec_repair_slots[bs:bs_key].zero_()
+                    repair_graph.replay()
+                else:
+                    accept_counts = torch.tensor(
+                        result.accept_lengths, dtype=torch.int32,
+                        device=dev)
+                    self.spec.adapter.repair_verify_state(
+                        self.spec.capture_store, accept_counts, linear_slots, W)
+            elif getattr(self.model, "repair_linear_state_verify", None) is None:
+                # Future models without captured-state hooks still commit
+                # through the adapter (no-op by default).
+                pass
+
+            if (self.cache is not None
+                    and self.cache.linear_padding_slots is not None):
+                for seq, old, n in zip(
+                        seqs, old_cached, result.accept_lengths):
+                    if seq.state_block_ids:
+                        for block_id in seq.state_block_ids:
+                            self.cache.linear_state_len[block_id] = old + n
+            self.spec.commit_states(
+                seqs, old_cached, result.new_tokens, result.accept_lengths,
+                result.row_indices, hidden)
+            return result.new_tokens if self.rank == 0 else None
+        finally:
+            reset_context()

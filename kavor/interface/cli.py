@@ -28,6 +28,11 @@ def add_server_args(parser: argparse.ArgumentParser):
         help="mm embedding 缓存池大小(GiB),在 KV 池之前预留;0 表示不占显存")
     parser.add_argument("--enforce-eager", action="store_true")
     parser.add_argument(
+        "--speculative-config", type=json.loads, default=None,
+        help='推测解码配置(JSON),例如 \'{"method": "mtp", "num_speculative_tokens": 3}\'。'
+             'method="mtp" 时使用 checkpoint 自带的 MTP 权重;'
+             '省略 num_speculative_tokens 时使用模型默认深度')
+    parser.add_argument(
         "--ngram-disk-offload", action="store_true",
         help="Qwen4 的 n-gram 大词表不常驻内存,查表时直接从模型目录的 safetensors "
              "分片按行读取(走 SSD/page cache)。适合内存较小的机器;需要 safetensors "

@@ -1,0 +1,55 @@
+"""GPU tests for speculative rejection-sampling helpers."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="需要 CUDA")
+
+
+def test_residual_sampling_distribution():
+    from kavor.spec_decode.sampler import sample_residual_rows
+
+    p = torch.tensor([0.55, 0.15, 0.10, 0.05, 0.05, 0.04, 0.03, 0.03],
+                     device="cuda", dtype=torch.float32)
+    q = torch.tensor([0.05, 0.30, 0.20, 0.20, 0.10, 0.05, 0.05, 0.05],
+                     device="cuda", dtype=torch.float32)
+    residual = torch.clamp(p - q, min=0)
+    residual = residual / residual.sum()
+    sampler = SimpleNamespace(vocab_start=0)
+    gen = torch.Generator(device="cuda")
+    gen.manual_seed(1234)
+    n = 4000
+    counts = torch.zeros(8, dtype=torch.float64, device="cuda")
+    for _ in range(n):
+        tok = sample_residual_rows(
+            sampler, p.unsqueeze(0), q.unsqueeze(0), [7], gen)[0]
+        counts[tok] += 1
+    empirical = counts / n
+    assert (empirical - residual).abs().max().item() < 0.04
+    # Tokens with zero residual mass must never be sampled.
+    assert empirical[2:].sum().item() < 0.02
+
+
+def test_filtered_probabilities_matches_reference():
+    from kavor.kernels.sampler import Sampler
+    from kavor.spec_decode.sampler import filtered_probabilities
+
+    torch.manual_seed(0)
+    vocab = 128
+    logits = torch.randn(2, vocab, device="cuda", dtype=torch.float32) * 2
+    temps = torch.tensor([1.0, 0.7], device="cuda")
+    top_ps = torch.tensor([0.9, 1.0], device="cuda")
+    top_ks = torch.tensor([0, 32], device="cuda", dtype=torch.long)
+    min_ps = torch.tensor([0.0, 0.01], device="cuda")
+    samp = Sampler(tp_size=1, vocab_start=0, total_vocab_size=vocab)
+    probs, cutoff = filtered_probabilities(
+        samp, logits, temps, top_ps, top_ks, min_ps)
+    # Reference: mask by the same cutoff, then softmax with temperature.
+    ref = logits.float() / temps[:, None]
+    ref = ref.masked_fill(logits < cutoff.to(logits.dtype)[:, None],
+                          float("-inf"))
+    ref = torch.softmax(ref, dim=-1)
+    torch.testing.assert_close(probs, ref, rtol=1e-5, atol=1e-6)

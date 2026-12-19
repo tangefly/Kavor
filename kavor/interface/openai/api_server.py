@@ -440,6 +440,7 @@ def run(args: argparse.Namespace):
         trust_remote_code=args.trust_remote_code,
         snapshot_decode_states=getattr(args, "snapshot_decode_states", False),
         ngram_disk_offload=getattr(args, "ngram_disk_offload", False),
+        speculative_config=getattr(args, "speculative_config", None),
     )
     app = build_app(args, engine)
     uvicorn.run(app, host=args.host, port=args.port)

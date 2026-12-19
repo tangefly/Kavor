@@ -232,6 +232,16 @@ class BlockManager:
         if len(seq) % self.block_size == 1:
             seq.block_table.append(self.allocate_block())
 
+    def decode_new_blocks(self, seq: Sequence, spec_tokens: int) -> int:
+        """Blocks to reserve so positions through ``len(seq) - 1 + spec_tokens`` fit."""
+        needed_positions = seq.num_tokens + spec_tokens
+        required = (needed_positions + self.block_size - 1) // self.block_size
+        return max(0, required - len(seq.block_table))
+
+    def allocate_decode_blocks(self, seq: Sequence, count: int) -> None:
+        for _ in range(count):
+            seq.block_table.append(self.allocate_block())
+
     def hash_blocks(self, seq: Sequence):
         if not self.enable_prefix_cache:
             return

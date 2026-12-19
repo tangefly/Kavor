@@ -37,6 +37,7 @@ computes logits in fp32 (`unemb_logits_in_fp32`).
 import math
 import os
 import re
+from copy import copy
 from glob import glob
 
 import torch
@@ -49,6 +50,7 @@ from tqdm.auto import tqdm
 
 from kavor.kernels.attention.causal_conv1d import (
     causal_conv1d_update_inplace,
+    conv_state_repair,
     varlen_causal_conv1d,
     varlen_conv_state_update,
 )
@@ -68,6 +70,8 @@ from kavor.kernels.attention.gdp import (
     gdp_decode,
     gdp_decode_fused,
     gdp_prefill,
+    gdp_prefill_recurrent,
+    gdp_state_replay,
 )
 from kavor.kernels.attention.sparse_mqa import (
     dense_cache_row_offsets,
@@ -203,6 +207,11 @@ def adapt_params_json(params: dict, model_dir: str = "") -> dict:
     decay = gdp.get("decay") or {}
     if decay.get("activation", "softplus") != "softplus":
         raise NotImplementedError("only softplus GDP decay is supported")
+    mtp = params.get("mtp") or {}
+    if mtp and int(mtp.get("n_layers", 1)) != 1:
+        raise NotImplementedError("NemoChonk MTP currently supports one physical layer")
+    if mtp and mtp.get("dspark"):
+        raise NotImplementedError("NemoChonk DSpark draft heads are not supported")
 
     adapted = {
         "model_type": "nemochonk",
@@ -264,6 +273,12 @@ def adapt_params_json(params: dict, model_dir: str = "") -> dict:
             dsa.get("fp8_indexer_q_amax_floor") or 0.0),
         "index_topk_pattern": index_topk_pattern,
         "head_dtype": "float32" if params.get("unemb_logits_in_fp32") else None,
+        # MTP draft head metadata. ``mtp_depth`` is the trained recursion depth
+        # (default speculative token count); the checkpoint stores one physical
+        # shortcut-MoE block reused for every step.
+        "mtp_depth": int(mtp.get("depth", 0)) or None,
+        "mtp_num_layers": int(mtp.get("n_layers", 0)) or None,
+        "mtp_config": mtp or None,
         # Trunk quantization: only the linears that ship `qscale_weight` in the
         # checkpoint are MXFP8 (1x32 UE8M0); the rest stay BF16.
         "quantization_config": {
@@ -581,6 +596,12 @@ class NemoChonkGDPAttention(nn.Module):
         return qh, kh, vh, gate
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        context = get_context()
+        if context.gdp_input_capture is not None:
+            # Verification replays only the accepted prefix after sampling;
+            # the per-layer mixer input is causal, so keeping these tensors
+            # lets the state repair skip the rest of the target network.
+            context.gdp_input_capture.append(hidden_states)
         T = hidden_states.shape[0]
         fused = getattr(self, "_fused_qkvg", None)
         if fused is not None:
@@ -609,9 +630,9 @@ class NemoChonkGDPAttention(nn.Module):
             beta_logits = self.w_beta(hidden_states).view(
                 T, self.local_heads, self.num_householder)           # [T, H, n]
 
-        context = get_context()
+        prefill_path = context.is_prefill or context.verify_tokens
         slots = self._linear_slots()
-        if context.is_prefill:
+        if prefill_path:
             conv_out = self._prefill_conv(mixed, context, slots)
         else:
             conv_out = causal_conv1d_update_inplace(
@@ -625,10 +646,13 @@ class NemoChonkGDPAttention(nn.Module):
         vh = v_part.view(T, self.local_heads, self.num_householder, self.head_v_dim)
         gate_c = gate
         scale = self.head_k_dim ** -0.5
-        if context.is_prefill:
+        if prefill_path:
             g = compute_log_decay(self.A_log, decay_in, self.dt_bias,
                                   self.decay_lower_bound)
             beta = torch.sigmoid(beta_logits.float())
+            store = context.gdp_capture_store
+            if store is not None:
+                store.capture(self._gdp_layer_index, mixed, conv_out, g, beta)
             out, final_state = self._prefill_core(qh, kh, vh, g, beta, context, slots, scale)
         else:
             out = gdp_decode_fused(
@@ -660,7 +684,7 @@ class NemoChonkGDPAttention(nn.Module):
         conv_out = varlen_causal_conv1d(
             mixed, cu_q, conv_states, self.conv_weight, None, "silu",
             max_len=max_len, round_before_act=False)
-        if slots is not None:
+        if slots is not None and not context.defer_linear_state:
             varlen_conv_state_update(mixed, cu_q, conv_states, slots, self.conv_pool)
         return conv_out
 
@@ -668,6 +692,19 @@ class NemoChonkGDPAttention(nn.Module):
         cu_q = context.cu_seqlens_q
         cu_k = context.cu_seqlens_k
         num_seqs = cu_q.numel() - 1
+        # FLA's chunk kernel has a sizeable fixed cost for the tiny suffixes
+        # used by speculative verification (and tiny prompts); the recurrent
+        # row kernel is much faster there and supports deferring the state write.
+        max_q = int(context.max_seqlen_q)
+        if max_q <= 0 and qh.shape[0] <= 64:
+            max_q = int((cu_q[1:] - cu_q[:-1]).max().item())
+        if slots is not None and qh.shape[0] <= 64 and max_q <= 16:
+            out = gdp_prefill_recurrent(
+                qh, kh, vh, g, beta, self.recurrent_pool, slots,
+                cu_q, cu_k, scale,
+                write_state=not context.defer_linear_state,
+                store_out=True)
+            return out, None
         has_prefix = (
             context.has_prefix if context.cu_seqlens_q_host is not None else
             bool(((cu_k[1:] - cu_k[:-1]) > (cu_q[1:] - cu_q[:-1])).any().item()))
@@ -689,9 +726,58 @@ class NemoChonkGDPAttention(nn.Module):
         out, final_state = gdp_prefill(
             qh, kh, vh, g, beta, initial_state, cu_q, scale,
             self.num_householder, cu_seqlens_cpu=cu_cpu)
-        if slots is not None:
+        if slots is not None and not context.defer_linear_state:
             self.recurrent_pool[slots] = final_state.to(torch.float32)
         return out, final_state
+
+    def repair_state(self, hidden_states: torch.Tensor) -> None:
+        """Replay the accepted verification prefix into the linear state pool.
+
+        The verify forward ran with ``defer_linear_state`` so the pool still
+        holds the state before this step. This recomputes only the projections
+        needed by the state recurrence (skipping the output gate, output norm
+        and o_proj) and writes the accepted final state back.
+        """
+        context = get_context()
+        T = hidden_states.shape[0]
+        fused = getattr(self, "_fused_qkvg", None)
+        if fused is not None:
+            if isinstance(fused, tuple):
+                # k/v conv-state update still needs q channels, but the output
+                # gate lives after conv_dim and is not part of the state.
+                w = fused[0][:self.conv_dim]
+                s = fused[1][:self.conv_dim // 128]
+                mixed = int8_w8a16_linear(hidden_states, w, s)
+            else:
+                mixed = F.linear(hidden_states, fused[:self.conv_dim])
+        else:
+            mixed = torch.cat(
+                (self.wq(hidden_states), self.wk(hidden_states),
+                 self.wv(hidden_states)), dim=-1)
+        fused_bd = getattr(self, "_fused_bd", None)
+        if fused_bd is not None:
+            bw, bdim = fused_bd
+            bd = torch.mm(hidden_states, bw.t())
+            beta_logits = bd[:, :bdim].view(
+                T, self.local_heads, self.num_householder)
+            decay_in = bd[:, bdim:]
+        else:
+            decay_in = self.w_decay(hidden_states)
+            beta_logits = self.w_beta(hidden_states).view(
+                T, self.local_heads, self.num_householder)
+        slots = self._linear_slots()
+        conv_out = self._prefill_conv(mixed, context, slots)
+        q_part, k_part, v_part = conv_out.split(
+            [self.q_dim, self.k_dim, self.v_dim], dim=-1)
+        qh = q_part.view(T, self.local_heads, self.head_k_dim)
+        kh = k_part.view(T, self.local_heads, self.num_householder, self.head_k_dim)
+        vh = v_part.view(T, self.local_heads, self.num_householder, self.head_v_dim)
+        g = compute_log_decay(
+            self.A_log, decay_in, self.dt_bias, self.decay_lower_bound)
+        beta = torch.sigmoid(beta_logits.float())
+        self._prefill_core(
+            qh, kh, vh, g, beta, context, slots,
+            self.head_k_dim ** -0.5)
 
 
 # ---------------------------------------------------------------------------
@@ -1364,13 +1450,17 @@ class NemoChonkMxfp4Experts(nn.Module):
 class NemoChonkMoE(nn.Module):
     """Latent shortcut MoE: router + latent projections + experts + shared MLP."""
 
-    def __init__(self, config, quant_config=None):
+    def __init__(self, config, quant_config=None, plain_shortcut: bool = False):
         super().__init__()
         hidden = config.hidden_size
         latent = config.moe_latent_size
         num_experts = config.n_routed_experts
 
-        self.shortcut_read = WideResidualReadout(config.num_residual_streams)
+        # The MTP block runs outside the wide residual streams: its routed
+        # input is a plain hidden state normed by ``shortcut_norm``.
+        self.shortcut_read = (
+            None if plain_shortcut
+            else WideResidualReadout(config.num_residual_streams))
         self.shortcut_norm = RMSNorm(hidden, eps=config.rms_norm_eps)
 
         # Router weights come from BF16 checkpoints; keep them in bf16 and
@@ -1628,6 +1718,80 @@ def _map_sublayer_rest(rest: str) -> str | None:
     return None
 
 
+class NemoChonkMTPBlock(nn.Module):
+    """One shortcut-MoE DSA block reused by every MTP draft step.
+
+    Outside the wide residual streams: the mixer writes an ordinary residual,
+    the routed experts read the pre-mixer state (normed by
+    ``shortcut_moe_pre_norm``) and the shared expert reads the post-mixer
+    state (normed by ``ffn_norm``).
+    """
+
+    def __init__(self, config, quant_config=None):
+        super().__init__()
+        hidden = config.hidden_size
+        eps = config.rms_norm_eps
+        self.attention_norm = RMSNorm(hidden, eps=eps)
+        self.self_attn = NemoChonkDSAAttention(config, quant_config)
+        self.ffn_norm = RMSNorm(hidden, eps=eps)
+        self.moe = NemoChonkMoE(
+            config, quant_config, plain_shortcut=True)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        routed_input = self.moe.shortcut_norm(hidden_states)
+        staged = self.moe.begin_staged(routed_input)
+        mixer = self.self_attn(self.attention_norm(hidden_states))
+        hidden_states = hidden_states + mixer.to(hidden_states.dtype)
+        shared_input = self.ffn_norm(hidden_states)
+        routed, shared = self.moe.finish_staged(shared_input, staged)
+        update = (routed + shared).to(hidden_states.dtype)
+        return hidden_states + update
+
+
+class NemoChonkMTP(nn.Module):
+    """DeepSeek-style MTP shell around one NemoChonk shortcut-MoE block."""
+
+    def __init__(self, config, quant_config=None):
+        super().__init__()
+        hidden = config.hidden_size
+        eps = config.rms_norm_eps
+        self.tp_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+        self.enorm = RMSNorm(hidden, eps=eps)
+        self.hnorm = RMSNorm(hidden, eps=eps)
+        # vLLM uses ColumnParallelLinear(gather_output=True): shard the output
+        # rows across TP and all-gather the full hidden back for the block.
+        self.eh_proj = ColumnParallelLinear(
+            hidden * 2, hidden, bias=False,
+            quant_config=_fp8_quant_config(
+                config, hidden, hidden * 2, sharded_out=True))
+        # Repeated layer: the checkpoint has one physical block used at every
+        # predict depth (params.json mtp.n_layers=1, mtp.depth=3).
+        self.layers = nn.ModuleList([
+            NemoChonkMTPBlock(config, quant_config)])
+        self.final_norm = RMSNorm(hidden, eps=eps)
+
+    def _project_eh(self, fused: torch.Tensor) -> torch.Tensor:
+        y = self.eh_proj(fused)
+        if self.tp_size == 1:
+            return y
+        T, local = y.shape
+        gathered = torch.empty(
+            (self.tp_size * T, local), dtype=y.dtype, device=y.device)
+        _all_gather_into_tensor(gathered, y.contiguous())
+        return (gathered.view(self.tp_size, T, local)
+                .permute(1, 0, 2).reshape(T, local * self.tp_size).contiguous())
+
+    def forward(self, inputs_embeds: torch.Tensor,
+                hidden_states: torch.Tensor,
+                layer_idx: int = 0) -> torch.Tensor:
+        fused = torch.cat(
+            (self.enorm(inputs_embeds), self.hnorm(hidden_states)), dim=-1)
+        hidden_states = self._project_eh(fused)
+        for layer in self.layers[layer_idx:layer_idx + 1]:
+            hidden_states = layer(hidden_states)
+        return self.final_norm(hidden_states)
+
+
 class NemoChonkForCausalLM(nn.Module):
     """Text-only NemoChonk causal LM."""
 
@@ -1635,6 +1799,11 @@ class NemoChonkForCausalLM(nn.Module):
     needs_prefill_block_table = True
     supports_cuda_graph = True
     disable_decode_fp8 = True
+    supports_mtp = True
+    # The MTP head's logits are slightly sharper than the target's; softening
+    # the proposal by this factor raises acceptance while rejection sampling
+    # keeps the target output distribution exact.
+    speculative_draft_logit_scale = 1.2
 
     ignore_weight_prefixes = (
         "mtp_", "vision_encoder.", "patch_merger.",
@@ -1656,18 +1825,49 @@ class NemoChonkForCausalLM(nn.Module):
         self.kv_cache_dtype = (
             torch.float8_e4m3fn
             if getattr(config, "dsa_fp8_kv_cache", False) else base_dtype)
+        self._gdp_attn_modules = [
+            layer.self_attn for layer in self.model.layers
+            if isinstance(layer.self_attn, NemoChonkGDPAttention)]
+        for idx, module in enumerate(self._gdp_attn_modules):
+            module._gdp_layer_index = idx
+
+        self.mtp = None
+        self.mtp_depth = 0
+        if getattr(config, "speculative_method", "none") == "mtp":
+            mtp_meta = getattr(config, "mtp_config", None) or {}
+            if not getattr(config, "mtp_depth", None):
+                raise ValueError(
+                    "checkpoint has no MTP config (params.json mtp.depth)")
+            mtp_config = copy(config)
+            dsa = mtp_meta.get("dsa") or {}
+            if dsa:
+                if dsa.get("topk") is not None:
+                    mtp_config.index_topk = int(dsa["topk"])
+                if dsa.get("n_heads") is not None:
+                    mtp_config.index_n_heads = int(dsa["n_heads"])
+                if dsa.get("head_dim") is not None:
+                    mtp_config.index_head_dim = int(dsa["head_dim"])
+                if dsa.get("norm_eps") is not None:
+                    mtp_config.indexer_norm_eps = float(dsa["norm_eps"])
+                if dsa.get("fp8_indexer") is not None:
+                    mtp_config.dsa_fp8_indexer = bool(dsa["fp8_indexer"])
+            # The MTP DSA layer shares the target's unified page pool, so its
+            # KV layout dtype must match the target cache layout. FP8 cache is
+            # exact enough for a draft head (the target always verifies).
+            mtp_config.dsa_fp8_kv_cache = bool(
+                getattr(config, "dsa_fp8_kv_cache", False))
+            mtp_config.speculative_method = "none"
+            self.mtp = NemoChonkMTP(mtp_config, quant_config)
+            self.mtp_depth = int(
+                getattr(config, "mtp_depth", 0)
+                or getattr(config, "speculative_num_tokens", 1))
 
     def forward(self, input_ids: torch.Tensor,
                 positions: torch.Tensor | None = None) -> torch.Tensor:
         return self.model(input_ids, positions)
 
-    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        context = get_context()
-        if context.is_prefill:
-            last = context.cu_seqlens_q[1:] - 1
-            hidden_states = hidden_states[last].contiguous()
-        else:
-            hidden_states = hidden_states.contiguous()
+    def compute_logits_all(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        hidden_states = hidden_states.contiguous()
         flat = hidden_states.reshape(-1, hidden_states.shape[-1])
         scale = getattr(self.lm_head, "_i8_scale", None)
         if scale is not None:
@@ -1680,6 +1880,60 @@ class NemoChonkForCausalLM(nn.Module):
             logits = F.linear(flat, self.lm_head.weight)
         return logits
 
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        context = get_context()
+        if context.is_prefill and not context.logits_all:
+            last = context.cu_seqlens_q[1:] - 1
+            hidden_states = hidden_states[last].contiguous()
+        return self.compute_logits_all(hidden_states)
+
+    # ---------------- MTP hooks ----------------
+
+    def mtp_forward(self, hidden_states: torch.Tensor,
+                    input_ids: torch.Tensor,
+                    layer_idx: int = 0) -> torch.Tensor:
+        """Run one physical MTP block over target hidden states + next tokens."""
+        inputs_embeds = self.model.embed_tokens(input_ids)
+        return self.mtp(inputs_embeds, hidden_states, layer_idx)
+
+    def mtp_compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # The MTP head shares the target's LM head (checkpoint has no separate
+        # MTP output projection).
+        return self.compute_logits_all(hidden_states)
+
+    def repair_linear_state(self, captured_inputs: list[torch.Tensor],
+                            row_indices: torch.Tensor) -> None:
+        """Replay accepted verify rows into all GDP stateful layers."""
+        if not captured_inputs:
+            return
+        for module, captured in zip(self._gdp_attn_modules, captured_inputs):
+            module.repair_state(captured.index_select(0, row_indices))
+
+    def repair_linear_state_verify(self, capture_store, accept_counts,
+                                   linear_slot_ids, sequence_width: int) -> None:
+        """Repair conv + recurrent state from captured verify projections."""
+        if not self._gdp_attn_modules:
+            return
+        bs = linear_slot_ids.shape[0]
+        rows = bs * sequence_width
+        for idx, module in enumerate(self._gdp_attn_modules):
+            slots = linear_slot_ids[:, module.state_group].contiguous()
+            conv_state_repair(
+                capture_store.layer_mixed(idx, rows),
+                module.conv_pool, slots, accept_counts,
+                kernel_size=module.conv_kernel_size,
+                sequence_width=sequence_width)
+            gdp_state_replay(
+                capture_store.layer_qkv(idx, rows),
+                capture_store.layer_g(idx, rows),
+                capture_store.layer_beta(idx, rows),
+                module.recurrent_pool, slots, accept_counts,
+                q_dim=module.q_dim, k_dim=module.k_dim, v_dim=module.v_dim,
+                num_heads=module.local_heads,
+                num_householder=module.num_householder,
+                key_dim=module.head_k_dim, value_dim=module.head_v_dim,
+                sequence_width=sequence_width)
+
     # ---------------- custom loader ----------------
 
     @classmethod
@@ -1690,8 +1944,14 @@ class NemoChonkForCausalLM(nn.Module):
             raise FileNotFoundError(
                 f"No weight files (*.safetensors) found under {path}")
         block_pattern = model._sublayer_blocks
+        ignore_prefixes = tuple(
+            p for p in cls.ignore_weight_prefixes
+            if not (p == "mtp_" and getattr(model, "mtp", None) is not None))
         expert_re = re.compile(
             r"^layers\.(\d+)\.experts\.(\d+)\.(w1|w2)\.(weight|weight_scale)$")
+        mtp_expert_re = re.compile(
+            r"^mtp_layers\.(\d+)\.experts\.(\d+)\.(w1|w2)\.(weight|weight_scale)$")
+        mtp_layer_re = re.compile(r"^mtp_layers\.(\d+)\.(.+)$")
         layer_re = re.compile(r"^layers\.(\d+)\.(.+)$")
         skipped_bytes = 0
         skipped_count = 0
@@ -1714,7 +1974,7 @@ class NemoChonkForCausalLM(nn.Module):
         for file in files:
             with safe_open(file, "pt", "cpu") as f:
                 for raw_name in f.keys():
-                    if raw_name.startswith(cls.ignore_weight_prefixes):
+                    if raw_name.startswith(ignore_prefixes):
                         continue
                     if not raw_name.endswith(".qscale_weight"):
                         continue
@@ -1812,7 +2072,7 @@ class NemoChonkForCausalLM(nn.Module):
         for file in iterable:
             with safe_open(file, "pt", "cpu") as f:
                 for raw_name in f.keys():
-                    if raw_name.startswith(cls.ignore_weight_prefixes):
+                    if raw_name.startswith(ignore_prefixes):
                         skipped_count += 1
                         try:
                             sl = f.get_slice(raw_name)
@@ -1864,6 +2124,112 @@ class NemoChonkForCausalLM(nn.Module):
                         else:
                             param.data.copy_(loaded)
                         loaded_names.add(target)
+                        continue
+
+                    # MTP shell parameters (shared target embedding and head are
+                    # loaded from the root weights above; these are draft-only).
+                    if raw_name in ("mtp_linear.weight", "mtp_norm.weight",
+                                    "mtp_norm_e.weight", "mtp_norm_h.weight"):
+                        if model.mtp is None:
+                            skipped_count += 1
+                            continue
+                        loaded = f.get_tensor(raw_name)
+                        if raw_name == "mtp_linear.weight":
+                            load_mxfp8_linear(
+                                model.mtp.eh_proj, "mtp.eh_proj",
+                                "mtp_linear", "mtp.eh_proj.weight", loaded)
+                        else:
+                            target = {
+                                "mtp_norm.weight": "mtp.final_norm.weight",
+                                "mtp_norm_e.weight": "mtp.enorm.weight",
+                                "mtp_norm_h.weight": "mtp.hnorm.weight",
+                            }[raw_name]
+                            param = model.get_parameter(target)
+                            param.data.copy_(loaded.to(param.dtype))
+                            loaded_names.add(target)
+                        continue
+
+                    mtp_em = mtp_expert_re.match(raw_name)
+                    if mtp_em is not None:
+                        if model.mtp is None:
+                            skipped_count += 1
+                            continue
+                        mtp_idx = int(mtp_em.group(1))
+                        expert = int(mtp_em.group(2))
+                        proj, kind = mtp_em.group(3), mtp_em.group(4)
+                        experts = model.get_submodule(
+                            f"mtp.layers.{mtp_idx}.moe.experts")
+                        experts.load_expert_tensor(
+                            proj, kind, expert, f.get_tensor(raw_name))
+                        continue
+
+                    mtp_lm = mtp_layer_re.match(raw_name)
+                    if mtp_lm is not None:
+                        if model.mtp is None:
+                            skipped_count += 1
+                            continue
+                        mtp_idx = int(mtp_lm.group(1))
+                        rest = mtp_lm.group(2)
+                        loaded = f.get_tensor(raw_name)
+                        if rest.startswith("attention_norm."):
+                            sub = "attention_norm." + rest.removeprefix("attention_norm.")
+                        elif rest.startswith("ffn_norm."):
+                            sub = "ffn_norm." + rest.removeprefix("ffn_norm.")
+                        elif rest.startswith("shortcut_moe_pre_norm."):
+                            sub = "moe.shortcut_norm." + rest.removeprefix(
+                                "shortcut_moe_pre_norm.")
+                        elif rest == "gate.weight":
+                            sub = "moe.gate_weight"
+                        elif rest == "router_biases":
+                            sub = "moe.router_biases"
+                        elif rest.startswith("routed_expert_"):
+                            sub = "moe." + rest
+                        elif rest.startswith("shared_experts."):
+                            sub = "moe." + rest
+                        elif rest.startswith("attention.wo."):
+                            sub = "self_attn.o_proj." + rest.removeprefix("attention.wo.")
+                        elif rest.startswith("attention.indexer."):
+                            sub = "self_attn.indexer." + rest.removeprefix(
+                                "attention.indexer.")
+                        elif rest.startswith("attention."):
+                            sub = "self_attn." + rest.removeprefix("attention.")
+                        else:
+                            raise RuntimeError(
+                                f"unmapped MTP checkpoint tensor {raw_name}")
+                        target_path = f"mtp.layers.{mtp_idx}.{sub}"
+                        if sub in ("moe.gate_weight", "moe.router_biases"):
+                            param = model.get_parameter(target_path)
+                            param.data.copy_(loaded.to(param.dtype))
+                            loaded_names.add(target_path)
+                            continue
+                        if sub in ("self_attn.indexer.q_input_norm.weight",
+                                   "self_attn.indexer.q_input_norm.bias",
+                                   "self_attn.indexer.k_norm.weight",
+                                   "self_attn.indexer.k_norm.bias"):
+                            param = model.get_parameter(target_path)
+                            param.data.copy_(loaded.to(param.dtype))
+                            loaded_names.add(target_path)
+                            continue
+                        mod_path = target_path.rpartition(".")[0]
+                        mod = model.get_submodule(mod_path)
+                        if isinstance(mod, Int8Linear):
+                            if not raw_name.endswith(".weight"):
+                                raise RuntimeError(
+                                    f"unexpected parameter for INT8 layer: {raw_name}")
+                            mod.load_from_bf16(loaded)
+                            loaded_names.add(target_path)
+                            loaded_names.add(f"{mod_path}.weight_scale")
+                            continue
+                        if isinstance(getattr(mod, "quant_method", None), Mxfp8LinearMethod):
+                            if not raw_name.endswith(".weight"):
+                                raise RuntimeError(
+                                    f"unexpected parameter for MXFP8 layer: {raw_name}")
+                            load_mxfp8_linear(
+                                mod, mod_path, raw_name[:-len(".weight")],
+                                target_path, loaded)
+                            continue
+                        load_linear_or_param(target_path, raw_name, loaded)
+                        loaded_names.add(target_path)
                         continue
 
                     em = expert_re.match(raw_name)
@@ -2012,6 +2378,35 @@ class NemoChonkForCausalLM(nn.Module):
                                 torch.empty(0, dtype=torch.bfloat16, device=dev),
                                 requires_grad=False)
                     elif isinstance(attn, NemoChonkDSAAttention):
+                        mods = [attn.wq, attn.wk, attn.wv]
+                        if all(isinstance(getattr(m, "quant_method", None), Mxfp8LinearMethod)
+                               and getattr(m, "weight", None) is not None
+                               and m.weight.dtype == torch.float8_e4m3fn
+                               and m.weight.numel() > 0 for m in mods):
+                            Ns = [m.weight.shape[0] for m in mods]
+                            K = mods[0].weight.shape[1]
+                            if all(m.weight.shape[1] == K for m in mods):
+                                dev = mods[0].weight.device
+                                fw = torch.cat(
+                                    [m.weight.data for m in mods], dim=0
+                                ).contiguous()
+                                fs = torch.cat(
+                                    [m.weight_scale.data for m in mods], dim=0
+                                ).contiguous()
+                                attn._fused_qkv = (fw, fs, tuple(Ns))
+                                for m in mods:
+                                    m.weight = nn.Parameter(
+                                        torch.empty(0, dtype=torch.float8_e4m3fn,
+                                                    device=dev),
+                                        requires_grad=False)
+                                    m.weight_scale = nn.Parameter(
+                                        torch.empty(0, dtype=torch.uint8,
+                                                    device=dev),
+                                        requires_grad=False)
+                                    m.quant_method = None
+                if model.mtp is not None:
+                    for block in model.mtp.layers:
+                        attn = block.self_attn
                         mods = [attn.wq, attn.wk, attn.wv]
                         if all(isinstance(getattr(m, "quant_method", None), Mxfp8LinearMethod)
                                and getattr(m, "weight", None) is not None

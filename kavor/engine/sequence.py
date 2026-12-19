@@ -76,6 +76,9 @@ class Sequence:
         
         self.num_cached_tokens = 0
         self.num_scheduled_tokens = 0
+        # Number of speculative draft tokens to verify in this decode step
+        # (set by the scheduler; 0 disables speculation for the request/step).
+        self.spec_num_tokens = 0
         self.is_prefill = True
         self.block_table = []   # 逻辑块到物理块的映射，逻辑号 i，物理号 self.block_table[i]
         self.state_block_ids: list[int] | None = None
@@ -158,6 +161,7 @@ class Sequence:
             self.state_block_ids, self.state_copy_src, self.seq_id,
             self.temperature, self.top_p, self.top_k, self.min_p,
             self.repetition_penalty, self.presence_penalty, self.frequency_penalty,
+            self.spec_num_tokens,
         )
 
     def __setstate__(self, state):
@@ -166,7 +170,7 @@ class Sequence:
          self.state_block_ids, self.state_copy_src, self.seq_id,
          self.temperature, self.top_p, self.top_k, self.min_p,
          self.repetition_penalty, self.presence_penalty,
-         self.frequency_penalty) = state
+         self.frequency_penalty, self.spec_num_tokens) = state
         self.is_prefill = isinstance(last_state, list)
         self.mm_inputs = mm_inputs
         self.stats = None       # 统计只在引擎侧收集,worker 副本不需要

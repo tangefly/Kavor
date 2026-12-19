@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+HAS_TRITON = True
+
 
 @triton.jit
 def _causal_conv1d_update_kernel(
@@ -371,3 +373,72 @@ def varlen_causal_conv1d_qkv_l2norm(
         HAS_BIAS=has_bias, ACT=activation is not None,
         num_warps=4, num_stages=2)
     return q_out, k_out, v_out
+
+
+@triton.jit
+def _conv_state_repair_kernel(
+    mixed_ptr, state_ptr, slots_ptr, counts_ptr,
+    stride_mixed_row, stride_state_slot, stride_idx,
+    W,
+    C: tl.constexpr, L: tl.constexpr,
+    BC: tl.constexpr,
+):
+    """Write conv state after ``counts[seq]`` accepted raw-mixed rows."""
+    s = tl.program_id(0).to(tl.int64)
+    i_c = tl.program_id(1)
+    c = i_c * BC + tl.arange(0, BC)
+    mask = c < C
+    n = tl.load(counts_ptr + s).to(tl.int32)
+    slot = tl.load(slots_ptr + s * stride_idx).to(tl.int64)
+    p_state = state_ptr + slot * stride_state_slot + c * L
+    for j in tl.static_range(L):
+        idx = n + j
+        if idx < L:
+            val = tl.load(p_state + idx, mask=mask, other=0.0)
+        else:
+            row = idx - L
+            val = tl.load(
+                mixed_ptr + (s * W + row) * stride_mixed_row + c,
+                mask=mask, other=0.0)
+        tl.store(p_state + j, val, mask=mask)
+
+
+def conv_state_repair(
+    mixed_rows: torch.Tensor,
+    state_pool: torch.Tensor,
+    slots: torch.Tensor,
+    accept_counts: torch.Tensor,
+    *,
+    kernel_size: int,
+    sequence_width: int,
+) -> None:
+    """Restore the conv state pool to the accepted verification prefix.
+
+    ``mixed_rows`` is the captured raw q/k/v projection ``[B*W, C]``. The
+    conv state holds the last ``kernel_size - 1`` raw inputs.
+    """
+    C = mixed_rows.shape[1]
+    B = slots.shape[0]
+    W = sequence_width
+    L = kernel_size - 1
+    assert mixed_rows.shape[0] >= B * W
+    if not (HAS_TRITON and mixed_rows.is_cuda):
+        counts = accept_counts.tolist()
+        for s in range(B):
+            n = int(counts[s])
+            slot = int(slots[s].item())
+            for c in range(C):
+                if n >= L:
+                    vals = mixed_rows[s * W + n - L:s * W + n, c].clone()
+                else:
+                    old = state_pool[slot, c, L - n:L].clone() if n > 0 else \
+                        state_pool[slot, c, :L].clone()
+                    vals = torch.cat((old, mixed_rows[s * W:s * W + n, c]), 0)
+                state_pool[slot, c, :L] = vals
+        return
+    BC = 128
+    _conv_state_repair_kernel[(B, triton.cdiv(C, BC))](
+        mixed_rows.contiguous(), state_pool, slots, accept_counts,
+        mixed_rows.stride(0), state_pool.stride(0), slots.stride(0),
+        W,
+        C=C, L=L, BC=BC, num_warps=4)

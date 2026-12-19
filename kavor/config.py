@@ -81,6 +81,14 @@ class Config:
     enforce_eager: bool = False
     profile: bool = False
 
+    # Speculative decoding (MTP first; additional methods can register through
+    # kavor.spec_decode). ``speculative_config`` mirrors vLLM's dict form:
+    # {"method": "mtp", "num_speculative_tokens": 3}.
+    speculative_config: dict | None = None
+    speculative_method: str = "none"
+    speculative_num_tokens: int = 0
+    speculative_draft_logit_scale: float | None = None
+
     # Qwen4 PLE 的 n-gram 大码表默认常驻 CPU;打开后不分配常驻表,查表时直接按行
     # 读取模型目录里的 safetensors 分片文件(需要模型目录在 SSD 上且服务期间不被改动)。
     ngram_disk_offload: bool = False
@@ -121,6 +129,46 @@ class Config:
         # 模型侧从 text_config 读取这个运行时开关
         self.text_config.ngram_disk_offload = self.ngram_disk_offload
 
+        self._resolve_speculative_config()
+
+    def _resolve_speculative_config(self):
+        """Normalize speculative settings and expose them to the model loader.
+
+        The model class constructs an MTP head only when speculation is enabled;
+        keeping the resolved fields on both Config and text_config lets future
+        model adapters opt in without a second config parser.
+        """
+        spec = dict(self.speculative_config or {})
+        method = spec.pop("method", None) or spec.pop("speculative_method", None)
+        num_tokens = spec.pop(
+            "num_speculative_tokens", spec.pop("num_tokens", None))
+        draft_scale = spec.pop("draft_logit_scale", None)
+        if draft_scale is not None:
+            self.speculative_draft_logit_scale = float(draft_scale)
+        if method is not None:
+            self.speculative_method = str(method).lower()
+        if num_tokens is not None:
+            self.speculative_num_tokens = int(num_tokens)
+        if self.speculative_method in ("", "none", "off", "disabled", False):
+            self.speculative_method = "none"
+            self.speculative_num_tokens = 0
+        if self.speculative_num_tokens < 0:
+            raise ValueError("num_speculative_tokens must be non-negative")
+        if self.speculative_method != "none" and self.speculative_num_tokens == 0:
+            # Model defaults fill this in from its own MTP metadata (e.g.
+            # NemoChonk params.json mtp.depth == 3).
+            default_depth = getattr(self.text_config, "mtp_depth", None)
+            if default_depth:
+                self.speculative_num_tokens = int(default_depth)
+        if self.speculative_method == "none":
+            self.speculative_num_tokens = 0
+        elif self.speculative_num_tokens <= 0:
+            raise ValueError(
+                "speculative decoding requires num_speculative_tokens > 0")
+        # Model constructors read these two fields from their hf config.
+        self.text_config.speculative_method = self.speculative_method
+        self.text_config.speculative_num_tokens = self.speculative_num_tokens
+
     def __str__(self) -> str:
         """Flat `key=value` dump of the resolved runtime config (vLLM-style).
 
@@ -149,6 +197,9 @@ class Config:
             f"mm_cache_size_gb={self.mm_cache_size_gb}, "
             f"enforce_eager={self.enforce_eager}, "
             f"profile={self.profile}, "
+            f"speculative_method={self.speculative_method}, "
+            f"speculative_num_tokens={self.speculative_num_tokens}, "
+            f"speculative_draft_logit_scale={self.speculative_draft_logit_scale}, "
             f"ngram_disk_offload={self.ngram_disk_offload}, "
             f"trust_remote_code={self.trust_remote_code}, "
             f"rdzv_port={self.rdzv_port}"

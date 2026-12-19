@@ -3,6 +3,7 @@ from collections import deque
 from kavor.config import Config, normalize_eos_token_ids
 from kavor.engine.block_manager import BlockManager
 from kavor.engine.sequence import Sequence, SequenceStatus
+from kavor.kernels.sampler import Sampler
 
 
 class Scheduler:
@@ -20,6 +21,9 @@ class Scheduler:
         self.block_size = config.kvcache_block_size
         self.snapshot_decode_states = getattr(config, "snapshot_decode_states", False)
         self.disable_kv_cache = getattr(config, "disable_kv_cache", False)
+        self.speculative_method = getattr(config, "speculative_method", "none")
+        self.speculative_num_tokens = int(
+            getattr(config, "speculative_num_tokens", 0) or 0)
         if self.disable_kv_cache:
             # 无 KV cache:没有页池,也就没有块管理;每步都要装下整条序列
             self.block_manager = None
@@ -113,6 +117,7 @@ class Scheduler:
                     seq.stats.mark_prefill_start()
                     if self.block_manager.enable_prefix_cache:
                         seq.stats.record_prefix_cache(seq.num_cached_tokens)
+                seq.spec_num_tokens = 0
                 # 每段 prefill 停在 chunk 边界上,线性状态才留得下可复用的快照
                 seq.num_scheduled_tokens = self.clamp_tokens(seq, num_tokens, remaining)
                 
@@ -132,23 +137,7 @@ class Scheduler:
                 return scheduled_seqs, True
     
             # decode
-            while self.running and len(scheduled_seqs) < self.max_num_seqs:
-                seq = self.running.popleft()
-                # 如果 seq 不够 block，就从后面的 seq 抢占
-                while not self.block_manager.can_append_block(seq):
-                    if self.running:
-                        self.preempt(self.running.pop())
-                    else:
-                        self.preempt(seq)
-                        break
-                else:
-                    seq.num_scheduled_tokens = 1
-                    seq.is_prefill = False
-                    self.block_manager.may_append_block(seq)
-                    scheduled_seqs.append(seq)
-            assert scheduled_seqs
-            self.running.extendleft(reversed(scheduled_seqs))
-            return scheduled_seqs, False
+            return self._schedule_decode()
 
     def schedule_full_attention(self) -> tuple[list[Sequence], bool]:
         scheduled_seqs = []
@@ -174,6 +163,7 @@ class Scheduler:
                 seq.stats.mark_prefill_start()
                 if self.block_manager.enable_prefix_cache:
                     seq.stats.record_prefix_cache(seq.num_cached_tokens)
+            seq.spec_num_tokens = 0
             seq.num_scheduled_tokens = min(num_tokens, remaining)
             num_batched_tokens += seq.num_scheduled_tokens
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
@@ -186,33 +176,85 @@ class Scheduler:
             return scheduled_seqs, True
 
         # decode
+        return self._schedule_decode()
+
+    def _spec_decode_tokens(self, seq: Sequence) -> int:
+        """Speculative draft count for a decode step (0 disables)."""
+        if (self.speculative_method != "mtp"
+                or self.speculative_num_tokens <= 0):
+            return 0
+        if self._penalty_active(seq):
+            return 0
+        if seq.temperature > 0:
+            if seq.top_k <= 0 and seq.top_p < 1.0:
+                return 0
+            if seq.top_k > Sampler.CANDIDATE_TOPK:
+                return 0
+        room = self.config.max_model_len - 1 - seq.num_cached_tokens
+        remaining = seq.max_tokens - seq.num_completion_tokens
+        return max(0, min(self.speculative_num_tokens, room, remaining - 1))
+
+    @staticmethod
+    def _penalty_active(seq: Sequence) -> bool:
+        return (seq.repetition_penalty != 1.0
+                or seq.presence_penalty != 0.0
+                or seq.frequency_penalty != 0.0)
+
+    def _schedule_decode(self):
+        scheduled_seqs: list[Sequence] = []
         while self.running and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.running.popleft()
-            # 如果 seq 不够 block，就从后面的 seq 抢占
-            while not self.block_manager.can_append_block(seq):
+            k = self._spec_decode_tokens(seq)
+            preempted_self = False
+            # Reserve for the configured draft width even when this step's
+            # uniform k is smaller: MTP context refresh pads its graph rows to
+            # that fixed width and may address those reserved slots.
+            reserve_k = (self.speculative_num_tokens
+                         if self.speculative_method == "mtp" else k)
+            while True:
+                needed = self.block_manager.decode_new_blocks(seq, reserve_k)
+                if needed <= len(self.block_manager.free_block_ids):
+                    break
                 if self.running:
                     self.preempt(self.running.pop())
-                else:
-                    self.preempt(seq)
-                    break
-            else:
-                seq.num_scheduled_tokens = 1
-                seq.is_prefill = False
-                self.block_manager.may_append_block(seq)
-                scheduled_seqs.append(seq)
+                    continue
+                if k > 0:
+                    k -= 1
+                    continue
+                self.preempt(seq)
+                preempted_self = True
+                break
+            if preempted_self:
+                continue
+            seq.num_scheduled_tokens = 1
+            seq.is_prefill = False
+            seq.spec_num_tokens = k
+            self.block_manager.allocate_decode_blocks(seq, needed)
+            scheduled_seqs.append(seq)
         assert scheduled_seqs
+        # Verify graphs/captured repair assume a uniform suffix width across
+        # the batch; use the conservative common draft count.
+        if self.speculative_method == "mtp":
+            common = min(seq.spec_num_tokens for seq in scheduled_seqs)
+            for seq in scheduled_seqs:
+                seq.spec_num_tokens = common
         self.running.extendleft(reversed(scheduled_seqs))
         return scheduled_seqs, False
 
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
+        seq.spec_num_tokens = 0
         self.block_manager.deallocate(seq)
         self.waiting.appendleft(seq)
 
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
         if self.disable_kv_cache:
             self.postprocess_cacheless(seqs, token_ids)
+            return
+        if (not is_prefill and token_ids
+                and isinstance(token_ids[0], (list, tuple))):
+            self.postprocess_spec_decode(seqs, token_ids)
             return
         for seq, token_id in zip(seqs, token_ids):
             self.block_manager.hash_blocks(seq)
@@ -232,6 +274,40 @@ class Scheduler:
                 seq.status = SequenceStatus.FINISHED
                 self.block_manager.deallocate(seq)
                 self.running.remove(seq)
+
+    def postprocess_spec_decode(self, seqs: list[Sequence],
+                                token_batches: list[list[int]]):
+        """Commit speculative decode outputs (accepted drafts + bonus token)."""
+        for seq, toks in zip(seqs, token_batches):
+            seq.spec_num_tokens = 0
+            seq.num_scheduled_tokens = 0
+            if not toks:
+                continue
+            old_cached = seq.num_cached_tokens
+            accepted: list[int] = []
+            finished = False
+            for raw in toks:
+                tok = int(raw)
+                seq.append_token(tok)
+                accepted.append(tok)
+                if ((not seq.ignore_eos and tok in self.eos_ids)
+                        or seq.num_completion_tokens >= seq.max_tokens):
+                    finished = True
+                    break
+            if finished:
+                seq.status = SequenceStatus.FINISHED
+                self.block_manager.deallocate(seq)
+                self.running.remove(seq)
+                continue
+            # Hash only the full KV blocks crossed by the accepted tokens.
+            seq.num_cached_tokens = old_cached
+            seq.num_scheduled_tokens = len(accepted)
+            self.block_manager.hash_blocks(seq)
+            seq.num_cached_tokens = old_cached + len(accepted)
+            seq.num_scheduled_tokens = 0
+            self.block_manager.release_state_copy(seq)
+            if self.snapshot_decode_states:
+                self.block_manager.cache_linear_state(seq, rotate=True)
 
     def postprocess_cacheless(self, seqs: list[Sequence], token_ids: list[int]):
         """无 KV cache:没有块要回收,``num_cached_tokens`` 永远是 0(每步重算整段)。"""
