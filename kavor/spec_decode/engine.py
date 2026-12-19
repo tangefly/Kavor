@@ -48,6 +48,10 @@ class SpeculativeEngine:
         self._gen.manual_seed(0x5EEDC0DE)
         self._rng_device = "cuda"
         self.capture_store = None
+        # Reuse prepared sampling-parameter tensors across steps/draft loops;
+        # requests share the same sampling config in the common case.
+        self._sample_tensor_cache: dict[tuple, dict[str, torch.Tensor]] = {}
+        self._row_param_cache: dict[tuple, tuple] = {}
 
     def setup_capture(self, max_bs: int) -> None:
         """Allocate persistent verify-projection buffers before cache planning."""
@@ -107,8 +111,25 @@ class SpeculativeEngine:
     # Draft proposal for a decode step
     # ------------------------------------------------------------------
 
-    def _sample_draft_rows(self, logits: torch.Tensor, seqs) -> torch.Tensor:
-        tensors = self.runner.prepare_sample(seqs)
+    @staticmethod
+    def _seq_param_key(seq):
+        return (float(seq.temperature), float(seq.top_p),
+                int(seq.top_k), float(seq.min_p))
+
+    def _prepare_sample_cached(self, seqs) -> dict[str, torch.Tensor]:
+        key = tuple(self._seq_param_key(seq) for seq in seqs)
+        cached = self._sample_tensor_cache.get(key)
+        if cached is None:
+            cached = self.runner.prepare_sample(seqs)
+            if len(self._sample_tensor_cache) >= 16:
+                self._sample_tensor_cache.clear()
+            self._sample_tensor_cache[key] = cached
+        return cached
+
+    def _sample_draft_rows(self, logits: torch.Tensor, seqs,
+                           tensors: dict | None = None) -> torch.Tensor:
+        if tensors is None:
+            tensors = self._prepare_sample_cached(seqs)
         return self.runner.sampler(
             logits,
             tensors["temperatures"],
@@ -161,6 +182,10 @@ class SpeculativeEngine:
         if not active:
             return drafts, draft_logits
 
+        active_seqs = [seq for _, seq, _ in active]
+        # Sampling parameters are constant across all recursive draft steps of
+        # this proposal (and usually across steps); reuse cached GPU tensors.
+        active_tensors = self._prepare_sample_cached(active_seqs)
         v_local = None
         # Per-seq draft token storage (GPU scalars) and slot position cursor.
         token_rows: dict[int, list[torch.Tensor]] = {
@@ -180,8 +205,8 @@ class SpeculativeEngine:
         if draft_scale != 1.0:
             logits = logits / draft_scale
         v_local = logits.shape[1]
-        step_seqs = [seq for _, seq, _ in active]
-        tokens = self._sample_draft_rows(logits, step_seqs)
+        step_seqs = active_seqs
+        tokens = self._sample_draft_rows(logits, step_seqs, active_tensors)
         for row, (_, seq, k) in enumerate(active):
             sid = seq.seq_id
             token_rows[sid].append(tokens[row:row + 1].clone())
@@ -220,7 +245,9 @@ class SpeculativeEngine:
             logits_j = self.adapter.mtp_logits(out_h)
             if draft_scale != 1.0:
                 logits_j = logits_j / draft_scale
-            tokens_j = self._sample_draft_rows(logits_j, s_seqs)
+            tokens_j = self._sample_draft_rows(
+                logits_j, s_seqs,
+                active_tensors if len(s_seqs) == len(active_seqs) else None)
             for row, (seq, k) in enumerate(step_active):
                 sid = seq.seq_id
                 slot_pos[sid] = positions[row]
@@ -264,7 +291,7 @@ class SpeculativeEngine:
         if any(runner._penalty_active(s) for s in seqs):
             runner._apply_penalties(logits_rows, seqs)
         full_vocab = any(runner._needs_full_vocab_sampling(s) for s in seqs)
-        tensors = runner.prepare_sample(seqs)
+        tensors = self._prepare_sample_cached(seqs)
         tokens = runner.sampler(
             logits_rows,
             tensors["temperatures"],
@@ -279,6 +306,10 @@ class SpeculativeEngine:
         return out
 
     def _row_param_tensors(self, row_params: list[tuple], device) -> tuple:
+        key = (str(device), tuple(tuple(float(v) for v in p) for p in row_params))
+        cached = self._row_param_cache.get(key)
+        if cached is not None:
+            return cached
         temps = torch.tensor([p[0] for p in row_params], dtype=torch.float32,
                              device=device)
         top_ps = torch.tensor([p[1] for p in row_params], dtype=torch.float32,
@@ -287,7 +318,11 @@ class SpeculativeEngine:
                               device=device)
         min_ps = torch.tensor([p[3] for p in row_params], dtype=torch.float32,
                               device=device)
-        return temps, top_ps, top_ks, min_ps
+        result = (temps, top_ps, top_ks, min_ps)
+        if len(self._row_param_cache) >= 16:
+            self._row_param_cache.clear()
+        self._row_param_cache[key] = result
+        return result
 
     @torch.inference_mode()
     def verify(self, seqs: list, drafts: list[list[int]],

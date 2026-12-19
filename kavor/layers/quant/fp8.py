@@ -144,6 +144,84 @@ class Fp8BlockMoeMethod:
         layer.orig_dtype = torch.get_default_dtype()
         layer.weight_block_size = self.weight_block_size
 
+        if getattr(layer, "expert_offload", False):
+            from kavor.engine.expert_store import (
+                ExpertStore,
+                create_offload_placeholder,
+                plan_expert_offload,
+            )
+            components = [
+                ("gate_up_proj", (two_inter, hidden_size), torch.float8_e4m3fn),
+                ("gate_up_scale_inv",
+                 (two_inter // block_n, hidden_size // block_k), torch.float32),
+                ("down_proj", (hidden_size, local_inter), torch.float8_e4m3fn),
+                ("down_scale_inv",
+                 (hidden_size // block_n, local_inter // block_k), torch.float32),
+            ]
+            plan = plan_expert_offload(
+                num_experts, components,
+                getattr(layer, "expert_offload_config", None),
+                tp_size=getattr(layer, "tp_size", 1))
+            if plan is not None:
+                store = ExpertStore(
+                    num_experts, components,
+                    pin_memory=bool(getattr(layer, "pin_host_experts", True)),
+                    expert_ids=plan.offloaded_ids,
+                    label=getattr(layer, "expert_label", ""),
+                )
+                layer.expert_store = store
+                layer.expert_offload_plan = plan
+                slots = plan.total_slots
+                gate_up = nn.Parameter(
+                    torch.empty(slots, two_inter, hidden_size,
+                                dtype=torch.float8_e4m3fn),
+                    requires_grad=False)
+                gate_up.weight_loader = weight_loader
+                layer.gate_up_proj = gate_up
+                gate_up_scale = BlockQuantScaleParameter(
+                    torch.empty(slots, two_inter // block_n,
+                                hidden_size // block_k, dtype=torch.float32),
+                    requires_grad=False)
+                gate_up_scale.weight_loader = weight_loader
+                layer.gate_up_scale_inv = gate_up_scale
+                down = nn.Parameter(
+                    torch.empty(slots, hidden_size, local_inter,
+                                dtype=torch.float8_e4m3fn),
+                    requires_grad=False)
+                down.weight_loader = weight_loader
+                layer.down_proj = down
+                down_scale = BlockQuantScaleParameter(
+                    torch.empty(slots, hidden_size // block_n,
+                                local_inter // block_k, dtype=torch.float32),
+                    requires_grad=False)
+                down_scale.weight_loader = weight_loader
+                layer.down_scale_inv = down_scale
+                layer.expert_slot_tensors = {
+                    "gate_up_proj": layer.gate_up_proj,
+                    "gate_up_scale_inv": layer.gate_up_scale_inv,
+                    "down_proj": layer.down_proj,
+                    "down_scale_inv": layer.down_scale_inv,
+                }
+                return
+
+            store = ExpertStore(
+                num_experts, components,
+                pin_memory=bool(getattr(layer, "pin_host_experts", True)),
+                label=getattr(layer, "expert_label", ""),
+            )
+            layer.expert_store = store
+            create_offload_placeholder(
+                layer, "gate_up_proj", weight_loader, torch.float8_e4m3fn)
+            create_offload_placeholder(
+                layer, "gate_up_scale_inv", weight_loader, torch.float32,
+                scale_parameter=True)
+            create_offload_placeholder(
+                layer, "down_proj", weight_loader, torch.float8_e4m3fn)
+            create_offload_placeholder(
+                layer, "down_scale_inv", weight_loader, torch.float32,
+                scale_parameter=True)
+            return
+
         gate_up = nn.Parameter(
             torch.empty(num_experts, two_inter, hidden_size, dtype=torch.float8_e4m3fn), 
             requires_grad=False
@@ -176,6 +254,16 @@ class Fp8BlockMoeMethod:
     def prepare_kernel(self, layer):
         from kavor.utils.logger import logger
 
+        store = getattr(layer, "expert_store", None)
+        if store is not None:
+            plan = getattr(layer, "expert_offload_plan", None)
+            placement = (f", resident={plan.num_resident}, "
+                         f"cache_slots={plan.cache_slots}" if plan is not None else "")
+            logger.debug(
+                "%sFP8 MoE experts (offload%s): %s",
+                f"{self.prefix}: " if self.prefix else "",
+                placement, store.summary())
+            return
         logger.debug(
             "%sFP8 MoE experts: E=%d gate_up=%s down=%s",
             f"{self.prefix}: " if self.prefix else "",
@@ -185,6 +273,19 @@ class Fp8BlockMoeMethod:
 
     def apply(self, layer, x, topk_ids, topk_weights,
               shared=None, shared_gate=None, wait_event=None):
+        if getattr(layer, "expert_store", None) is not None:
+            cache = getattr(layer, "expert_cache", None)
+            if cache is None:
+                raise RuntimeError(
+                    "MoE expert offload is enabled but the GPU expert cache "
+                    "was not initialized; call setup_expert_offload(model, config) "
+                    "after loading weights and before the KV cache is allocated")
+            from kavor.kernels.moe import fused_moe_offload
+
+            return fused_moe_offload(
+                cache, x, topk_ids, topk_weights,
+                shared, shared_gate, wait_event)
+
         from kavor.kernels.moe import fused_moe
 
         return fused_moe(

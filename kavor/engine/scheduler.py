@@ -12,6 +12,13 @@ class Scheduler:
         self.config = config
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
+        # Fair scheduling without PD disaggregation: when both a prefill queue
+        # and running decode sequences exist, alternate one prefill chunk with
+        # up to decode_steps_per_prefill decode steps.  0 restores strict
+        # prefill priority.
+        self.decode_steps_per_prefill = int(
+            getattr(config, "decode_steps_per_prefill", 0) or 0)
+        self._decode_steps_left = 0
         eos_ids = normalize_eos_token_ids(getattr(config, "eos_token_ids", ()))
         if not eos_ids and getattr(config, "eos", -1) >= 0:
             eos_ids = [int(config.eos)]
@@ -91,65 +98,60 @@ class Scheduler:
         self.running.extendleft(reversed(scheduled_seqs))
         return scheduled_seqs, True
     
-    def schedule_linear_attention(self) -> tuple[list[Sequence], bool]:
-            scheduled_seqs = []
-            num_batched_tokens = 0
-    
-            # prefill
-            skipped = 0
-            while (self.waiting and len(scheduled_seqs) < self.max_num_seqs
-                    and skipped < len(self.waiting)):
-                seq = self.waiting[0]
-                remaining = self.max_num_batched_tokens - num_batched_tokens
-                if remaining == 0:
-                    break
-                if not seq.block_table:
-                    num_cached_blocks, state_ids = self.block_manager.can_allocate_prefill(seq)
-                    if num_cached_blocks == -1:
-                        # 池满时这条新请求暂时拿不到块;轮转到队尾,让后面已经
-                        # 持有块的分块 prefill 继续推进。若直接 break,在没有
-                        # running decode 序列时会落入 _schedule_decode 的空断言。
-                        self.waiting.rotate(-1)
-                        skipped += 1
-                        continue
-                    num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
-                else:
-                    num_tokens = seq.num_tokens - seq.num_cached_tokens
-                if remaining < num_tokens and scheduled_seqs:
-                    break
-                if not seq.block_table:
-                    self.block_manager.allocate_prefill(seq, num_cached_blocks, state_ids)
-                    seq.stats.mark_prefill_start()
-                    if self.block_manager.enable_prefix_cache:
-                        seq.stats.record_prefix_cache(seq.num_cached_tokens)
-                seq.spec_num_tokens = 0
-                # 每段 prefill 停在 chunk 边界上,线性状态才留得下可复用的快照
-                seq.num_scheduled_tokens = self.clamp_tokens(seq, num_tokens, remaining)
-                
-                num_batched_tokens += seq.num_scheduled_tokens
-                if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
-                    seq.status = SequenceStatus.RUNNING             # 毕业:出队进 running，准备 decode
-                    self.waiting.popleft()
-                    self.running.append(seq)
-                elif seq.num_scheduled_tokens < remaining:
-                    self.waiting.rotate(-1)                         # 主动停在 chunk 边界:让路,本步不再回访
-                    skipped += 1
-                else:
-                    pass                                            # 预算耗尽:留在队头,下步优先续算
-                scheduled_seqs.append(seq)
-    
-            if scheduled_seqs:
-                return scheduled_seqs, True
-    
-            # decode
-            return self._schedule_decode()
+    def _finish_prefill_batch(
+        self, scheduled_seqs: list[Sequence],
+    ) -> tuple[list[Sequence], bool]:
+        if scheduled_seqs and self.decode_steps_per_prefill > 0 and (
+                self.running or self.waiting):
+            self._decode_steps_left = self.decode_steps_per_prefill
+        return scheduled_seqs, True
 
-    def schedule_full_attention(self) -> tuple[list[Sequence], bool]:
-        scheduled_seqs = []
+    def _schedule_fallback(self, prefill_fn) -> tuple[list[Sequence], bool]:
+        """Prefill first, then decode; retry prefill after a self-preempt."""
+        batch = prefill_fn()
+        if batch:
+            return self._finish_prefill_batch(batch)
+        batch, is_prefill = self._schedule_decode()
+        if batch:
+            return batch, is_prefill
+        # _schedule_decode may have preempted its last running sequence,
+        # returning its blocks to the pool; retry prefill with those blocks.
+        batch = prefill_fn()
+        if batch:
+            return self._finish_prefill_batch(batch)
+        bm = self.block_manager
+        raise RuntimeError(
+            "no sequence can be scheduled: waiting prompts do not fit in the "
+            f"KV page pool ({len(bm.blocks)} blocks, "
+            f"{bm.num_state_groups} state groups, "
+            f"{len(bm.free_block_ids)} free); lower --max-model-len or raise "
+            "--gpu-memory-utilization")
+
+    def schedule_linear_attention(self) -> tuple[list[Sequence], bool]:
+        if not self.waiting:
+            self._decode_steps_left = 0
+        elif (self.running and self.decode_steps_per_prefill > 0
+              and self._decode_steps_left > 0):
+            self._decode_steps_left -= 1
+            batch, is_prefill = self._schedule_decode()
+            if batch:
+                return batch, is_prefill
+            # Decode preempted all running sequences to free blocks; retry as
+            # prefill below instead of returning an empty step.
+        if self.waiting:
+            batch = self._schedule_prefill_linear()
+            if batch:
+                return self._finish_prefill_batch(batch)
+        return self._schedule_fallback(self._schedule_prefill_linear)
+
+    def _schedule_prefill_linear(self) -> list[Sequence]:
+        scheduled_seqs: list[Sequence] = []
         num_batched_tokens = 0
 
         # prefill
-        while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
+        skipped = 0
+        while (self.waiting and len(scheduled_seqs) < self.max_num_seqs
+                and skipped < len(self.waiting)):
             seq = self.waiting[0]
             remaining = self.max_num_batched_tokens - num_batched_tokens
             if remaining == 0:
@@ -157,7 +159,75 @@ class Scheduler:
             if not seq.block_table:
                 num_cached_blocks, state_ids = self.block_manager.can_allocate_prefill(seq)
                 if num_cached_blocks == -1:
-                    break
+                    # 池满时这条新请求暂时拿不到块;轮转到队尾,让后面已经
+                    # 持有块的分块 prefill 继续推进。
+                    self.waiting.rotate(-1)
+                    skipped += 1
+                    continue
+                num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
+            else:
+                num_tokens = seq.num_tokens - seq.num_cached_tokens
+            if remaining < num_tokens and scheduled_seqs:
+                break
+            if not seq.block_table:
+                self.block_manager.allocate_prefill(seq, num_cached_blocks, state_ids)
+                seq.stats.mark_prefill_start()
+                if self.block_manager.enable_prefix_cache:
+                    seq.stats.record_prefix_cache(seq.num_cached_tokens)
+            seq.spec_num_tokens = 0
+            # 每段 prefill 停在 chunk 边界上,线性状态才留得下可复用的快照
+            seq.num_scheduled_tokens = self.clamp_tokens(seq, num_tokens, remaining)
+
+            num_batched_tokens += seq.num_scheduled_tokens
+            if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
+                seq.status = SequenceStatus.RUNNING             # 毕业:出队进 running，准备 decode
+                self.waiting.popleft()
+                self.running.append(seq)
+            else:
+                # Chunk-level round-robin: even when this chunk used the
+                # whole budget, move it behind other waiting prompts so a
+                # huge prompt cannot head-of-line block the rest.
+                if len(self.waiting) > 1:
+                    self.waiting.rotate(-1)
+                skipped += 1
+            scheduled_seqs.append(seq)
+        return scheduled_seqs
+
+    def schedule_full_attention(self) -> tuple[list[Sequence], bool]:
+        if not self.waiting:
+            self._decode_steps_left = 0
+        elif (self.running and self.decode_steps_per_prefill > 0
+              and self._decode_steps_left > 0):
+            self._decode_steps_left -= 1
+            batch, is_prefill = self._schedule_decode()
+            if batch:
+                return batch, is_prefill
+            # Decode preempted all running sequences to free blocks; retry as
+            # prefill below instead of returning an empty step.
+        if self.waiting:
+            batch = self._schedule_prefill_full()
+            if batch:
+                return self._finish_prefill_batch(batch)
+        return self._schedule_fallback(self._schedule_prefill_full)
+
+    def _schedule_prefill_full(self) -> list[Sequence]:
+        scheduled_seqs: list[Sequence] = []
+        num_batched_tokens = 0
+
+        # prefill (chunk-level round-robin among waiting prompts)
+        skipped = 0
+        while (self.waiting and len(scheduled_seqs) < self.max_num_seqs
+               and skipped < len(self.waiting)):
+            seq = self.waiting[0]
+            remaining = self.max_num_batched_tokens - num_batched_tokens
+            if remaining == 0:
+                break
+            if not seq.block_table:
+                num_cached_blocks, state_ids = self.block_manager.can_allocate_prefill(seq)
+                if num_cached_blocks == -1:
+                    self.waiting.rotate(-1)
+                    skipped += 1
+                    continue
                 num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
             else:
                 num_tokens = seq.num_tokens - seq.num_cached_tokens
@@ -175,13 +245,12 @@ class Scheduler:
                 seq.status = SequenceStatus.RUNNING
                 self.waiting.popleft()
                 self.running.append(seq)
+            else:
+                if len(self.waiting) > 1:
+                    self.waiting.rotate(-1)
+                skipped += 1
             scheduled_seqs.append(seq)
-
-        if scheduled_seqs:
-            return scheduled_seqs, True
-
-        # decode
-        return self._schedule_decode()
+        return scheduled_seqs
 
     def _spec_decode_tokens(self, seq: Sequence) -> int:
         """Speculative draft count for a decode step (0 disables)."""
@@ -213,19 +282,16 @@ class Scheduler:
             seq = self.running.popleft()
             k = self._spec_decode_tokens(seq)
             preempted_self = False
-            # Reserve for the configured draft width even when this step's
-            # uniform k is smaller: MTP context refresh pads its graph rows to
-            # that fixed width and may address those reserved slots.
-            reserve_k = (self.speculative_num_tokens
-                         if self.speculative_method == "mtp" else k)
             while True:
-                needed = self.block_manager.decode_new_blocks(seq, reserve_k)
+                needed = self.block_manager.decode_new_blocks(seq, k)
                 if needed <= len(self.block_manager.free_block_ids):
                     break
                 if self.running:
                     self.preempt(self.running.pop())
                     continue
                 if k > 0:
+                    # Shrink this step's draft width instead of preempting when
+                    # fewer reserved positions would fit in the free blocks.
                     k -= 1
                     continue
                 self.preempt(seq)
@@ -238,7 +304,11 @@ class Scheduler:
             seq.spec_num_tokens = k
             self.block_manager.allocate_decode_blocks(seq, needed)
             scheduled_seqs.append(seq)
-        assert scheduled_seqs
+        if not scheduled_seqs:
+            # No running sequence fit.  They have all been moved back to
+            # waiting (with blocks returned); callers retry prefill, which can
+            # use the freed blocks instead of crashing on an empty decode.
+            return [], False
         # Verify graphs/captured repair assume a uniform suffix width across
         # the batch; use the conservative common draft count.
         if self.speculative_method == "mtp":

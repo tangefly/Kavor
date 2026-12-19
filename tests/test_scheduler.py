@@ -557,3 +557,194 @@ def test_cacheless_budget_admits_one_sequence_at_a_time(make_seq, make_config):
 
     batch, _ = sched.schedule()
     assert batch == [second]
+
+
+# ---------------------------------------------------------------- fair scheduling
+
+def test_fair_scheduler_interleaves_prefill_and_decode_linear(make_seq, make_config):
+    sched = linear_scheduler(
+        make_config, max_num_batched_tokens=4, num_kvcache_blocks=64,
+        decode_steps_per_prefill=2)
+    decode_seq = make_seq([1, 2], max_tokens=100)
+    prefill_seq = make_seq(list(range(10)), max_tokens=2)
+    sched.add(decode_seq)
+    sched.add(prefill_seq)
+
+    batch, is_prefill = sched.schedule()
+    assert is_prefill and batch == [decode_seq]
+    sched.postprocess(batch, [5], True)
+    assert list(sched.running) == [decode_seq]
+    assert list(sched.waiting) == [prefill_seq]
+
+    # One prefill chunk followed by two decode steps, repeatedly.
+    pattern = []
+    for _ in range(9):
+        if sched.is_finished():
+            break
+        batch, is_prefill = sched.schedule()
+        assert batch
+        pattern.append(is_prefill)
+        sched.postprocess(batch, [5] * len(batch), is_prefill)
+    assert pattern[:8] == [False, False, True, False, False, True, False, False]
+    # Both queues made progress: prefill_seq reached RUNNING.
+    assert prefill_seq.status == SequenceStatus.RUNNING
+
+
+def test_fair_scheduler_interleaves_prefill_and_decode_full(make_seq, make_config):
+    sched = Scheduler(make_config(
+        max_num_batched_tokens=4, num_kvcache_blocks=64,
+        decode_steps_per_prefill=1))
+    decode_seq = make_seq([1, 2], max_tokens=100)
+    prefill_seq = make_seq(list(range(8)), max_tokens=2)
+    sched.add(decode_seq)
+    sched.add(prefill_seq)
+    batch, is_prefill = sched.schedule()
+    assert is_prefill and batch == [decode_seq]
+    sched.postprocess(batch, [5], True)
+    # After the prefill chunk that graduates decode_seq, credit=1 -> one
+    # decode, then one prefill chunk, etc.
+    pattern = []
+    for _ in range(6):
+        batch, is_prefill = sched.schedule()
+        pattern.append(is_prefill)
+        sched.postprocess(batch, [5] * len(batch), is_prefill)
+    # seq2's second chunk finishes its prompt; after that both sequences
+    # decode together (still a decode step).
+    assert pattern == [False, True, False, True, False, False]
+
+
+def test_fair_scheduler_zero_restores_prefill_priority(make_seq, make_config):
+    sched = linear_scheduler(
+        make_config, max_num_batched_tokens=4, num_kvcache_blocks=64,
+        decode_steps_per_prefill=0)
+    decode_seq = make_seq([1, 2], max_tokens=100)
+    prefill_seq = make_seq(list(range(10)), max_tokens=2)
+    sched.add(decode_seq)
+    sched.add(prefill_seq)
+    batch, is_prefill = sched.schedule()
+    assert is_prefill and batch == [decode_seq]
+    sched.postprocess(batch, [5], True)
+    # Legacy behavior: all remaining prefill chunks run before decode resumes.
+    prefills = 0
+    while prefill_seq.status == SequenceStatus.WAITING:
+        batch, is_prefill = sched.schedule()
+        assert is_prefill and batch == [prefill_seq]
+        sched.postprocess(batch, [5], True)
+        prefills += 1
+    assert prefills == 3
+    batch, is_prefill = sched.schedule()
+    assert not is_prefill and decode_seq in batch and prefill_seq in batch
+
+
+def test_prefill_chunks_round_robin_between_waiting_linear(make_seq, make_config):
+    sched = linear_scheduler(
+        make_config, max_num_batched_tokens=4, num_kvcache_blocks=64,
+        decode_steps_per_prefill=0)
+    seq_a = make_seq(list(range(12)), max_tokens=2)
+    seq_b = make_seq(list(range(100, 112)), max_tokens=2)
+    sched.add(seq_a)
+    sched.add(seq_b)
+    order = []
+    for _ in range(6):
+        batch, is_prefill = sched.schedule()
+        assert is_prefill and len(batch) == 1
+        seq = batch[0]
+        order.append("a" if seq is seq_a else "b")
+        sched.postprocess(batch, [5], True)
+    assert order == ["a", "b", "a", "b", "a", "b"]
+
+
+def test_prefill_chunks_round_robin_between_waiting_full(make_seq, make_config):
+    sched = Scheduler(make_config(
+        max_num_batched_tokens=4, num_kvcache_blocks=64,
+        decode_steps_per_prefill=0))
+    seq_a = make_seq(list(range(12)), max_tokens=2)
+    seq_b = make_seq(list(range(100, 112)), max_tokens=2)
+    sched.add(seq_a)
+    sched.add(seq_b)
+    order = []
+    for _ in range(6):
+        batch, is_prefill = sched.schedule()
+        assert is_prefill and len(batch) == 1
+        seq = batch[0]
+        order.append("a" if seq is seq_a else "b")
+        sched.postprocess(batch, [5], True)
+    assert order == ["a", "b", "a", "b", "a", "b"]
+
+
+def test_fair_decode_self_preempt_retries_prefill_instead_of_asserting(
+        make_seq, make_config):
+    """池满时 fairness decode 若把 running 全部抢占,下一步必须回退 prefill,不能空断言。"""
+    sched = linear_scheduler(
+        make_config,
+        num_kvcache_blocks=16,
+        max_num_batched_tokens=4,
+        decode_steps_per_prefill=1,
+    )
+    bm = sched.block_manager
+    seq_a = make_seq([1, 2, 3, 4], max_tokens=10)
+    sched.add(seq_a)
+    batch, is_prefill = sched.schedule()
+    assert is_prefill and batch == [seq_a]
+    sched.postprocess(batch, [5], True)
+    assert seq_a.status == SequenceStatus.RUNNING
+    assert len(seq_a.block_table) == 1
+
+    # Put a second prompt into a partially-prefilled waiting state so it holds
+    # blocks without being in running. Disable the fair interleave briefly.
+    sched.decode_steps_per_prefill = 0
+    sched._decode_steps_left = 0
+    seq_b = make_seq(list(range(10)), max_tokens=2)
+    sched.add(seq_b)
+    batch, is_prefill = sched.schedule()
+    assert is_prefill and batch == [seq_b]
+    sched.postprocess(batch, [5], True)
+    assert seq_b.status == SequenceStatus.WAITING and seq_b.block_table
+
+    # Exhaust the remaining free blocks: seq_a's next decode step needs a new
+    # KV block, but none is available and the pool has no other victim.
+    filler = [bm.allocate_block() for _ in range(len(bm.free_block_ids))]
+    assert not bm.free_block_ids
+    assert bm.decode_new_blocks(seq_a, 0) > 0
+    sched.decode_steps_per_prefill = 1
+    sched._decode_steps_left = 1
+
+    batch, is_prefill = sched.schedule()
+    assert batch and is_prefill                    # fell back to prefill
+    assert batch[0] in (seq_a, seq_b)
+    sched.postprocess(batch, [5], True)
+    assert seq_a.status == SequenceStatus.WAITING   # self-preempted, no crash
+
+    for block_id in filler:
+        bm._release_block(block_id)
+    assert drive(sched) and seq_a.is_finished and seq_b.is_finished
+
+
+def test_decode_shrinks_draft_width_before_preempting(make_seq, make_config):
+    """MTP decode 缺块时先降到更小的 draft width;k=0 能装下就不必自抢占。"""
+    sched = linear_scheduler(
+        make_config,
+        num_kvcache_blocks=8,
+        max_num_batched_tokens=16,
+        speculative_method="mtp",
+        speculative_num_tokens=2,
+        max_model_len=64,
+        decode_steps_per_prefill=1,
+    )
+    bm = sched.block_manager
+    seq = make_seq(list(range(6)), max_tokens=4)
+    sched.add(seq)
+    assert prefill(sched, seq) == [4, 2]           # stops at block boundary 4
+    # prompt 6 tokens -> 2 KV blocks + 2 state blocks; after prefill len is 7.
+    assert seq.num_tokens == 7 and len(seq.block_table) == 2
+    filler = [bm.allocate_block() for _ in range(len(bm.free_block_ids))]
+    assert not bm.free_block_ids
+    # k=2 would need a 3rd KV block; k=1 still fits the two existing blocks.
+    assert bm.decode_new_blocks(seq, 2) == 1
+    assert bm.decode_new_blocks(seq, 1) == 0
+
+    batch, is_prefill = sched.schedule()
+    assert not is_prefill and batch == [seq]
+    assert seq.spec_num_tokens == 1
+    for block_id in filler:
+        bm._release_block(block_id)

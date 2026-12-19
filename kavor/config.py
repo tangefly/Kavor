@@ -1,9 +1,25 @@
+import hashlib
 import json
 import os
+import re
 import socket
 from dataclasses import dataclass, field
 
 from kavor.models.configuration_auto import AutoConfig
+
+
+def default_expert_profile_path(model: str, tensor_parallel_size: int = 1) -> str:
+    """Default expert heat profile path shared by --expert-profile[-save]."""
+    base = os.environ.get("KAVOR_CACHE_DIR")
+    if not base:
+        base = os.path.join(os.path.expanduser("~"), ".cache", "kavor")
+    model_path = os.path.abspath(str(model))
+    raw_name = os.path.basename(os.path.normpath(model_path)) or "model"
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_name).strip("._") or "model"
+    digest = hashlib.sha1(model_path.encode("utf-8")).hexdigest()[:8]
+    return os.path.join(
+        base, "expert_profiles",
+        f"{name}-{digest}-tp{int(tensor_parallel_size)}.json")
 
 
 def free_port() -> int:
@@ -51,6 +67,10 @@ class Config:
     # Batching and sequence limits.
     max_num_batched_tokens: int = 16384
     max_num_seqs: int = 512
+    # PD 未分离时的公平调度:当 waiting(prefill) 与 running(decode) 同时存在时,
+    # 每调度 1 个 prefill chunk 后穿插运行 decode_steps_per_prefill 个 decode step;
+    # 0 表示关闭(恢复严格 prefill 优先)。
+    decode_steps_per_prefill: int = 8
     max_model_len: int = 4096
 
     # Text-only serving for multimodal checkpoints: disables multimodal
@@ -98,6 +118,47 @@ class Config:
     # 读取模型目录里的 safetensors 分片文件(需要模型目录在 SSD 上且服务期间不被改动)。
     ngram_disk_offload: bool = False
 
+    # MoE 专家 offload(P0/P1):路由专家权重先落到 host store,GPU 只保留有限
+    # slot 缓存,miss 时从 host 拷回 GPU 计算(swap-only)。开启后强制 eager;
+    # 与 MTP 同时开启时 MTP 同样走 eager 路径。
+    expert_offload: bool = False
+    # 部分专家卸载预算(GiB):所有 TP rank 合计的 host 侧专家内存上限;设置后
+    # 只把超过该预算的部分专家放到 host store,其余专家仍常驻 GPU。
+    # None 表示沿用全量 offload 路径(由 GPU cache 大小决定 slot)。
+    cpu_offload_gb: float | None = None
+    # GPU 专家缓存总预算(GiB);None 表示按空闲显存自动规划(一半 free memory)。
+    expert_cache_gb: float | None = None
+    # 每层最多 GPU slot 数;None 表示不额外限制(受 expert_cache_gb / 专家总数限制)。
+    max_gpu_experts: int | None = None
+    # auto: direct 模式自动启用 adaptive，其他模式默认 lru。
+    expert_cache_policy: str = "auto"
+    expert_profile: str | None = None
+    # P3: 退出时把自适应/运行期学到的热专家排序写成 profile（JSON）。
+    expert_profile_save: str | None = None
+    # 周期性原子保存 profile 的 forward step 间隔; 0 表示只在退出时保存。
+    expert_profile_save_every: int = 256
+    # P3 adaptive tier knobs: 每 adapt_every 个 forward step 触发一轮热度衰减
+    # 与换入换出; decay 为每轮热度衰减因子; swaps 为每层每轮最多换入专家数;
+    # margin/min_heat 控制晋升门槛,避免抖动。
+    expert_adapt_every: int = 8
+    expert_adapt_decay: float = 0.95
+    expert_adapt_swaps: int = 2
+    # 热度覆盖率低于阈值时每层每轮允许的批量换入上限(快速适配新话题)。
+    expert_adapt_burst_swaps: int = 16
+    expert_adapt_margin: float = 1.5
+    expert_adapt_min_heat: float = 1.0
+    pin_host_experts: bool = True
+    # offloaded expert 执行方式。swap=全部 H2D 回 GPU; cpu=全部 miss 由 CPU 计算;
+    # hybrid=按行数/比例在 CPU 与 PCIe/GPU 之间分流; direct=GPU kernel 通过 UVA
+    # 零拷贝直接读取 pinned host 专家(无逐层 host 同步,兼容整模型 CUDA Graph)。
+    expert_offload_mode: str = "swap"
+    # CPU expert 线程池线程数;None 表示按物理核数/TP 自动分配。
+    cpu_moe_threads: int | None = None
+    # hybrid 模式下走 PCIe/GPU 的 miss 专家比例(0..1);None 表示自动(按行数)。
+    pcie_frac: float | None = None
+    # 严格确定性模式:只允许 GPU swap(不使用 CPU 浮点计算)。
+    offload_deterministic: bool = False
+
     # Model loading. 默认允许模型目录里的自定义 config / tokenizer 代码;
     # 只加载可信来源的本地模型,--no-trust-remote-code 可以关掉。
     trust_remote_code: bool = True
@@ -109,6 +170,65 @@ class Config:
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
         assert self.mm_cache_size_gb >= 0, "mm_cache_size_gb must be non-negative"
+        if self.decode_steps_per_prefill < 0:
+            raise ValueError("decode_steps_per_prefill must be non-negative")
+        if self.cpu_offload_gb is not None and self.cpu_offload_gb <= 0:
+            raise ValueError("cpu_offload_gb must be positive")
+        if self.cpu_offload_gb is not None and not self.expert_offload:
+            # Specifying a host expert budget implies offload is wanted.
+            self.expert_offload = True
+        if self.expert_cache_gb is not None and self.expert_cache_gb <= 0:
+            raise ValueError("expert_cache_gb must be positive")
+        if self.max_gpu_experts is not None and self.max_gpu_experts <= 0:
+            raise ValueError("max_gpu_experts must be positive")
+        if self.expert_cache_policy not in ("auto", "lru", "adaptive", "static"):
+            raise ValueError(
+                f"expert_cache_policy must be auto/lru/adaptive/static, got "
+                f"{self.expert_cache_policy!r}")
+        if self.expert_adapt_burst_swaps < 0:
+            raise ValueError("expert_adapt_burst_swaps must be non-negative")
+        if self.expert_adapt_every <= 0:
+            raise ValueError("expert_adapt_every must be positive")
+        if self.expert_profile_save_every < 0:
+            raise ValueError("expert_profile_save_every must be non-negative")
+        if not 0.0 < self.expert_adapt_decay <= 1.0:
+            raise ValueError("expert_adapt_decay must be in (0, 1]")
+        if self.expert_adapt_swaps < 0:
+            raise ValueError("expert_adapt_swaps must be non-negative")
+        if self.expert_adapt_margin < 1.0:
+            raise ValueError("expert_adapt_margin must be >= 1")
+        if self.expert_adapt_min_heat < 0:
+            raise ValueError("expert_adapt_min_heat must be non-negative")
+        if self.expert_offload_mode not in ("swap", "cpu", "hybrid", "direct"):
+            raise ValueError(
+                f"expert_offload_mode must be swap/cpu/hybrid/direct, got "
+                f"{self.expert_offload_mode!r}")
+        if self.expert_cache_policy == "auto":
+            self.expert_cache_policy = (
+                "adaptive" if self.expert_offload_mode == "direct" else "lru")
+        if self.cpu_moe_threads is not None and self.cpu_moe_threads <= 0:
+            raise ValueError("cpu_moe_threads must be positive")
+        if self.pcie_frac is not None and not 0.0 <= self.pcie_frac <= 1.0:
+            raise ValueError("pcie_frac must be between 0 and 1")
+        if self.offload_deterministic:
+            if not self.expert_offload:
+                raise ValueError("offload_deterministic requires expert_offload")
+            if self.expert_offload_mode != "swap":
+                raise ValueError(
+                    "offload_deterministic requires expert_offload_mode='swap' "
+                    "(CPU arithmetic differs from GPU at the last bits)")
+        # Optional-value CLI flags use "" (or True from Python callers) as the
+        # "use the default cache location" sentinel.
+        if self.expert_profile is True or self.expert_profile == "":
+            self.expert_profile = default_expert_profile_path(
+                self.model, self.tensor_parallel_size)
+        if self.expert_profile_save is True or self.expert_profile_save == "":
+            self.expert_profile_save = default_expert_profile_path(
+                self.model, self.tensor_parallel_size)
+        if self.expert_profile and not os.path.isfile(self.expert_profile):
+            raise ValueError(
+                f"expert profile not found: {self.expert_profile} "
+                "(run once with --expert-profile-save to create it)")
 
         self.rdzv_port = self.rdzv_port if self.rdzv_port > 0 else free_port()
         if self.disable_cache:
@@ -144,6 +264,21 @@ class Config:
         self.text_config.ngram_disk_offload = self.ngram_disk_offload
 
         self._resolve_speculative_config()
+        # Model constructors read these runtime switches from their text config.
+        offload_fields = (
+            "expert_offload", "cpu_offload_gb", "expert_cache_gb", "max_gpu_experts",
+            "expert_cache_policy", "expert_profile", "expert_profile_save",
+            "expert_profile_save_every",
+            "expert_adapt_every", "expert_adapt_decay", "expert_adapt_swaps",
+            "expert_adapt_burst_swaps",
+            "expert_adapt_margin", "expert_adapt_min_heat",
+            "pin_host_experts",
+            "expert_offload_mode", "cpu_moe_threads", "pcie_frac",
+            "offload_deterministic",
+        )
+        for config in (self.text_config, self.hf_config):
+            for name in offload_fields:
+                setattr(config, name, getattr(self, name))
 
     def _resolve_speculative_config(self):
         """Normalize speculative settings and expose them to the model loader.
@@ -199,6 +334,7 @@ class Config:
             f"max_model_len={self.max_model_len}, "
             f"max_num_batched_tokens={self.max_num_batched_tokens}, "
             f"max_num_seqs={self.max_num_seqs}, "
+            f"decode_steps_per_prefill={self.decode_steps_per_prefill}, "
             f"gpu_memory_utilization={self.gpu_memory_utilization}, "
             f"kvcache_block_size={self.kvcache_block_size}, "
             f"num_kvcache_blocks={self.num_kvcache_blocks}, "
@@ -216,6 +352,17 @@ class Config:
             f"speculative_num_tokens={self.speculative_num_tokens}, "
             f"speculative_draft_logit_scale={self.speculative_draft_logit_scale}, "
             f"ngram_disk_offload={self.ngram_disk_offload}, "
+            f"expert_offload={self.expert_offload}, "
+            f"cpu_offload_gb={self.cpu_offload_gb}, "
+            f"expert_cache_gb={self.expert_cache_gb}, "
+            f"max_gpu_experts={self.max_gpu_experts}, "
+            f"expert_cache_policy={self.expert_cache_policy}, "
+            f"expert_profile={self.expert_profile}, "
+            f"pin_host_experts={self.pin_host_experts}, "
+            f"expert_offload_mode={self.expert_offload_mode}, "
+            f"cpu_moe_threads={self.cpu_moe_threads}, "
+            f"pcie_frac={self.pcie_frac}, "
+            f"offload_deterministic={self.offload_deterministic}, "
             f"trust_remote_code={self.trust_remote_code}, "
             f"rdzv_port={self.rdzv_port}"
         )

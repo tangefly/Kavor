@@ -1507,7 +1507,7 @@ class NemoChonkClampedReLU2MLP(nn.Module):
 class NemoChonkMxfp4Experts(nn.Module):
     """Packed MXFP4 routed experts (non-gated, latent space)."""
 
-    def __init__(self, config):
+    def __init__(self, config, moe_layer_idx: int | None = None):
         super().__init__()
         self.num_experts = config.n_routed_experts
         self.latent = config.moe_latent_size
@@ -1518,6 +1518,72 @@ class NemoChonkMxfp4Experts(nn.Module):
         assert self.intermediate % self.tp_size == 0
         self.local_intermediate = self.intermediate // self.tp_size
         E, L, I = self.num_experts, self.latent, self.local_intermediate
+        self.expert_offload = bool(getattr(config, "expert_offload", False))
+        self.pin_host_experts = bool(getattr(config, "pin_host_experts", True))
+        self.moe_layer_idx = moe_layer_idx
+        self.expert_label = (
+            f"layer{moe_layer_idx}" if moe_layer_idx is not None else "")
+        self.expert_store = None
+        self.expert_offload_plan = None
+        self.expert_slot_tensors = None
+        self.expert_cache = None
+        self._resident_slot: dict[int, int] = {}
+        if self.expert_offload:
+            from kavor.engine.expert_store import ExpertStore, plan_expert_offload
+
+            components = [
+                ("w1_weight", (I, L // 2), torch.uint8),
+                ("w1_scale", (I, L // 32), torch.uint8),
+                ("w2_weight", (L, I // 2), torch.uint8),
+                ("w2_scale", (L, I // 32), torch.uint8),
+            ]
+            plan = plan_expert_offload(
+                E, components, config, tp_size=self.tp_size,
+                layer_idx=moe_layer_idx)
+            if plan is not None:
+                self.expert_store = ExpertStore(
+                    E, components, pin_memory=self.pin_host_experts,
+                    expert_ids=plan.offloaded_ids, label="")
+                self.expert_offload_plan = plan
+                self._resident_slot = {
+                    int(e): slot for slot, e in enumerate(plan.resident_ids)}
+                slots = plan.total_slots
+                self.register_buffer(
+                    "w1_weight",
+                    torch.empty(slots, I, L // 2, dtype=torch.uint8),
+                    persistent=True)
+                self.register_buffer(
+                    "w1_scale",
+                    torch.empty(slots, I, L // 32, dtype=torch.uint8),
+                    persistent=True)
+                self.register_buffer(
+                    "w2_weight",
+                    torch.empty(slots, L, I // 2, dtype=torch.uint8),
+                    persistent=True)
+                self.register_buffer(
+                    "w2_scale",
+                    torch.empty(slots, L, I // 32, dtype=torch.uint8),
+                    persistent=True)
+                self.expert_slot_tensors = {
+                    "w1_weight": self.w1_weight,
+                    "w1_scale": self.w1_scale,
+                    "w2_weight": self.w2_weight,
+                    "w2_scale": self.w2_scale,
+                }
+                return
+
+            self.expert_store = ExpertStore(
+                E, components, pin_memory=self.pin_host_experts, label="")
+            # Keep lightweight CPU placeholders so attribute access / state
+            # inspection still works without allocating full CUDA buffers.
+            for name, dtype in (
+                ("w1_weight", torch.uint8), ("w1_scale", torch.uint8),
+                ("w2_weight", torch.uint8), ("w2_scale", torch.uint8),
+            ):
+                self.register_buffer(
+                    name, torch.empty(0, dtype=dtype, device="cpu"),
+                    persistent=True)
+            return
         self.register_buffer(
             "w1_weight",
             torch.empty(E, I, L // 2, dtype=torch.uint8), persistent=True)
@@ -1536,39 +1602,58 @@ class NemoChonkMxfp4Experts(nn.Module):
         e = int(expert)
         if proj == "w1" and kind == "weight":
             start = self.tp_rank * self.local_intermediate
-            dst = self.w1_weight[e]
+            name = "w1_weight"
             src = loaded_weight.narrow(0, start, self.local_intermediate)
-            assert dst.shape == src.shape, (dst.shape, src.shape)
-            dst.copy_(src)
         elif proj == "w1" and kind == "weight_scale":
             start = self.tp_rank * self.local_intermediate
-            dst = self.w1_scale[e]
+            name = "w1_scale"
             src = loaded_weight.narrow(0, start, self.local_intermediate)
-            assert dst.shape == src.shape, (dst.shape, src.shape)
-            dst.copy_(src)
         elif proj == "w2" and kind == "weight":
             local_bytes = self.local_intermediate // 2
             start = self.tp_rank * local_bytes
-            dst = self.w2_weight[e]
+            name = "w2_weight"
             src = loaded_weight[:, start:start + local_bytes]
-            assert dst.shape == src.shape, (dst.shape, src.shape)
-            dst.copy_(src)
         elif proj == "w2" and kind == "weight_scale":
             local_scales = self.local_intermediate // 32
             start = self.tp_rank * local_scales
-            dst = self.w2_scale[e]
+            name = "w2_scale"
             src = loaded_weight[:, start:start + local_scales]
-            assert dst.shape == src.shape, (dst.shape, src.shape)
-            dst.copy_(src)
         else:
             raise ValueError(f"unknown expert tensor {proj}.{kind}")
 
+        store = getattr(self, "expert_store", None)
+        if store is not None and store.has_expert(e):
+            dst_spec = store.specs[name]
+            assert tuple(src.shape) == dst_spec.shape, (src.shape, dst_spec.shape)
+            store.load_component(e, name, src)
+            return
+        slot = self._resident_slot.get(e, e)
+        dst = getattr(self, name)[slot]
+        assert dst.shape == src.shape, (dst.shape, src.shape)
+        if src.device != dst.device:
+            src = src.to(dst.device)
+        dst.copy_(src)
+
     def forward(self, x: torch.Tensor, topk_ids: torch.Tensor,
-                topk_weights: torch.Tensor) -> torch.Tensor:
-        out = mxfp4_fused_moe(
-            x, topk_ids, topk_weights,
-            self.w1_weight, self.w1_scale, self.w2_weight, self.w2_scale,
-            self.clamp)
+                topk_weights: torch.Tensor,
+                route_ready_event: torch.cuda.Event | None = None) -> torch.Tensor:
+        store = getattr(self, "expert_store", None)
+        if store is not None:
+            cache = getattr(self, "expert_cache", None)
+            if cache is None:
+                raise RuntimeError(
+                    "MoE expert offload is enabled but the GPU expert cache "
+                    "was not initialized; call setup_expert_offload(model, config)")
+            from kavor.kernels.mxfp4_moe import mxfp4_fused_moe_offload
+
+            out = mxfp4_fused_moe_offload(
+                cache, x, topk_ids, topk_weights, self.clamp,
+                route_ready_event=route_ready_event)
+        else:
+            out = mxfp4_fused_moe(
+                x, topk_ids, topk_weights,
+                self.w1_weight, self.w1_scale, self.w2_weight, self.w2_scale,
+                self.clamp)
         if self.tp_size > 1:
             dist.all_reduce(out)
         return out
@@ -1577,7 +1662,8 @@ class NemoChonkMxfp4Experts(nn.Module):
 class NemoChonkMoE(nn.Module):
     """Latent shortcut MoE: router + latent projections + experts + shared MLP."""
 
-    def __init__(self, config, quant_config=None, plain_shortcut: bool = False):
+    def __init__(self, config, quant_config=None, plain_shortcut: bool = False,
+                 moe_layer_idx: int | None = None):
         super().__init__()
         hidden = config.hidden_size
         latent = config.moe_latent_size
@@ -1606,7 +1692,8 @@ class NemoChonkMoE(nn.Module):
         self.routed_expert_down_proj = Int8Linear(hidden, latent)
         self.routed_expert_norm = RMSNorm(latent, eps=config.rms_norm_eps)
         self.routed_expert_up_proj = Int8Linear(latent, hidden)
-        self.experts = NemoChonkMxfp4Experts(config)
+        self.experts = NemoChonkMxfp4Experts(
+            config, moe_layer_idx=moe_layer_idx)
         # The shared expert runs on a side stream while routed experts execute
         # on the main stream. Its row-parallel all-reduce is deferred to the
         # main stream: issuing collectives from two CUDA streams on the same
@@ -1678,7 +1765,9 @@ class NemoChonkMoE(nn.Module):
             done.record(stream)
         if route_done is not None:
             main.wait_event(route_done)
-        routed = self.experts(routed_in, topk_ids, topk_w)          # fp32 latent
+        routed = self.experts(
+            routed_in, topk_ids, topk_w,
+            route_ready_event=route_done)          # fp32 latent
         routed = routed.to(torch.bfloat16) if routed.dtype != torch.bfloat16 else routed
         routed = self.routed_expert_norm(routed)
         routed = self.routed_expert_up_proj(routed)
@@ -1701,7 +1790,8 @@ class NemoChonkMoE(nn.Module):
 
 
 class NemoChonkDecoderLayer(nn.Module):
-    def __init__(self, config, layer_idx: int, quant_config=None):
+    def __init__(self, config, layer_idx: int, quant_config=None,
+                 moe_layer_idx: int | None = None):
         super().__init__()
         self.layer_idx = layer_idx
         self.mixer_type = config.layer_types[layer_idx]
@@ -1726,7 +1816,8 @@ class NemoChonkDecoderLayer(nn.Module):
             self.post_attention_layernorm = RMSNorm(hidden, eps=config.rms_norm_eps)
             self.ffn_wide_residual = WideResidualConnection(num_streams, max_forget)
             if self.ffn_type == "moe":
-                self.mlp = NemoChonkMoE(config, quant_config)
+                self.mlp = NemoChonkMoE(
+                    config, quant_config, moe_layer_idx=moe_layer_idx)
             elif self.ffn_type == "dense":
                 self.mlp = NemoChonkClampedReLU2MLP(
                     config, config.intermediate_size)
@@ -1776,10 +1867,17 @@ class NemoChonkTextModel(nn.Module):
         self.residual_in_fp32 = bool(getattr(config, "residual_in_fp32", False))
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size, config.hidden_size)
-        self.layers = nn.ModuleList([
-            NemoChonkDecoderLayer(config, i, quant_config)
-            for i in range(config.num_hidden_layers)
-        ])
+        layers = []
+        moe_idx = 0
+        ffn_types = getattr(config, "ffn_layer_types", None) or []
+        for i in range(config.num_hidden_layers):
+            is_moe = i < len(ffn_types) and ffn_types[i] == "moe"
+            layers.append(NemoChonkDecoderLayer(
+                config, i, quant_config,
+                moe_layer_idx=moe_idx if is_moe else None))
+            if is_moe:
+                moe_idx += 1
+        self.layers = nn.ModuleList(layers)
         self.wide_residual_readout = WideResidualReadout(self.num_streams)
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -1936,6 +2034,7 @@ class NemoChonkForCausalLM(nn.Module):
     requires_kv_cache = True
     needs_prefill_block_table = True
     supports_cuda_graph = True
+    supports_direct_expert_offload = True
     disable_decode_fp8 = True
     supports_mtp = True
     # The MTP head's logits are slightly sharper than the target's; softening
@@ -2031,6 +2130,9 @@ class NemoChonkForCausalLM(nn.Module):
             mtp_config.dsa_fp8_kv_cache = bool(
                 getattr(text_config, "dsa_fp8_kv_cache", False))
             mtp_config.speculative_method = "none"
+            # MTP is disabled alongside expert offload (P1); keep this guard
+            # so a future P3 enablement does not accidentally offload MTP.
+            mtp_config.expert_offload = False
             self.mtp = NemoChonkMTP(mtp_config, quant_config)
             self.mtp_depth = int(
                 getattr(text_config, "mtp_depth", 0)

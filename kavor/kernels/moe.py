@@ -1,4 +1,5 @@
 import os
+from time import perf_counter
 
 import torch
 import torch.nn.functional as F
@@ -59,6 +60,17 @@ def moe_align_block_size(
     if HAS_TRITON and topk_ids.is_cuda and num_experts <= 2048:
         return moe_align_block_size_triton(topk_ids, num_experts, block_m)
     return moe_align_block_size_torch(topk_ids, num_experts, block_m)
+
+
+def build_host_moe_alignment(host_ids, num_experts, device=None):
+    """Deterministic CPU alignment so host can map routes to aligned rows."""
+    block_m = pick_block_m(host_ids.numel())
+    sorted_ids, expert_ids, slot_rows = moe_align_block_size_torch(
+        host_ids, num_experts, block_m)
+    aligned = (sorted_ids, expert_ids, slot_rows)
+    if device is not None:
+        aligned = tuple(t.to(device) for t in aligned)
+    return aligned, slot_rows
 
 
 def moe_align_block_size_torch(topk_ids, num_experts, block_m):
@@ -274,17 +286,20 @@ def moe_align_block_size_triton(topk_ids, num_experts, block_m):
 
 @triton.jit
 def moe_gate_up_kernel(
-    x_ptr, sid_ptr, eid_ptr, w_ptr, s_ptr, out_ptr,
+    x_ptr, sid_ptr, eid_ptr, slot_ptr, w_ptr, s_ptr, out_ptr,
     num_tokens, hidden_size, local_inter, inter_blocks,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,      # tile width over the intermediate dim
     BLOCK_K: tl.constexpr,      # K tile; 128 on the scale path
     HAS_SCALE: tl.constexpr,
+    HAS_SLOT_MAP: tl.constexpr,
 ):
     """Grouped gate/up GEMM + ``silu(gate) * up``, one tile per program.
 
     Each program computes the matching gate and up N-tiles in one K sweep and
     stores the activated result, so the 2L-wide intermediate never hits HBM.
+    With ``HAS_SLOT_MAP`` the expert id is translated through ``slot_ptr`` to a
+    GPU cache slot; ``slot < 0`` skips blocks not resident in this wave.
     Grid: (NB, local_inter / BLOCK_N); out is [NB * BLOCK_M, local_inter].
     """
     pid_m = tl.program_id(0)
@@ -292,6 +307,12 @@ def moe_gate_up_kernel(
     expert = tl.load(eid_ptr + pid_m)
     if expert < 0:      # no valid tokens in this (tail padding) block
         return
+    if HAS_SLOT_MAP:
+        slot = tl.load(slot_ptr + expert)
+        if slot < 0:
+            return
+    else:
+        slot = expert
 
     rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     slot_tokens = tl.load(sid_ptr + rows)
@@ -300,7 +321,7 @@ def moe_gate_up_kernel(
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
 
-    e_off = expert.to(tl.int64)
+    e_off = slot.to(tl.int64)
     gate_w = w_ptr + e_off * (2 * local_inter) * hidden_size
     up_w = gate_w + local_inter * hidden_size
     wg_ptrs = gate_w + offs_k[:, None] + offs_n[None, :] * hidden_size
@@ -340,12 +361,13 @@ def moe_gate_up_kernel(
 
 @triton.jit
 def moe_down_kernel(
-    x2_ptr, sid_ptr, eid_ptr, w_ptr, s_ptr, out_ptr,
+    x2_ptr, sid_ptr, eid_ptr, slot_ptr, w_ptr, s_ptr, out_ptr,
     num_tokens, hidden_size, local_inter,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,      # tile width over the hidden dim
     BLOCK_K: tl.constexpr,      # K tile over the inter dim
     HAS_SCALE: tl.constexpr,
+    HAS_SLOT_MAP: tl.constexpr,
 ):
     """Grouped down GEMM, one result row per aligned slot.
 
@@ -353,8 +375,9 @@ def moe_down_kernel(
         x2_ptr:      [NB * BLOCK_M, L] bf16, silu(gate) * up per aligned row.
         sid_ptr:     [NB * BLOCK_M] int32, token index per aligned row.
         eid_ptr:     [NB] int32, expert per block (-1 = skip).
-        w_ptr:       [E, H, L] down weights.
-        s_ptr:       [E, H/128, L/128] fp32 block scales, or a dummy pointer
+        slot_ptr:    [E] int32 expert -> GPU slot map (or dummy when disabled).
+        w_ptr:       [S, H, L] down weights (S = E without offload).
+        s_ptr:       [S, H/128, L/128] fp32 block scales, or a dummy pointer
                      when HAS_SCALE is false.
         num_tokens:  runtime T.
         hidden_size: runtime H.
@@ -371,6 +394,12 @@ def moe_down_kernel(
     expert = tl.load(eid_ptr + pid_m)
     if expert < 0:
         return
+    if HAS_SLOT_MAP:
+        slot = tl.load(slot_ptr + expert)
+        if slot < 0:
+            return
+    else:
+        slot = expert
 
     rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     slot_tokens = tl.load(sid_ptr + rows)
@@ -378,7 +407,7 @@ def moe_down_kernel(
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
 
-    e_off = expert.to(tl.int64)
+    e_off = slot.to(tl.int64)
     w_base = w_ptr + e_off * hidden_size * local_inter
     w_ptrs = w_base + offs_k[:, None] + offs_n[None, :] * local_inter
     x2_ptrs = x2_ptr + rows[:, None] * local_inter + offs_k[None, :]
@@ -491,6 +520,148 @@ def pick_num_stages(block_k: int, block_n: int) -> int:
     return 2 if block_k >= 128 else 3
 
 
+class TritonMoePlan:
+    """Reusable buffers/metadata for one MoE forward (shared across waves)."""
+
+    __slots__ = (
+        "x", "num_tokens", "hidden_size", "num_experts", "local_inter",
+        "has_scale", "top_k", "block_m", "num_blocks", "sorted_ids",
+        "expert_ids", "slot_rows", "gate_block_n", "gate_block_k",
+        "down_block_n", "down_block_k", "num_warps", "inter_blocks", "act",
+        "slot_out",
+    )
+
+
+def prepare_moe_triton_plan(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    gate_up_proj: torch.Tensor,
+    gate_up_scale: torch.Tensor | None,
+    down_proj: torch.Tensor,
+    down_scale: torch.Tensor | None,
+    *,
+    num_experts: int | None = None,
+    alignment: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+) -> TritonMoePlan:
+    """Align routes and allocate the per-forward buffers for Triton MoE."""
+    num_tokens, hidden_size = x.shape
+    slot_count, two_inter, _ = gate_up_proj.shape
+    local_inter = two_inter // 2
+    num_experts = int(num_experts) if num_experts is not None else int(slot_count)
+    has_scale = gate_up_scale is not None
+    assert x.dtype == torch.bfloat16, (
+        f"MoE kernel only supports bf16 activations, got {x.dtype}")
+
+    num_slots = num_tokens * topk_ids.shape[1]
+    block_m = pick_block_m(num_slots)
+    if alignment is None:
+        sorted_ids, expert_ids, slot_rows = moe_align_block_size(
+            topk_ids, num_experts, block_m)
+    else:
+        sorted_ids, expert_ids, slot_rows = alignment
+    num_blocks = expert_ids.numel()
+    gate_block_n, gate_block_k = pick_gate_up_block_sizes(
+        local_inter, hidden_size, has_scale)
+    down_block_n, down_block_k = pick_block_sizes(
+        local_inter, hidden_size, has_scale)
+    # gate/up 只开 4 warps:实测 16k prefill(BLOCK_M=64)改 8 warps 反而慢 ~5%
+    # (N 方向只有 32 宽,多出来的 warp 吃不满 tile)。down 的 N 是 128,宽 tile 用 8。
+    num_warps = 4 if block_m <= 16 else 8
+
+    plan = TritonMoePlan()
+    plan.x = x
+    plan.num_tokens = num_tokens
+    plan.hidden_size = hidden_size
+    plan.num_experts = num_experts
+    plan.local_inter = local_inter
+    plan.has_scale = has_scale
+    plan.top_k = topk_ids.shape[1]
+    plan.block_m = block_m
+    plan.num_blocks = num_blocks
+    plan.sorted_ids = sorted_ids
+    plan.expert_ids = expert_ids
+    plan.slot_rows = slot_rows
+    plan.gate_block_n = gate_block_n
+    plan.gate_block_k = gate_block_k
+    plan.down_block_n = down_block_n
+    plan.down_block_k = down_block_k
+    plan.num_warps = num_warps
+    plan.inter_blocks = two_inter // 128
+    # Offload waves fill every live expert block exactly once across waves.
+    plan.act = torch.empty(
+        (num_blocks * block_m, local_inter), dtype=x.dtype, device=x.device)
+    # Per-slot expert output. No zero-fill and no atomics: the unpermute pass
+    # reads a token's top_k rows and sums them deterministically.
+    plan.slot_out = torch.empty(
+        (num_blocks * block_m, hidden_size), dtype=x.dtype, device=x.device)
+    return plan
+
+
+def launch_moe_triton_wave(
+    plan: TritonMoePlan,
+    gate_up_proj: torch.Tensor,
+    gate_up_scale: torch.Tensor | None,
+    down_proj: torch.Tensor,
+    down_scale: torch.Tensor | None,
+    expert_slot_map: torch.Tensor | None = None,
+) -> None:
+    """Run gate/up + down for one wave (all mapped experts for single-pass)."""
+    x = plan.x
+    has_scale = plan.has_scale
+    slot_arg = expert_slot_map if expert_slot_map is not None else plan.expert_ids
+    has_slot_map = expert_slot_map is not None
+    moe_gate_up_kernel[(plan.num_blocks, plan.local_inter // plan.gate_block_n)](
+        x, plan.sorted_ids, plan.expert_ids, slot_arg, gate_up_proj,
+        gate_up_scale if has_scale else x,
+        plan.act,
+        plan.num_tokens, plan.hidden_size, plan.local_inter, plan.inter_blocks,
+        BLOCK_M=plan.block_m, BLOCK_N=plan.gate_block_n, BLOCK_K=plan.gate_block_k,
+        HAS_SCALE=has_scale,
+        HAS_SLOT_MAP=has_slot_map,
+        num_warps=4,
+        num_stages=pick_gate_up_num_stages(
+            plan.gate_block_n, plan.gate_block_k, plan.block_m),
+    )
+    moe_down_kernel[(plan.num_blocks, plan.hidden_size // plan.down_block_n)](
+        plan.act, plan.sorted_ids, plan.expert_ids, slot_arg, down_proj,
+        down_scale if has_scale else x,
+        plan.slot_out,
+        plan.num_tokens, plan.hidden_size, plan.local_inter,
+        BLOCK_M=plan.block_m, BLOCK_N=plan.down_block_n, BLOCK_K=plan.down_block_k,
+        HAS_SCALE=has_scale,
+        HAS_SLOT_MAP=has_slot_map,
+        num_warps=plan.num_warps,
+        num_stages=pick_num_stages(plan.down_block_k, plan.down_block_n),
+    )
+
+
+def finish_moe_triton_plan(
+    plan: TritonMoePlan,
+    topk_weights: torch.Tensor,
+    shared: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+    wait_event: torch.cuda.Event | None = None,
+) -> torch.Tensor:
+    x = plan.x
+    out = torch.empty(
+        (plan.num_tokens, plan.hidden_size), dtype=x.dtype, device=x.device)
+    unpermute_block_n = pick_unpermute_block_n(plan.hidden_size)
+    has_shared = shared is not None
+    if wait_event is not None:
+        # Let the shared expert (aux stream) overlap the routed GEMMs, then
+        # make the unpermute pass wait for it before reading `shared`.
+        torch.cuda.current_stream().wait_event(wait_event)
+    moe_unpermute_sum_kernel[(plan.num_tokens, plan.hidden_size // unpermute_block_n)](
+        plan.slot_out, plan.slot_rows, topk_weights, out,
+        shared if has_shared else x,
+        shared_gate if has_shared else x,
+        plan.hidden_size, TOP_K=plan.top_k, BLOCK_N=unpermute_block_n,
+        HAS_SHARED=has_shared,
+        num_warps=4,
+    )
+    return out
+
+
 def moe_forward_triton(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -502,73 +673,18 @@ def moe_forward_triton(
     shared: torch.Tensor | None = None,
     shared_gate: torch.Tensor | None = None,
     wait_event: torch.cuda.Event | None = None,
+    expert_slot_map: torch.Tensor | None = None,
+    num_experts: int | None = None,
 ) -> torch.Tensor:
     """Triton implementation of fused_moe (same contract, returns bf16)."""
-    num_tokens, hidden_size = x.shape
-    num_experts, two_inter, _ = gate_up_proj.shape
-    local_inter = two_inter // 2
-    has_scale = gate_up_scale is not None
-    assert x.dtype == torch.bfloat16, (
-        f"MoE kernel only supports bf16 activations, got {x.dtype}")
-
-    num_slots = num_tokens * topk_ids.shape[1]
-    block_m = pick_block_m(num_slots)
-    sorted_ids, expert_ids, slot_rows = moe_align_block_size(
-        topk_ids, num_experts, block_m)
-    num_blocks = expert_ids.numel()
-    gate_block_n, gate_block_k = pick_gate_up_block_sizes(
-        local_inter, hidden_size, has_scale)
-    down_block_n, down_block_k = pick_block_sizes(
-        local_inter, hidden_size, has_scale)
-    # gate/up 只开 4 warps:实测 16k prefill(BLOCK_M=64)改 8 warps 反而慢 ~5%
-    # (N 方向只有 32 宽,多出来的 warp 吃不满 tile)。down 的 N 是 128,宽 tile 用 8。
-    num_warps = 4 if block_m <= 16 else 8
-
-    act = torch.empty(
-        (num_blocks * block_m, local_inter), dtype=x.dtype, device=x.device)
-    moe_gate_up_kernel[(num_blocks, local_inter // gate_block_n)](
-        x, sorted_ids, expert_ids, gate_up_proj,
-        gate_up_scale if has_scale else x,
-        act,
-        num_tokens, hidden_size, local_inter, two_inter // 128,
-        BLOCK_M=block_m, BLOCK_N=gate_block_n, BLOCK_K=gate_block_k,
-        HAS_SCALE=has_scale,
-        num_warps=4,
-        num_stages=pick_gate_up_num_stages(gate_block_n, gate_block_k, block_m),
-    )
-
-    # Per-slot expert output. No zero-fill and no atomics: the unpermute pass
-    # reads a token's top_k rows and sums them deterministically.
-    slot_out = torch.empty(
-        (num_blocks * block_m, hidden_size), dtype=x.dtype, device=x.device)
-    moe_down_kernel[(num_blocks, hidden_size // down_block_n)](
-        act, sorted_ids, expert_ids, down_proj,
-        down_scale if has_scale else x,
-        slot_out,
-        num_tokens, hidden_size, local_inter,
-        BLOCK_M=block_m, BLOCK_N=down_block_n, BLOCK_K=down_block_k,
-        HAS_SCALE=has_scale,
-        num_warps=num_warps,
-        num_stages=pick_num_stages(down_block_k, down_block_n),
-    )
-
-    out = torch.empty((num_tokens, hidden_size), dtype=x.dtype, device=x.device)
-    unpermute_block_n = pick_unpermute_block_n(hidden_size)
-    top_k = topk_ids.shape[1]
-    has_shared = shared is not None
-    if wait_event is not None:
-        # Let the shared expert (aux stream) overlap the routed GEMMs, then
-        # make the unpermute pass wait for it before reading `shared`.
-        torch.cuda.current_stream().wait_event(wait_event)
-    moe_unpermute_sum_kernel[(num_tokens, hidden_size // unpermute_block_n)](
-        slot_out, slot_rows, topk_weights, out,
-        shared if has_shared else x,
-        shared_gate if has_shared else x,
-        hidden_size, TOP_K=top_k, BLOCK_N=unpermute_block_n,
-        HAS_SHARED=has_shared,
-        num_warps=4,
-    )
-    return out
+    plan = prepare_moe_triton_plan(
+        x, topk_ids, gate_up_proj, gate_up_scale, down_proj, down_scale,
+        num_experts=num_experts)
+    launch_moe_triton_wave(
+        plan, gate_up_proj, gate_up_scale, down_proj, down_scale,
+        expert_slot_map)
+    return finish_moe_triton_plan(
+        plan, topk_weights, shared, shared_gate, wait_event)
 
 
 def dequant_weight(weight: torch.Tensor, scale: torch.Tensor | None) -> torch.Tensor:
@@ -592,14 +708,24 @@ def torch_fused_moe(
     gate_up_scale: torch.Tensor | None,
     down_proj: torch.Tensor,
     down_scale: torch.Tensor | None,
+    expert_slot_map: torch.Tensor | None = None,
+    num_experts: int | None = None,
 ) -> torch.Tensor:
     """Pure-torch reference/fallback (loops over experts).
 
     Has host syncs (``nonzero``/``numel``), so it cannot run in a CUDA graph.
-    Use it for CPU, unit tests, and debugging. Returns fp32.
+    Use it for CPU, unit tests, and debugging. Returns fp32.  With
+    ``expert_slot_map`` the weight tensors hold GPU cache slots and experts
+    mapped to ``-1`` are skipped.
     """
     num_tokens, hidden_size = x.shape
-    num_experts = gate_up_proj.shape[0]
+    slot_count = gate_up_proj.shape[0]
+    if expert_slot_map is not None:
+        slot_ids = expert_slot_map.detach().to("cpu").reshape(-1).tolist()
+        num_experts = int(num_experts) if num_experts is not None else len(slot_ids)
+    else:
+        slot_ids = list(range(int(num_experts) if num_experts is not None else slot_count))
+        num_experts = len(slot_ids)
     local_inter = gate_up_proj.shape[1] // 2
     gate_up_proj_dequant = dequant_weight(gate_up_proj, gate_up_scale)
     down_proj_dequant = dequant_weight(down_proj, down_scale)
@@ -607,12 +733,15 @@ def torch_fused_moe(
     xf = x.float()
     out = torch.zeros((num_tokens, hidden_size), dtype=torch.float32, device=x.device)
     for expert in range(num_experts):
+        slot = slot_ids[expert]
+        if slot < 0:
+            continue
         token_idx, slot_idx = torch.where(topk_ids == expert)
         if token_idx.numel() == 0:
             continue
         h = xf[token_idx]
-        gate, up = (h @ gate_up_proj_dequant[expert].T).split(local_inter, dim=-1)
-        y = (F.silu(gate) * up) @ down_proj_dequant[expert].T
+        gate, up = (h @ gate_up_proj_dequant[slot].T).split(local_inter, dim=-1)
+        y = (F.silu(gate) * up) @ down_proj_dequant[slot].T
         y = y * topk_weights[token_idx, slot_idx].float()[:, None]
         out.index_add_(0, token_idx, y)
     return out
@@ -629,26 +758,142 @@ def fused_moe(
     shared: torch.Tensor | None = None,
     shared_gate: torch.Tensor | None = None,
     wait_event: torch.cuda.Event | None = None,
+    expert_slot_map: torch.Tensor | None = None,
+    num_experts: int | None = None,
 ) -> torch.Tensor:
     """MoE expert forward: x (T, H) -> (T, H) in the activation dtype.
 
     ``gate_up_proj`` is (E, 2*L, H) with gate rows first and up rows second,
     matching the fused-linear layout used elsewhere in kavor. TP slices the
     intermediate dim; each rank computes its own shard and the caller does the
-    all_reduce. The Triton path writes bf16 directly (the torch fallback still
-    returns fp32, matching the reference accumulation).
+    all_reduce. With ``expert_slot_map`` the tensors hold S cache slots and the
+    map translates expert id -> slot (``-1`` skips the expert). The Triton path
+    writes bf16 directly (the torch fallback still returns fp32, matching the
+    reference accumulation).
     """
     assert x.dim() == 2 and gate_up_proj.dim() == 3
     if os.environ.get("KAVOR_MOE_TORCH"):
         # Debug/diffing: force the pure-torch reference (host sync, no CUDA graph).
         return torch_fused_moe(
             x, topk_ids, topk_weights, gate_up_proj, gate_up_scale,
-            down_proj, down_scale)
+            down_proj, down_scale, expert_slot_map, num_experts)
     if not (HAS_TRITON and x.is_cuda):
         return torch_fused_moe(
             x, topk_ids, topk_weights, gate_up_proj, gate_up_scale,
-            down_proj, down_scale)
+            down_proj, down_scale, expert_slot_map, num_experts)
     return moe_forward_triton(
         x.contiguous(), topk_ids, topk_weights,
         gate_up_proj, gate_up_scale, down_proj, down_scale,
-        shared, shared_gate, wait_event)
+        shared, shared_gate, wait_event, expert_slot_map, num_experts)
+
+
+def _scatter_cpu_outputs(target, out_host, rows_host):
+    """Copy CPU route outputs into aligned rows of a GPU/CPU slot buffer."""
+    rows = torch.as_tensor(rows_host, dtype=torch.long, device="cpu")
+    vals = out_host.to(dtype=target.dtype, device=target.device)
+    if target.is_cuda:
+        rows = rows.to(target.device)
+    target.index_copy_(0, rows, vals)
+
+
+def _run_cpu_fp8_outputs(cache, cpu_plan, x_cpu):
+    from kavor.engine.cpu_moe import fp8_moe_host
+
+    store = cache.store
+    gate_up = [store.component_view(e, "gate_up_proj")
+               for e in cpu_plan.experts]
+    gate_up_scale = [store.component_view(e, "gate_up_scale_inv")
+                     for e in cpu_plan.experts]
+    down = [store.component_view(e, "down_proj")
+            for e in cpu_plan.experts]
+    down_scale = [store.component_view(e, "down_scale_inv")
+                  for e in cpu_plan.experts]
+    hidden = store.specs["gate_up_proj"].shape[1]
+    local_inter = store.specs["down_proj"].shape[1]
+    return fp8_moe_host(
+        x_cpu, gate_up, gate_up_scale, down, down_scale,
+        cpu_plan.route_experts, cpu_plan.route_tokens,
+        local_inter, hidden, nthreads=cache.cpu_threads)
+
+
+def fused_moe_offload(
+    cache,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    shared: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+    wait_event: torch.cuda.Event | None = None,
+) -> torch.Tensor:
+    """MoE forward backed by ExpertCache (P1 swap + P2 CPU/hybrid)."""
+    if getattr(cache, "offload_mode", None) == "direct":
+        raise NotImplementedError(
+            "expert_offload_mode='direct' is only implemented for the MXFP4 "
+            "NemoChonk path; use swap/cpu/hybrid for FP8 MoE")
+    if x.shape[0] == 0:
+        return torch.empty_like(x)
+    host_ids = cache.sync_routing(topk_ids)
+    dispatch = cache.plan_dispatch(host_ids)
+    waves, cpu_plan = dispatch.waves, dispatch.cpu
+    if not waves and cpu_plan is None:
+        return torch.zeros_like(x)
+    slots = cache.slot_tensors
+    gate_up = slots["gate_up_proj"]
+    gate_up_scale = slots.get("gate_up_scale_inv")
+    down = slots["down_proj"]
+    down_scale = slots.get("down_scale_inv")
+    if HAS_TRITON and x.is_cuda and not os.environ.get("KAVOR_MOE_TORCH"):
+        alignment = None
+        slot_rows_host = None
+        x_cpu = None
+        if cpu_plan is not None:
+            alignment, slot_rows_host = build_host_moe_alignment(
+                host_ids, cache.num_experts, x.device)
+            x_cpu = x.detach().to("cpu", dtype=torch.float32)
+        plan = prepare_moe_triton_plan(
+            x.contiguous(), topk_ids, gate_up, gate_up_scale, down, down_scale,
+            num_experts=cache.num_experts, alignment=alignment)
+        for wave_idx, wave in enumerate(waves):
+            slot_map = cache.acquire_wave(wave, first_wave=wave_idx == 0)
+            launch_moe_triton_wave(
+                plan, gate_up, gate_up_scale, down, down_scale, slot_map)
+        if cpu_plan is not None:
+            t0 = perf_counter()
+            out_cpu = _run_cpu_fp8_outputs(cache, cpu_plan, x_cpu)
+            flat = torch.tensor(
+                cpu_plan.route_flat, dtype=torch.long, device="cpu")
+            rows = slot_rows_host[flat]
+            _scatter_cpu_outputs(plan.slot_out, out_cpu, rows)
+            cache.stats.cpu_time += perf_counter() - t0
+        return finish_moe_triton_plan(
+            plan, topk_weights, shared, shared_gate, wait_event)
+    # Pure-torch fallback (CPU / debug).
+    out = None
+    for wave_idx, wave in enumerate(waves):
+        slot_map = cache.acquire_wave(wave, first_wave=wave_idx == 0)
+        part = torch_fused_moe(
+            x, topk_ids, topk_weights, gate_up, gate_up_scale, down, down_scale,
+            slot_map, cache.num_experts)
+        out = part if out is None else out + part
+    if cpu_plan is not None:
+        t0 = perf_counter()
+        x_cpu = x.detach().to("cpu", dtype=torch.float32)
+        out_cpu = _run_cpu_fp8_outputs(cache, cpu_plan, x_cpu)
+        tok = torch.tensor(
+            cpu_plan.route_tokens, dtype=torch.long, device="cpu")
+        flat = torch.tensor(
+            cpu_plan.route_flat, dtype=torch.long, device="cpu")
+        w = topk_weights.detach().reshape(-1).to("cpu").float()[flat]
+        y = out_cpu * w[:, None]
+        if x.device.type != "cpu":
+            tok = tok.to(x.device)
+            y = y.to(x.device)
+        part = torch.zeros(
+            (x.shape[0], x.shape[1]), dtype=torch.float32, device=x.device)
+        part.index_add_(0, tok, y)
+        out = part if out is None else out + part
+        cache.stats.cpu_time += perf_counter() - t0
+    if out is None:
+        out = torch.zeros(
+            (x.shape[0], x.shape[1]), dtype=torch.float32, device=x.device)
+    return out

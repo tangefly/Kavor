@@ -137,6 +137,12 @@ class BlockManager:
             else:
                 num_cached_blocks = len(chain)
             num_needed_blocks -= sum(1 for _, block_id in chain[:num_cached_blocks] if block_id in self.used_block_ids)
+            if state_ids is not None:
+                # A cached linear-state snapshot is held on top of the new state
+                # blocks; count snapshot pages that currently sit in the free list.
+                num_needed_blocks += sum(
+                    1 for block_id in state_ids
+                    if block_id not in self.used_block_ids)
         num_needed_blocks = resident_blocks_per_seq(num_needed_blocks, self.num_state_groups)
         # lack of enough blocks for prefill
         if len(self.free_block_ids) < num_needed_blocks:

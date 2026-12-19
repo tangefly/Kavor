@@ -1,3 +1,4 @@
+import os
 import pickle
 from multiprocessing.shared_memory import SharedMemory
 from multiprocessing.synchronize import Event
@@ -8,6 +9,14 @@ from tqdm.auto import tqdm
 
 from kavor.config import Config
 from kavor.engine.cache_pool import CachePool
+from kavor.engine.expert_store import (
+    adaptive_update_experts,
+    log_expert_offload_stats,
+    reset_expert_offload_stats,
+    save_expert_profile,
+    setup_expert_offload,
+    wait_pending_expert_copies,
+)
 from kavor.engine.mm_assembler import MMInputAssembler
 from kavor.engine.mm_cache import MMCache
 from kavor.engine.sequence import Sequence
@@ -62,6 +71,43 @@ class ModelRunner:
                 logger.info(
                     "This model disables CUDA graphs: its forward still has host-side "
                     "synchronization. KV cache / chunked prefill are unaffected.")
+        self.expert_offload = bool(getattr(config, "expert_offload", False))
+        self._expert_offload_log_interval = int(
+            os.environ.get("KAVOR_EXPERT_OFFLOAD_LOG_INTERVAL", "0") or 0)
+        self._expert_offload_steps = 0
+        self._expert_adapt_steps = 0
+        self._expert_adapt_every = int(
+            getattr(config, "expert_adapt_every", 0) or 0)
+        self._expert_profile_save_steps = 0
+        self._expert_profile_save_every = int(
+            getattr(config, "expert_profile_save_every", 0) or 0)
+        self.expert_offload_mode = (
+            getattr(config, "expert_offload_mode", "swap") or "swap")
+        self.expert_offload_direct = (
+            self.expert_offload and self.expert_offload_mode == "direct")
+        if self.expert_offload_direct and not getattr(
+                self.model, "supports_direct_expert_offload", False):
+            raise ValueError(
+                "expert_offload_mode='direct' is currently only implemented "
+                "for NemoChonk MXFP4; use swap/cpu/hybrid for this model")
+        if self.expert_offload:
+            if not self.expert_offload_direct:
+                # Dynamic per-layer host sync + expert swapping/CPU results
+                # cannot be captured into the full-model CUDA graphs; those
+                # modes run in eager mode.
+                self.enforce_eager = True
+                self.config.enforce_eager = True
+                if self.enable_log:
+                    logger.info(
+                        "MoE expert offload enabled: CUDA graph disabled, "
+                        "running eager")
+            elif self.enable_log:
+                logger.info(
+                    "MoE expert offload enabled: direct zero-copy host expert "
+                    "access (CUDA graph compatible)")
+            # Allocate GPU expert slots before KV planning so the KV pool sees
+            # the remaining VRAM budget (see allocate_kv_cache).
+            setup_expert_offload(self.model, self.config)
         self.sampler = self.build_sampler()
         self.spec = None
         if getattr(config, "speculative_method", "none") != "none":
@@ -111,6 +157,12 @@ class ModelRunner:
                 self.capture_spec_cudagraph()
             else:
                 self.capture_cudagraph()
+        elif (self.spec is not None and self.expert_offload
+              and not self.expert_offload_direct):
+            # Dynamic host sync/swaps keep the target forward eager, but the
+            # MTP draft head has GPU-resident weights and can still run from
+            # captured graphs (P3 partial graph support for eager offload).
+            self.capture_spec_cudagraph(mtp_only=True)
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)
 
@@ -139,16 +191,29 @@ class ModelRunner:
             dist.barrier()
             if self.rank == 0:
                 self.shm.unlink()
-        if not self.enforce_eager:
-            if hasattr(self, "graphs"):
-                del self.graphs, self.graph_pool
-                del self.graph_block_tables, self.graph_widths_by_bs
-            if self.spec is not None:
-                self.spec_verify_graphs = None
-                self.spec_mtp_refresh_graphs = None
-                self.spec_mtp_decode_graphs = None
-                self.spec_repair_graphs = None
-                self.spec_graph_pool = None
+        if not self.enforce_eager and hasattr(self, "graphs"):
+            del self.graphs, self.graph_pool
+            del self.graph_block_tables, self.graph_widths_by_bs
+        if self.spec is not None:
+            self.spec_verify_graphs = None
+            self.spec_mtp_refresh_graphs = None
+            self.spec_mtp_decode_graphs = None
+            self.spec_repair_graphs = None
+            self.spec_graph_pool = None
+        if self.enable_log and getattr(self, "expert_offload", False):
+            # Heat/host staging tensors were created inside inference_mode
+            # during serving; exit() itself runs outside it.
+            with torch.inference_mode():
+                log_expert_offload_stats(self.model)
+                save_path = getattr(self.config, "expert_profile_save", None)
+                if save_path:
+                    try:
+                        if save_expert_profile(self.model, save_path):
+                            logger.info("Saved expert profile to %s", save_path)
+                    except Exception as exc:  # pragma: no cover - best effort
+                        logger.warning(
+                            "Failed to save expert profile to %s: %s",
+                            save_path, exc)
         torch.cuda.synchronize()
         dist.destroy_process_group()
 
@@ -288,18 +353,19 @@ class ModelRunner:
                 for bs, w in self.graph_combos())
         spec_extra = 0
         if self.spec is not None and not self.enforce_eager:
-            # Verify graphs process (draft+1) rows per sequence and keep their
-            # own captured buffers; budget conservatively alongside the
-            # ordinary decode graph pool.
-            # Width-4 verify graphs share the capture pool with normal decode
-            # graphs; one extra pool's worth covers the wider captured shapes
-            # without over-reserving KV cache capacity at long context.
+            # Only spec graphs are captured when speculative decoding is on
+            # (capture_cudagraph is not called).  The ordinary decode graph
+            # estimate is only used to conservatively size the speculative
+            # capture pool; do not reserve it a second time, otherwise long
+            # context KV capacity silently drops below max_model_len.
             spec_extra = graph_pool * (1 if self.spec.max_spec_tokens <= 3 else 2)
-        reserve = graph_pool + spec_extra + max(prefill_peak, decode_peak)
+            reserve = spec_extra + max(prefill_peak, decode_peak)
+        else:
+            reserve = graph_pool + max(prefill_peak, decode_peak)
         if self.enable_log:
             logger.info(
                 "Reserving %.2f GiB for activations: prefill %.2f GiB, "
-                "decode %.2f GiB at bs=%d, CUDA graph pool %.2f GiB, "
+                "decode %.2f GiB at bs=%d, ordinary graph pool %.2f GiB, "
                 "speculative graph %.2f GiB",
                 reserve / 2**30, prefill_peak / 2**30,
                 decode_peak / 2**30, max_bs, graph_pool / 2**30,
@@ -444,6 +510,8 @@ class ModelRunner:
         sample_tensors: dict[str, torch.Tensor] | None = None,
         force_eager: bool = False,
     ):
+        if self.expert_offload:
+            wait_pending_expert_copies(self.model)
         if is_prefill or self.enforce_eager or force_eager or input_ids.size(0) > self.graph_bs[-1]:
             logits = self.model(input_ids, positions, **(mm_kwargs or {}))
             return self.model.compute_logits(logits)
@@ -542,11 +610,53 @@ class ModelRunner:
                 token_ids = tokens_list if self.rank == 0 else None
             else:
                 token_ids = tokens.tolist() if self.rank == 0 else None
+        if (self.expert_offload and self.enable_log
+                and self._expert_offload_log_interval > 0):
+            self._expert_offload_steps += 1
+            if self._expert_offload_steps % self._expert_offload_log_interval == 0:
+                log_expert_offload_stats(
+                    self.model,
+                    prefix=f"MoE expert offload step {self._expert_offload_steps}",
+                )
         reset_context()
+        self._maybe_adaptive_experts(prefill=is_prefill)
         return token_ids
 
+    def _maybe_adaptive_experts(self, prefill: bool = False):
+        if not self.expert_offload:
+            return
+        if self.enable_log:
+            save_path = getattr(self.config, "expert_profile_save", None)
+            if (save_path and self._expert_profile_save_every > 0):
+                self._expert_profile_save_steps += 1
+                if (self._expert_profile_save_steps
+                        % self._expert_profile_save_every == 0):
+                    try:
+                        if save_expert_profile(self.model, save_path):
+                            logger.debug(
+                                "Periodically saved expert profile to %s",
+                                save_path)
+                    except Exception as exc:  # pragma: no cover
+                        logger.warning(
+                            "Failed to save expert profile to %s: %s",
+                            save_path, exc)
+        if self._expert_adapt_every <= 0 and not prefill:
+            return
+        self._expert_adapt_steps += 1
+        due = prefill or (
+            self._expert_adapt_every > 0
+            and self._expert_adapt_steps % self._expert_adapt_every == 0)
+        if not due:
+            return
+        applied = adaptive_update_experts(self.model)
+        if applied and self.enable_log:
+            logger.debug(
+                "MoE adaptive round applied %d expert swaps (step %d%s)",
+                applied, self._expert_adapt_steps,
+                ", after prefill" if prefill else "")
+
     @torch.inference_mode()
-    def capture_spec_cudagraph(self):
+    def capture_spec_cudagraph(self, mtp_only: bool = False):
         """Capture verify + draft CUDA graphs for fixed-width speculative steps."""
         W = self.spec.max_spec_tokens + 1
         self.spec_verify_W = W
@@ -573,7 +683,7 @@ class ModelRunner:
                 self.cache.linear_padding_slots, dtype=torch.int64, device=dev)
             self.spec_verify_linear_slots = (
                 self.spec_padding_slot_row.unsqueeze(0)
-                .expand(max_bs, -1).contiguous())
+                .expand(max_bs, -1).clone())
         else:
             self.spec_padding_slot_row = None
             self.spec_verify_linear_slots = torch.zeros(
@@ -656,7 +766,7 @@ class ModelRunner:
         for bs, width in pbar:
             rows = bs * W
             # Verify graph only when the GDP recurrent small-W kernel applies.
-            capture_verify = rows <= 64
+            capture_verify = (not mtp_only) and rows <= 64
             if capture_verify:
                 verify_context(bs, width)
                 _ = self.model(self.spec_verify_input_ids[:rows],
@@ -725,7 +835,7 @@ class ModelRunner:
             if self.spec_padding_slot_row is not None:
                 self.spec_repair_slots = (
                     self.spec_padding_slot_row.unsqueeze(0)
-                    .expand(max_bs, -1).contiguous())
+                    .expand(max_bs, -1).clone())
             else:
                 self.spec_repair_slots = torch.zeros(
                     max_bs, G, dtype=torch.int64, device=dev)
@@ -758,11 +868,12 @@ class ModelRunner:
         if self.enable_log:
             logger.info(
                 "Captured %d verify, %d MTP refresh, %d MTP decode, "
-                "%d repair CUDA graphs",
+                "%d repair CUDA graphs%s",
                 len(self.spec_verify_graphs),
                 len(self.spec_mtp_refresh_graphs),
                 len(self.spec_mtp_decode_graphs),
-                len(self.spec_repair_graphs))
+                len(self.spec_repair_graphs),
+                " (MTP-only; target eager)" if mtp_only else "")
 
     def _select_spec_graph(self, graphs, bs, needed_blocks):
         if not graphs:
@@ -893,6 +1004,26 @@ class ModelRunner:
             width *= 4
         return sorted(widths)
 
+    @staticmethod
+    def fine_cuda_graph_block_widths(max_num_blocks: int) -> list[int]:
+        """Finer block-table widths for small batches (bs<=4): cut indexer waste.
+
+        The DSA decode indexer scores ``width * block_size`` keys per row, so
+        4x-wide buckets waste up to 4x work at long contexts (e.g. 65 blocks
+        falling into width 256).  Small batches only add a handful of small
+        graphs, so use 2x-spaced buckets there; larger batches keep the coarse
+        schedule to bound graph-pool memory.
+        """
+        widths = {max_num_blocks}
+        for small in (1, 2):
+            if small <= max_num_blocks:
+                widths.add(small)
+        width = 4
+        while width < max_num_blocks:
+            widths.add(width)
+            width *= 2
+        return sorted(widths)
+
     def graph_batch_sizes(self) -> list[int]:
         """Batch-size buckets used by the captured graphs."""
         sizes = [bs for bs in (1, 2, 4, 8) if bs <= self.plan_bs]
@@ -916,9 +1047,11 @@ class ModelRunner:
         kept so replay still covers the largest schedulable batch.
         """
         max_num_blocks = -(-self.config.max_model_len // self.cache.block_size)
-        widths = self.cuda_graph_block_widths(max_num_blocks)
+        coarse = self.cuda_graph_block_widths(max_num_blocks)
+        fine = self.fine_cuda_graph_block_widths(max_num_blocks)
         combos = []
         for bs in self.graph_batch_sizes():
+            widths = fine if bs <= 4 else coarse
             cap = self.max_blocks_for_bs(bs)
             chosen = [w for w in widths if w <= cap]
             if not chosen or chosen[-1] < cap:
@@ -1008,6 +1141,12 @@ class ModelRunner:
             self.config.max_num_seqs = capacity
         if self.enable_log:
             self.cache.log_summary()
+        if getattr(self, "expert_offload", False):
+            # Profiling runs eager forwards through the offload path; do not
+            # let those synthetic routes pollute serving hit/miss statistics.
+            reset_expert_offload_stats(self.model)
+            self._expert_adapt_steps = 0
+            self._expert_profile_save_steps = 0
 
     def prepare_prefill(self, seqs: list[Sequence]):
         # Sequences that hit a prefix snapshot or just crossed a chunk boundary:
@@ -1395,6 +1534,8 @@ class ModelRunner:
         try:
             mm_kwargs = self.mm_assembler.prepare(seqs)
             sample_tensors = self.prepare_sample(seqs)
+            if self.expert_offload:
+                wait_pending_expert_copies(self.model)
             hidden = self.model(input_ids, positions, **mm_kwargs)
             logits = self.model.compute_logits(hidden)
             if self.cache is not None:
@@ -1457,13 +1598,24 @@ class ModelRunner:
         finally:
             self.mm_assembler.release_pins()
         token_ids = tokens.tolist() if self.rank == 0 else None
+        if (self.expert_offload and self.enable_log
+                and self._expert_offload_log_interval > 0):
+            self._expert_offload_steps += 1
+            if self._expert_offload_steps % self._expert_offload_log_interval == 0:
+                log_expert_offload_stats(
+                    self.model,
+                    prefix=f"MoE expert offload step {self._expert_offload_steps}",
+                )
         reset_context()
+        self._maybe_adaptive_experts(prefill=True)
         return token_ids
 
     @torch.inference_mode()
     def _spec_verify_forward(self, seqs, W, input_ids, positions, slot_mapping,
                              context_lens, cu_q, cu_k, linear_slots,
                              block_tables_expanded, dev):
+        if self.expert_offload:
+            wait_pending_expert_copies(self.model)
         bs = len(seqs)
         rows = bs * W
         needed_blocks = block_tables_expanded.shape[1]
@@ -1649,6 +1801,7 @@ class ModelRunner:
             self.spec.commit_states(
                 seqs, old_cached, result.new_tokens, result.accept_lengths,
                 result.row_indices, hidden)
+            self._maybe_adaptive_experts()
             return result.new_tokens if self.rank == 0 else None
         finally:
             reset_context()

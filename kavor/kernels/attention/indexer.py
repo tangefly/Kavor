@@ -84,6 +84,9 @@ if HAS_TRITON:
     ):
         t = tl.program_id(0).to(tl.int64)
         s0 = tl.program_id(1).to(tl.int64) * BLOCK_S
+        ctx_len = tl.load(context_lens_ptr + t).to(tl.int64)
+        if s0 >= ctx_len:
+            return
         offs_s = s0 + tl.arange(0, BLOCK_S).to(tl.int64)
         offs_h = tl.arange(0, BLOCK_H)
         offs_d = tl.arange(0, BLOCK_D)
@@ -95,7 +98,6 @@ if HAS_TRITON:
             q_ptr + t * q_stride_t + offs_h[:, None] * q_stride_h + offs_d[None, :],
             mask=mask_h[:, None] & mask_d[None, :], other=0.0,
         )
-        ctx_len = tl.load(context_lens_ptr + t).to(tl.int64)
         blk_idx = offs_s // block_size
         in_blk = offs_s % block_size
         phys_blk = tl.load(
@@ -140,6 +142,13 @@ if HAS_TRITON:
         """Score GROUP_T query rows sharing one block table row per program."""
         row0 = tl.program_id(0).to(tl.int64) * GROUP_T
         s0 = tl.program_id(1).to(tl.int64) * BLOCK_S
+        max_ctx = tl.load(context_lens_ptr + row0).to(tl.int64)
+        for gi in tl.static_range(1, GROUP_T):
+            max_ctx = tl.maximum(
+                max_ctx,
+                tl.load(context_lens_ptr + row0 + gi).to(tl.int64))
+        if s0 >= max_ctx:
+            return
         offs_s = s0 + tl.arange(0, BLOCK_S).to(tl.int64)
         offs_h = tl.arange(0, BLOCK_H)
         offs_d = tl.arange(0, BLOCK_D)
@@ -455,7 +464,10 @@ def indexer_decode_scores(
     T, H, D = q.shape
     width = block_table.shape[1]
     max_keys = width * block_size
-    scores = torch.empty((T, max_keys), dtype=torch.float32, device=q.device)
+    # Early-exit programs leave their tail untouched; initialize -inf so padded
+    # keys are never selected by topk (identical semantics to the prior store).
+    scores = torch.full(
+        (T, max_keys), float("-inf"), dtype=torch.float32, device=q.device)
     if T == 0 or max_keys == 0:
         return scores
     fp8 = _is_fp8_dtype(k_cache.dtype)

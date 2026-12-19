@@ -93,6 +93,14 @@ class Qwen3_5MoeExperts(nn.Module):
             f"moe_intermediate_size({self.intermediate_size})不能被 "
             f"tensor_parallel_size={self.tp_size} 整除")
         self.local_intermediate = self.intermediate_size // self.tp_size
+        self.expert_offload = bool(getattr(config, "expert_offload", False))
+        self.pin_host_experts = bool(getattr(config, "pin_host_experts", True))
+        self.expert_label = prefix or "experts"
+        self.expert_offload_config = config
+        self.expert_store = None
+        self.expert_offload_plan = None
+        self.expert_slot_tensors = None
+        self.expert_cache = None
         self.quant_method = (
             quant_config.get_moe_method(prefix)
             if quant_config is not None else UnquantizedMoeMethod())
@@ -108,8 +116,46 @@ class Qwen3_5MoeExperts(nn.Module):
         offset = (0 if shard_id == 0 else self.local_intermediate) // unit
         return offset, local
 
+    def _store_or_resident_stacked(self, param, store, sharded, name):
+        plan = getattr(self, "expert_offload_plan", None)
+        if plan is not None and plan.num_resident:
+            dst = param.data[:plan.num_resident]
+            src = sharded[:plan.num_resident]
+            if src.device != dst.device:
+                src = src.to(dst.device)
+            dst.copy_(src)
+            offloaded_ids = plan.offloaded_ids
+        else:
+            offloaded_ids = range(self.num_experts)
+        for expert in offloaded_ids:
+            store.load_component(expert, name, sharded[expert])
+
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         """融合 3D checkpoint(``experts.gate_up_proj``)的整表加载。"""
+        store = getattr(self, "expert_store", None)
+        if store is not None:
+            if param is self.gate_up_proj or param is self.gate_up_scale_inv:
+                unit = 1 if param is self.gate_up_proj else 128
+                pieces = []
+                for shard_id in (0, 1):
+                    offset, local = self._intermediate_slice(shard_id, unit)
+                    start = self.tp_rank * local + offset
+                    pieces.append(loaded_weight.narrow(1, start, local))
+                sharded = torch.cat(pieces, dim=1)
+                name = "gate_up_proj" if unit == 1 else "gate_up_scale_inv"
+                self._store_or_resident_stacked(
+                    param, store, sharded, name)
+            elif param is self.down_proj or param is self.down_scale_inv:
+                unit = 1 if param is self.down_proj else 128
+                local = self.local_intermediate // unit
+                sharded = loaded_weight.narrow(2, self.tp_rank * local, local)
+                name = "down_proj" if unit == 1 else "down_scale_inv"
+                self._store_or_resident_stacked(
+                    param, store, sharded, name)
+            else:
+                raise RuntimeError("未知的专家参数")
+            return
+
         if param is self.gate_up_proj or param is self.gate_up_scale_inv:
             unit = 1 if param is self.gate_up_proj else 128
             pieces = []
@@ -146,11 +192,39 @@ class Qwen3_5MoeExperts(nn.Module):
             attr = "gate_up_scale_inv" if scale else "gate_up_proj"
         param = getattr(self, attr)
 
+        assert param is not None, f"{proj}.{kind} 出现但专家权重未量化"
+        store = getattr(self, "expert_store", None)
+        if store is not None:
+            in_host = store.has_expert(expert)
+            if in_host:
+                if is_down:
+                    dst = store.component_view(expert, attr)
+                    src = loaded_weight.narrow(1, start, local)
+                else:
+                    offset, _ = self._intermediate_slice(
+                        0 if proj == "gate_proj" else 1, unit)
+                    dst = store.component_view(expert, attr)[offset:offset + local]
+                    src = loaded_weight.narrow(0, start, local)
+            else:
+                if is_down:
+                    dst = param.data[expert]
+                    src = loaded_weight.narrow(1, start, local)
+                else:
+                    offset, _ = self._intermediate_slice(
+                        0 if proj == "gate_proj" else 1, unit)
+                    dst = param.data[expert, offset:offset + local]
+                    src = loaded_weight.narrow(0, start, local)
+            assert dst.shape == src.shape, (
+                f"专家权重形状不匹配:{proj}.{kind} 期望 {tuple(dst.shape)},"
+                f"checkpoint {tuple(src.shape)}")
+            if src.device != dst.device:
+                src = src.to(dst.device)
+            dst.copy_(src)
+            return attr
+
         if is_down:
-            assert param is not None, f"{proj}.{kind} 出现但专家权重未量化"
             dst, src = param.data[expert], loaded_weight.narrow(1, start, local)
         else:
-            assert param is not None, f"{proj}.{kind} 出现但专家权重未量化"
             offset, _ = self._intermediate_slice(0 if proj == "gate_proj" else 1, unit)
             # _intermediate_slice 返回的 offset 已经是 unit(元素 / 128 块)为单位
             dst = param.data[expert, offset:offset + local]
