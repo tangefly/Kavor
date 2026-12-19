@@ -461,6 +461,21 @@ def test_full_pool_skips_the_snapshot_but_sequences_still_finish(make_seq, make_
     assert len(bm.free_block_ids) == 6
 
 
+def test_linear_prefill_skips_unallocatable_head(make_seq, make_config):
+    """池满时队头新请求分不到块,不能让已经持有块的分块 prefill 饿死。"""
+    # 12 块 - 2 个状态组占位块 = 10 可用块;每条 6 token 的 prompt 占
+    # 2 个 KV 块 + 2 个状态块 = 4 块,4 条共需 16 块 > 10,必然出现分不到块的请求。
+    sched = linear_scheduler(
+        make_config, num_kvcache_blocks=12, max_num_batched_tokens=8)
+    seqs = [make_seq(list(range(i * 10 + 1, i * 10 + 7)), max_tokens=4)
+            for i in range(4)]
+    for seq in seqs:
+        sched.add(seq)
+
+    assert drive(sched) and all(seq.is_finished for seq in seqs)
+    assert len(sched.block_manager.free_block_ids) == 10
+
+
 def test_clamp_tokens_unit(make_seq, make_config):
     sched = linear_scheduler(make_config)
 

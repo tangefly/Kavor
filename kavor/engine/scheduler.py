@@ -106,7 +106,12 @@ class Scheduler:
                 if not seq.block_table:
                     num_cached_blocks, state_ids = self.block_manager.can_allocate_prefill(seq)
                     if num_cached_blocks == -1:
-                        break
+                        # 池满时这条新请求暂时拿不到块;轮转到队尾,让后面已经
+                        # 持有块的分块 prefill 继续推进。若直接 break,在没有
+                        # running decode 序列时会落入 _schedule_decode 的空断言。
+                        self.waiting.rotate(-1)
+                        skipped += 1
+                        continue
                     num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
                 else:
                     num_tokens = seq.num_tokens - seq.num_cached_tokens
