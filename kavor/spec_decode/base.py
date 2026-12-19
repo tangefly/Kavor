@@ -37,6 +37,16 @@ class MTPModelAdapter:
                     layer_idx: int = 0) -> torch.Tensor:
         return self.model.mtp_forward(hidden_states, input_ids, layer_idx)
 
+    def mtp_prefill_kv(self, hidden_states: torch.Tensor,
+                       input_ids: torch.Tensor,
+                       layer_idx: int = 0) -> None:
+        """Populate prompt KV caches when MTP outputs are not needed."""
+        fn = getattr(self.model, "mtp_store_prefill_kv", None)
+        if fn is not None:
+            fn(hidden_states, input_ids, layer_idx)
+            return
+        self.mtp_forward(hidden_states, input_ids, layer_idx)
+
     def mtp_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.model.mtp_compute_logits(hidden_states)
 

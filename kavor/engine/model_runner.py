@@ -632,7 +632,8 @@ class ModelRunner:
                 defer_linear_state=True, gdp_input_capture=None,
                 verify_tokens=True,
                 gdp_capture_store=self.spec.capture_store,
-                logits_all=True)
+                logits_all=True,
+                decode_group_size=W)
 
         def refresh_context(bs, width):
             rows = bs * W
@@ -641,7 +642,8 @@ class ModelRunner:
                 slot_mapping=self.spec_refresh_slots[:rows],
                 context_lens=self.spec_refresh_context_lens[:rows],
                 block_tables=self.spec_refresh_bt[width][:rows],
-                linear_slot_ids=None)
+                linear_slot_ids=None,
+                decode_group_size=W)
 
         def decode_context(bs, width):
             set_context(
@@ -1219,9 +1221,9 @@ class ModelRunner:
             gdp_input_capture=None,
             logits_all=False)
         try:
-            out = self.spec.adapter.mtp_forward(
+            self.spec.adapter.mtp_prefill_kv(
                 hidden_cat, input_cat, layer_idx)
-            return list(out.split(lengths, dim=0))
+            return None
         finally:
             reset_context()
 
@@ -1315,7 +1317,8 @@ class ModelRunner:
             bt_cpu, dtype=torch.int32, pin_memory=True).to(
             dev, non_blocking=True)
         set_context(False, slot_mapping=slots, context_lens=lens,
-                    block_tables=block_tables, linear_slot_ids=None)
+                    block_tables=block_tables, linear_slot_ids=None,
+                    decode_group_size=W)
         try:
             out = self.spec.adapter.mtp_forward(hidden, input_ids, layer_idx)
             return out.index_select(0, last_t)
@@ -1539,7 +1542,8 @@ class ModelRunner:
             gdp_input_capture=None,
             verify_tokens=True,
             gdp_capture_store=self.spec.capture_store,
-            logits_all=True)
+            logits_all=True,
+            decode_group_size=W)
         try:
             return self.model(input_ids_t, positions_t)
         finally:

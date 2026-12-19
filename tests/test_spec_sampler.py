@@ -53,3 +53,26 @@ def test_filtered_probabilities_matches_reference():
                           float("-inf"))
     ref = torch.softmax(ref, dim=-1)
     torch.testing.assert_close(probs, ref, rtol=1e-5, atol=1e-6)
+
+
+def test_indexer_multi_query_matches_single():
+    from kavor.kernels.attention.indexer import indexer_decode_scores
+
+    torch.manual_seed(1)
+    T, H, D = 4, 4, 128
+    block_size, width = 64, 4
+    q = torch.randn(T, H, D, device="cuda", dtype=torch.bfloat16)
+    w = torch.rand(T, H, device="cuda", dtype=torch.float32)
+    k_cache = torch.randn(width * block_size, D, device="cuda").to(
+        torch.float8_e4m3fn)
+    k_scale = torch.rand(width * block_size, device="cuda",
+                         dtype=torch.float32) + 0.5
+    block_table = torch.arange(width, device="cuda", dtype=torch.int32)
+    block_table = block_table.unsqueeze(0).repeat(T, 1).contiguous()
+    context_lens = torch.tensor([130, 131, 132, 255], device="cuda",
+                                dtype=torch.int32)
+    args = (q, w, k_cache, block_table, context_lens,
+            block_size * D, D, block_size)
+    ref = indexer_decode_scores(*args, k_scale=k_scale, group_size=1)
+    out = indexer_decode_scores(*args, k_scale=k_scale, group_size=T)
+    torch.testing.assert_close(out, ref)

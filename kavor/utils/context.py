@@ -52,13 +52,16 @@ class Context:
     # Verification needs logits for every query token, not only each
     # sequence's last token.
     logits_all: bool = False
+    # Consecutive decode rows that share one block table row (speculative
+    # verify/refresh); lets the QSA indexer share key-cache loads across rows.
+    decode_group_size: int = 1
 
 _CONTEXT = Context()
 
 def get_context():
     return _CONTEXT
 
-def set_context(is_prefill, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=0, max_seqlen_k=0, slot_mapping=None, context_lens=None, block_tables=None, linear_slot_ids=None, cu_seqlens_q_host=None, cu_seqlens_k_host=None, has_prefix=False, gdn_chunk_indices=None, prefill_token_pos=None, prefill_token_req=None, prefill_token_pos_host=None, prefill_token_req_host=None, defer_linear_state=False, gdp_input_capture=None, verify_tokens=False, gdp_capture_store=None, logits_all=False):
+def set_context(is_prefill, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=0, max_seqlen_k=0, slot_mapping=None, context_lens=None, block_tables=None, linear_slot_ids=None, cu_seqlens_q_host=None, cu_seqlens_k_host=None, has_prefix=False, gdn_chunk_indices=None, prefill_token_pos=None, prefill_token_req=None, prefill_token_pos_host=None, prefill_token_req_host=None, defer_linear_state=False, gdp_input_capture=None, verify_tokens=False, gdp_capture_store=None, logits_all=False, decode_group_size=1):
     global _CONTEXT
     _CONTEXT = Context(
         is_prefill=is_prefill,
@@ -83,6 +86,7 @@ def set_context(is_prefill, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=0
         verify_tokens=verify_tokens,
         gdp_capture_store=gdp_capture_store,
         logits_all=logits_all,
+        decode_group_size=decode_group_size,
     )
 
 def reset_context():

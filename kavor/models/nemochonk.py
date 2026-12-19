@@ -877,14 +877,14 @@ class NemoChonkIndexer(nn.Module):
 
     def forward(self, hidden_normed, block_table, token_positions,
                 token_reqs, slot_mapping, context_lens, is_prefill,
-                k_proj=None):
+                k_proj=None, group_size: int = 1):
         """Returns selected token info or ``None`` for the dense path."""
         if not self.cache_ready or block_table is None or hidden_normed.shape[0] == 0:
             return None
         if not is_prefill:
             return self._forward_decode(
                 hidden_normed, block_table, slot_mapping, context_lens,
-                k_proj=k_proj)
+                k_proj=k_proj, group_size=group_size)
         return self._forward_prefill(
             hidden_normed, block_table, token_positions, token_reqs,
             slot_mapping, k_proj=k_proj)
@@ -898,7 +898,7 @@ class NemoChonkIndexer(nn.Module):
             scale_floor=self.k_amax_floor)
 
     def _forward_decode(self, hidden_normed, block_table, slot_mapping,
-                        context_lens, k_proj=None):
+                        context_lens, k_proj=None, group_size: int = 1):
         T = hidden_normed.shape[0]
         k = self.k_norm(k_proj if k_proj is not None else self.wk(hidden_normed))
         self._write_k_cache(k, slot_mapping)
@@ -913,7 +913,8 @@ class NemoChonkIndexer(nn.Module):
         scores = indexer_decode_scores(
             q, w, self.k_cache, block_table, context_lens,
             self.block_size * self.head_dim, self.head_dim, self.block_size,
-            k_scale=self.k_scale if self.fp8_cache else None)
+            k_scale=self.k_scale if self.fp8_cache else None,
+            group_size=group_size)
         return torch.topk(scores, k=self.topk, dim=-1,
                           sorted=False).indices.to(torch.int32)
 
@@ -1271,7 +1272,8 @@ class NemoChonkDSAAttention(nn.Module):
                 selection = self.indexer(
                     hidden_states, context.block_tables, None, None,
                     context.slot_mapping, context.context_lens, False,
-                    k_proj=idx_k)
+                    k_proj=idx_k,
+                    group_size=getattr(context, "decode_group_size", 1))
 
         if selection is not None:
             block_size = k_cache.shape[1]
@@ -1344,6 +1346,56 @@ class NemoChonkDSAAttention(nn.Module):
                     attn_out = attn_out.squeeze(1)
         attn_out = attn_out.reshape(T, self.q_size)
         return self.o_proj(attn_out)
+
+    def store_kv_only(self, hidden_states: torch.Tensor) -> None:
+        """Write KV/indexer cache rows without computing attention outputs.
+
+        Used for prompt rows whose MTP hidden state is discarded after fill:
+        only the paged K/V and lightning-indexer key entries are observable.
+        """
+        T = hidden_states.shape[0]
+        if T == 0:
+            return
+        fused_kv = getattr(self, "_fused_kv", None)
+        if fused_kv is not None:
+            fw, fs = fused_kv
+            kv = mxfp8_w8a16_linear(hidden_states, fw, fs, None)
+            k = kv[:, :self.kv_size].view(T, 1, self.head_dim)
+            v = kv[:, self.kv_size:2 * self.kv_size].view(
+                T, 1, self.head_dim)
+        else:
+            fused = getattr(self, "_fused_qkv", None)
+            if fused is not None:
+                fw, fs, splits = fused
+                qkv = mxfp8_w8a16_linear(hidden_states, fw, fs, None)
+                q_size, kv_size = splits[0], splits[1]
+                k = qkv[:, q_size:q_size + kv_size].view(
+                    T, 1, self.head_dim)
+                v = qkv[:, q_size + kv_size:q_size + 2 * kv_size].view(
+                    T, 1, self.head_dim)
+            else:
+                k = self.wk(hidden_states).view(T, 1, self.head_dim)
+                v = self.wv(hidden_states).view(T, 1, self.head_dim)
+        context = get_context()
+        k_cache = self.k_cache[0]
+        v_cache = self.v_cache[0]
+        cache_ready = (
+            k_cache.numel() > 0 and v_cache.numel() > 0
+            and context.block_tables is not None
+            and context.slot_mapping is not None
+            and context.slot_mapping.numel() == T)
+        if not cache_ready:
+            return
+        if self.fp8_kv:
+            store_kvcache_fp8(
+                k, v, k_cache, v_cache, context.slot_mapping,
+                self.k_scale, self.v_scale,
+                scale_floor=self.kv_scale_floor)
+        else:
+            store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
+        if self.indexer.cache_ready:
+            idx_k = self.indexer.k_norm(self.indexer.wk(hidden_states))
+            self.indexer._write_k_cache(idx_k, context.slot_mapping)
 
 
 # ---------------------------------------------------------------------------
@@ -1791,6 +1843,16 @@ class NemoChonkMTP(nn.Module):
             hidden_states = layer(hidden_states)
         return self.final_norm(hidden_states)
 
+    def store_prefill_kv(self, inputs_embeds: torch.Tensor,
+                         hidden_states: torch.Tensor,
+                         layer_idx: int = 0) -> None:
+        """Populate MTP KV/indexer caches for prompt rows (outputs unused)."""
+        fused = torch.cat(
+            (self.enorm(inputs_embeds), self.hnorm(hidden_states)), dim=-1)
+        hidden_states = self._project_eh(fused)
+        layer = self.layers[layer_idx]
+        layer.self_attn.store_kv_only(layer.attention_norm(hidden_states))
+
 
 class NemoChonkForCausalLM(nn.Module):
     """Text-only NemoChonk causal LM."""
@@ -1895,6 +1957,13 @@ class NemoChonkForCausalLM(nn.Module):
         """Run one physical MTP block over target hidden states + next tokens."""
         inputs_embeds = self.model.embed_tokens(input_ids)
         return self.mtp(inputs_embeds, hidden_states, layer_idx)
+
+    def mtp_store_prefill_kv(self, hidden_states: torch.Tensor,
+                             input_ids: torch.Tensor,
+                             layer_idx: int = 0) -> None:
+        """Fill draft KV for prompt rows; the MTP output rows are unused."""
+        inputs_embeds = self.model.embed_tokens(input_ids)
+        self.mtp.store_prefill_kv(inputs_embeds, hidden_states, layer_idx)
 
     def mtp_compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # The MTP head shares the target's LM head (checkpoint has no separate
@@ -2422,17 +2491,6 @@ class NemoChonkForCausalLM(nn.Module):
                                 fs = torch.cat(
                                     [m.weight_scale.data for m in mods], dim=0
                                 ).contiguous()
-                                attn._fused_qkv = (fw, fs, tuple(Ns))
-                                for m in mods:
-                                    m.weight = nn.Parameter(
-                                        torch.empty(0, dtype=torch.float8_e4m3fn,
-                                                    device=dev),
-                                        requires_grad=False)
-                                    m.weight_scale = nn.Parameter(
-                                        torch.empty(0, dtype=torch.uint8,
-                                                    device=dev),
-                                        requires_grad=False)
-                                    m.quant_method = None
         if use_tqdm or skipped_count:
             from kavor.utils.logger import logger
             logger.info(

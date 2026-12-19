@@ -125,6 +125,66 @@ if HAS_TRITON:
         )
 
     @triton.jit
+    def _indexer_decode_scores_multi_kernel(
+        q_ptr, weights_ptr, k_cache_ptr, block_table_ptr, context_lens_ptr,
+        scores_ptr, k_scale_ptr,
+        q_stride_t, q_stride_h,
+        block_stride, token_stride,
+        block_table_stride,
+        scores_stride,
+        block_size, max_keys, width,
+        H: tl.constexpr, D: tl.constexpr,
+        BLOCK_H: tl.constexpr, BLOCK_S: tl.constexpr, BLOCK_D: tl.constexpr,
+        FP8_K: tl.constexpr, GROUP_T: tl.constexpr,
+    ):
+        """Score GROUP_T query rows sharing one block table row per program."""
+        row0 = tl.program_id(0).to(tl.int64) * GROUP_T
+        s0 = tl.program_id(1).to(tl.int64) * BLOCK_S
+        offs_s = s0 + tl.arange(0, BLOCK_S).to(tl.int64)
+        offs_h = tl.arange(0, BLOCK_H)
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_h = offs_h < H
+        mask_d = offs_d < D
+        mask_s = offs_s < max_keys
+        blk_idx = offs_s // block_size
+        in_blk = offs_s % block_size
+        phys_blk = tl.load(
+            block_table_ptr + row0 * block_table_stride + blk_idx,
+            mask=mask_s & (blk_idx < width), other=-1,
+        ).to(tl.int64)
+        valid_base = mask_s & (blk_idx < width) & (phys_blk >= 0)
+        row_off = phys_blk * block_stride + in_blk * token_stride
+        k = tl.load(
+            k_cache_ptr + row_off[None, :] + offs_d[:, None],
+            mask=valid_base[None, :] & mask_d[:, None], other=0.0,
+        )
+        if FP8_K:
+            k = k.to(tl.bfloat16)
+            slot = tl.where(valid_base, row_off // D, 0)
+            ks = tl.load(k_scale_ptr + slot, mask=valid_base,
+                         other=1.0).to(tl.float32)
+        for i in tl.static_range(GROUP_T):
+            t = row0 + i
+            q = tl.load(
+                q_ptr + t * q_stride_t
+                + offs_h[:, None] * q_stride_h + offs_d[None, :],
+                mask=mask_h[:, None] & mask_d[None, :], other=0.0,
+            )
+            ctx_len = tl.load(context_lens_ptr + t).to(tl.int64)
+            valid = valid_base & (offs_s < ctx_len)
+            qk = tl.dot(q, k).to(tl.float32)
+            if FP8_K:
+                qk = qk * ks[None, :]
+            qk = tl.maximum(qk, 0.0)
+            w = tl.load(weights_ptr + t * H + offs_h, mask=mask_h, other=0.0)
+            score = tl.sum(qk * w[:, None], axis=0)
+            score = tl.where(valid, score, -float("inf"))
+            tl.store(
+                scores_ptr + t * scores_stride + offs_s,
+                score, mask=mask_s,
+            )
+
+    @triton.jit
     def _indexer_prefill_scores_kernel(
         q_ptr, w_ptr, k_ptr, k_scale_ptr, blocks_ptr, qpos_ptr, scores_ptr,
         q_len, key_start, key_len, num_blocks_bt, block_size,
@@ -389,6 +449,7 @@ def indexer_decode_scores(
     token_stride: int,
     block_size: int,
     k_scale: torch.Tensor | None = None,  # [num_rows] fp32 for FP8 cache
+    group_size: int = 1,
 ) -> torch.Tensor:
     """Return ``[T, W*block_size]`` fp32 indexer scores (graph-safe)."""
     T, H, D = q.shape
@@ -420,21 +481,41 @@ def indexer_decode_scores(
         return scores
     qc = q.contiguous()
     wc = weights.contiguous()
-    _indexer_decode_scores_kernel[(T, triton.cdiv(max_keys, 64))](
-        qc, wc, k_cache, block_table, context_lens, scores,
-        k_scale if fp8 else k_cache,
-        qc.stride(0), qc.stride(1),
-        block_stride, token_stride,
-        block_table.stride(0),
-        scores.stride(0),
-        block_size, max_keys, width,
-        H=H, D=D,
-        BLOCK_H=min(16, triton.next_power_of_2(H)),
-        BLOCK_S=64,
-        BLOCK_D=triton.next_power_of_2(D),
-        FP8_K=fp8,
-        num_warps=4, num_stages=2,
-    )
+    if group_size > 1 and T % group_size == 0:
+        _indexer_decode_scores_multi_kernel[
+            (T // group_size, triton.cdiv(max_keys, 64))
+        ](
+            qc, wc, k_cache, block_table, context_lens, scores,
+            k_scale if fp8 else k_cache,
+            qc.stride(0), qc.stride(1),
+            block_stride, token_stride,
+            block_table.stride(0),
+            scores.stride(0),
+            block_size, max_keys, width,
+            H=H, D=D,
+            BLOCK_H=min(16, triton.next_power_of_2(H)),
+            BLOCK_S=64,
+            BLOCK_D=triton.next_power_of_2(D),
+            FP8_K=fp8,
+            GROUP_T=group_size,
+            num_warps=4, num_stages=2,
+        )
+    else:
+        _indexer_decode_scores_kernel[(T, triton.cdiv(max_keys, 64))](
+            qc, wc, k_cache, block_table, context_lens, scores,
+            k_scale if fp8 else k_cache,
+            qc.stride(0), qc.stride(1),
+            block_stride, token_stride,
+            block_table.stride(0),
+            scores.stride(0),
+            block_size, max_keys, width,
+            H=H, D=D,
+            BLOCK_H=min(16, triton.next_power_of_2(H)),
+            BLOCK_S=64,
+            BLOCK_D=triton.next_power_of_2(D),
+            FP8_K=fp8,
+            num_warps=4, num_stages=2,
+        )
     return scores
 
 
