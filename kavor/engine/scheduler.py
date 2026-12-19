@@ -191,8 +191,10 @@ class Scheduler:
             if seq.top_k > Sampler.CANDIDATE_TOPK:
                 return 0
         room = self.config.max_model_len - 1 - seq.num_cached_tokens
-        remaining = seq.max_tokens - seq.num_completion_tokens
-        return max(0, min(self.speculative_num_tokens, room, remaining - 1))
+        # Keep the full draft width even when max_tokens is close: the target
+        # verify graph is captured for the full width, and postprocess trims
+        # any extra accepted tokens at the request's max_tokens/eos limit.
+        return max(0, min(self.speculative_num_tokens, room))
 
     @staticmethod
     def _penalty_active(seq: Sequence) -> bool:

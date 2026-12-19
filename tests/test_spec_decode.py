@@ -83,7 +83,8 @@ def test_scheduler_disables_spec_for_penalty_and_unsupported_sampling(
     assert seq_pen.spec_num_tokens == 0
 
 
-def test_scheduler_spec_k_shrinks_near_max_tokens(make_seq, make_config):
+def test_scheduler_spec_k_keeps_full_width_near_max_tokens_and_trims(
+        make_seq, make_config):
     sched = Scheduler(spec_config(make_config))
     seq = make_seq([1, 2, 3, 4], max_tokens=3)  # after prefill: completion=1
     sched.add(seq)
@@ -92,8 +93,23 @@ def test_scheduler_spec_k_shrinks_near_max_tokens(make_seq, make_config):
 
     batch, is_prefill = sched.schedule()
     assert not is_prefill
-    # remaining tokens = 2 -> at most 1 draft token (plus bonus).
-    assert seq.spec_num_tokens == 1
+    # Full draft width is kept so the captured verify graph still applies.
+    assert seq.spec_num_tokens == 3
+    sched.postprocess(batch, [[6, 7, 8]], False)
+    # Postprocess appends only up to max_tokens and finishes the request.
+    assert seq.is_finished
+    assert seq.completion_token_ids == [5, 6, 7]
+
+
+def test_scheduler_spec_k_shrinks_near_max_model_len(make_seq, make_config):
+    sched = Scheduler(spec_config(make_config, max_model_len=10))
+    seq = make_seq([1, 2, 3, 4], max_tokens=100)
+    seq.num_cached_tokens = 8
+    assert sched._spec_decode_tokens(seq) == 1  # room = 10 - 1 - 8 = 1
+    seq.num_cached_tokens = 9
+    assert sched._spec_decode_tokens(seq) == 0
+    seq.num_cached_tokens = 5
+    assert sched._spec_decode_tokens(seq) == 3
 
 
 def test_adapt_params_json_exposes_mtp_metadata():
