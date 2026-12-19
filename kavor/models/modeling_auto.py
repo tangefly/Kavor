@@ -102,6 +102,13 @@ class AutoModelForCausalLM:
         param.data.copy_(loaded_weight)
 
     @classmethod
+    def _weight_ignore_prefixes(cls, model: nn.Module) -> tuple[str, ...]:
+        prefixes = list(getattr(model, "ignore_weight_prefixes", ()))
+        if getattr(model, "language_model_only", False):
+            prefixes += list(getattr(model, "vision_weight_prefixes", ()))
+        return tuple(dict.fromkeys(prefixes))
+
+    @classmethod
     def _assign_weights(
         cls: type["AutoModelForCausalLM"],
         model: nn.Module,
@@ -113,8 +120,9 @@ class AutoModelForCausalLM:
         Returns (names of loaded parameters, ignored keys with their byte size).
         Which keys are ignored is declared explicitly by the model class via
         ignore_weight_prefixes (e.g. mtp.); without a declaration nothing is ignored.
+        In language-model-only mode vision_weight_prefixes are ignored too.
         """
-        ignore_prefixes = getattr(model, "ignore_weight_prefixes", ())
+        ignore_prefixes = cls._weight_ignore_prefixes(model)
         loaded = set()
         skipped = []
         for weight_name, loaded_weight in weights:
@@ -214,7 +222,7 @@ class AutoModelForCausalLM:
     ):
         if not skipped:
             return
-        ignore_prefixes = getattr(model, "ignore_weight_prefixes", ())
+        ignore_prefixes = cls._weight_ignore_prefixes(model)
         total_mb = sum(size for _, size in skipped) / 2**20
         prefixes = ", ".join(p for p in ignore_prefixes if any(n.startswith(p) for n, _ in skipped))
         preview = ", ".join(name for name, _ in skipped[:3]) + (", ..." if len(skipped) > 3 else "")

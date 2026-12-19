@@ -343,21 +343,22 @@ class MMInputAssembler:
                 raise ValueError(
                     f"多模态输入缺少 {spec.label}的占位符区间:只有 PromptInputs.build_inputs "
                     "会填它,手工构造 MMInputs 时不能直接带像素张量")
-            if len(runs) != len(rows):
+            positions = placeholder_positions(runs)
+            total = sum(rows)
+            if len(positions) != total:
                 raise ValueError(
-                    f"{spec.label}占位符区间有 {len(runs)} 段,"
-                    f"{spec.grid_kwarg} 推出 {len(rows)} 行,对不上")
+                    f"{spec.label}占位符个数 {len(positions)} 和 grid 推出的特征行数 "
+                    f"{total} 对不上:processor 出的 input_ids 和 grid 不是同一份输入")
             start = seq.num_cached_tokens
             end = start + seq.num_scheduled_tokens
-            for (placeholder_start, placeholder_len), row in zip(runs, rows):
-                if placeholder_len != row:
-                    raise ValueError(
-                        f"{spec.label}占位符个数 {placeholder_len} 和 grid 推出的特征行数 "
-                        f"{row} 对不上:processor 出的 input_ids 和 grid 不是同一份输入")
-                begin = min(max(start - placeholder_start, 0), placeholder_len)
-                finish = min(max(end - placeholder_start, 0), placeholder_len)
+            offset = 0
+            for row in rows:
+                row_positions = positions[offset:offset + row]
+                offset += row
+                begin = bisect_left(row_positions, start)
+                finish = bisect_left(row_positions, end)
                 ranges.append((begin, max(finish - begin, 0)))
-                lengths.append(placeholder_len)
+                lengths.append(row)
         assert len(ranges) == grid.shape[0], (
             f"算出 {len(ranges)} 段{spec.label},和 grid 的 {grid.shape[0]} 行对不上")
         if all(count == length for (_, count), length in zip(ranges, lengths)):

@@ -177,11 +177,17 @@ def build_token_media_hashes(
 ) -> list[bytes | None]:
     hashes: list[bytes | None] = [None] * num_tokens
     for modality in modalities:
-        if modality is None:
+        if modality is None or not modality.placeholder_runs or not modality.items:
             continue
-        # placeholder_runs 与 items 一一对应:第 i 段占位符属于第 i 个媒体项
-        for (start, length), item in zip(modality.placeholder_runs, modality.items):
-            hashes[start:start + length] = [item.hash_id] * length
+        # 占位符 run 是按 token 连续性切的:Pixtral 用 [IMG_BREAK] 把一张图分成
+        # 多行,所以一张图可以对应多段 run。按展开后的位置顺序把每个媒体的
+        # embed_rows 个位置分给对应 item(和 mm_assembler.item_spans 一致)。
+        positions = placeholder_positions(modality.placeholder_runs)
+        offset = 0
+        for item in modality.items:
+            for pos in positions[offset:offset + item.embed_rows]:
+                hashes[pos] = item.hash_id
+            offset += item.embed_rows
     return hashes
 
 
@@ -225,6 +231,9 @@ class PromptInputs:
         **template_kwargs,
     ) -> "PromptInputs":
         messages, images, videos = normalize_messages(messages)
+        if (images or videos) and processor is None:
+            raise ValueError(
+                "多模态输入已禁用(模型以 --language-model-only 运行,或该模型没有多模态 processor)")
         prompt = tokenizer.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True, **template_kwargs)
         if processor:

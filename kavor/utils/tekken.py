@@ -237,10 +237,10 @@ class TekkenTokenizer:
                         text = item.get("thinking", item.get("text", "")) or ""
                         closed = bool(item.get("closed", True))
                         chunks.append(("think", text, closed))
-                    elif ctype in ("image", "image_url", "input_image", "video",
-                                   "video_url", "audio", "input_audio"):
-                        raise ValueError(
-                            "NemoChonk multimodal inputs are not supported yet")
+                    elif ctype in ("image", "image_url", "input_image"):
+                        chunks.append(("image", "", True))
+                    elif ctype in ("video", "video_url", "audio", "input_audio"):
+                        raise ValueError("NemoChonk 只支持图片输入,不支持视频/音频")
                     else:
                         raise ValueError(f"unsupported content chunk: {item!r}")
                 else:
@@ -267,6 +267,9 @@ class TekkenTokenizer:
         for kind, text, closed in chunks:
             if kind == "text":
                 text_acc.append(text)
+            elif kind == "image":
+                flush_text()
+                out.append(self._image_placeholder_id())
             else:
                 flush_text()
                 out.append(self.get_special_token("[THINK]"))
@@ -275,6 +278,15 @@ class TekkenTokenizer:
                     out.append(self.get_special_token("[/THINK]"))
         flush_text()
         return out
+
+    def _image_placeholder_id(self) -> int:
+        """图像块在 token ids 里先占一个 [IMG],由 processor 展开成整块网格。"""
+        token_id = getattr(self, "image_token_id", None)
+        if token_id is not None:
+            return int(token_id)
+        if self.has_special_token("[IMG]"):
+            return self.get_special_token("[IMG]")
+        raise ValueError("tokenizer has no [IMG] special token for image input")
 
     def apply_chat_template(
         self,
@@ -309,6 +321,12 @@ class TekkenTokenizer:
                 tokens.append(self.get_special_token("[/SYSTEM_PROMPT]"))
             elif role == "user":
                 chunks = self._content_to_chunks(content)
+                # mistral-common's v15 encoder passes force_img_first=True:
+                # [text, ..., image] with only text before it becomes
+                # [image, text, ...] (the trailing image moves to the front).
+                if (len(chunks) >= 2 and chunks[-1][0] == "image"
+                        and all(kind == "text" for kind, _, _ in chunks[:-1])):
+                    chunks = [chunks[-1], *chunks[:-1]]
                 prefix: list[int] = []
                 if not first_user_seen:
                     if tools:

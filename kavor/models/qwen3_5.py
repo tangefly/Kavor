@@ -1092,7 +1092,9 @@ class Qwen3_5Model(nn.Module):
     def __init__(self, config, quant_config=None, prefix: str = "model"):
         super().__init__()
         self.config = config
-        self.visual = Qwen3_5VisionModel(config.vision_config)
+        language_model_only = bool(getattr(config, "language_model_only", False))
+        self.visual = (
+            None if language_model_only else Qwen3_5VisionModel(config.vision_config))
         self.language_model = Qwen3_5TextModel(
             config.text_config, quant_config, f"{prefix}.language_model")
         self.rope_deltas = None
@@ -1204,6 +1206,8 @@ class Qwen3_5Model(nn.Module):
         image_grid_thw: torch.LongTensor | None = None,
         **kwargs,
     ):
+        if self.visual is None:
+            raise RuntimeError("模型以 --language-model-only 运行,没有加载视觉塔")
         pixel_values = pixel_values.type(self.visual.patch_embed.proj.weight.dtype)
         image_embeds = self.visual(pixel_values, grid_thw=image_grid_thw, **kwargs)
         split_sizes = (image_grid_thw.prod(-1) // self.visual.spatial_merge_size**2).tolist()
@@ -1217,6 +1221,8 @@ class Qwen3_5Model(nn.Module):
         return self._vision_features_parallel(get_features, pixel_values, grid_thw), []
 
     def _vision_features_parallel(self, get_features, pixel_values, grid_thw, **kwargs) -> torch.Tensor:
+        if self.visual is None:
+            raise RuntimeError("模型以 --language-model-only 运行,没有加载视觉塔")
         world = dist.get_world_size()
         rank = dist.get_rank()
         rows = grid_thw.prod(-1).tolist()
@@ -1406,6 +1412,7 @@ class Qwen3_5Model(nn.Module):
 
 class Qwen3_5ForCausalLM(nn.Module):
     ignore_weight_prefixes = ("mtp.",)
+    vision_weight_prefixes = ("model.visual.",)
     
     packed_modules_mapping = {
         "q_proj": ("qkv_proj", "q"),
@@ -1417,6 +1424,7 @@ class Qwen3_5ForCausalLM(nn.Module):
 
     def __init__(self, config):
         super().__init__()
+        self.language_model_only = bool(getattr(config, "language_model_only", False))
         self.model = Qwen3_5Model(config, getattr(config, "quant_config", None))
         self.lm_head = ParallelLMHead(config.text_config.vocab_size, config.text_config.hidden_size)
         
@@ -1425,10 +1433,14 @@ class Qwen3_5ForCausalLM(nn.Module):
 
     @property
     def mm_pixel_dtype(self):
+        if self.model.visual is None:
+            raise RuntimeError("模型以 --language-model-only 运行,没有加载视觉塔")
         return self.model.visual.patch_embed.proj.weight.dtype
 
     def get_mm_embeddings(self, pixel_values, grid_thw, modality: str = "image"):
         """给 ModelRunner 的 mm cache 用:只算视觉塔,不做占位符填充。"""
+        if self.model.visual is None:
+            raise RuntimeError("模型以 --language-model-only 运行,没有加载视觉塔")
         return self.model.get_mm_embeddings(pixel_values, grid_thw, modality)
 
     @property

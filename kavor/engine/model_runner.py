@@ -957,9 +957,12 @@ class ModelRunner:
             if self.mm_cache is not None:
                 self.mm_cache.log_summary()
             elif self.config.enable_mm_cache:
-                reason = (
-                    "the model has no vision tower" if self.config.vision_config is None
-                    else "--mm-cache-size-gb is not positive")
+                if self.config.language_model_only:
+                    reason = "language_model_only is enabled (vision tower not loaded)"
+                elif self.config.vision_config is None:
+                    reason = "the model has no vision tower"
+                else:
+                    reason = "--mm-cache-size-gb is not positive"
                 logger.warning("mm cache disabled: enable_mm_cache is on but %s", reason)
 
         self.cache = CachePool(self.model, self.config, self.world_size)

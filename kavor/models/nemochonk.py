@@ -15,8 +15,10 @@ Architecture summary (from the checkpoint's ``params.json``):
 * Latent MoE: router on the shortcut input (sigmoid + bias, score space),
   routed experts in 768-dim latent space stored as packed MXFP4, RMSNorm +
   latent->hidden up-projection, plus a shared clamped-ReLU^2 expert.
-* No multimodal / MTP in the target forward (checkpoint MTP weights are ignored
-  at load time).
+* Multimodal: an optional Pixtral-style vision tower (image input only) with
+  patch merger + two-layer GELU adapter into the text hidden size; image
+  tokens replace the ``[IMG]`` placeholder embeddings before the wide residual
+  streams. MTP draft weights are built when speculative decoding is enabled.
 * Decode-oriented vLLM-inspired schedule: MoE routing + latent down-projection
   run on a side stream overlapped with the mixer for decode batches, and the
   shared expert overlaps the routed-expert path on the main stream.
@@ -102,6 +104,14 @@ from kavor.layers.linear import (
 )
 from kavor.layers.quant.fp8 import Mxfp8LinearMethod, quantize_weight_blocks_int8
 from kavor.models.configuration_auto import KavorConfig, register_config
+from kavor.models.nemochonk_vision import (
+    NemoChonkPatchMerger,
+    NemoChonkVisionLanguageAdapter,
+    NemoChonkVisionTransformer,
+    VisionRMSNorm,
+    select_visible_rows,
+    vision_embeddings_parallel,
+)
 from kavor.utils.context import get_context
 
 
@@ -288,12 +298,77 @@ def adapt_params_json(params: dict, model_dir: str = "") -> dict:
             "modules_to_not_convert": [],
         },
     }
+    vision = params.get("vision_encoder")
+    if vision:
+        if vision.get("mm_projector_id", "patch_merge") != "patch_merge":
+            raise NotImplementedError(
+                f"unsupported NemoChonk projector: {vision.get('mm_projector_id')!r}")
+        adapted["vision_config"] = {
+            "model_type": "nemochonk_vision",
+            "hidden_size": int(vision["hidden_size"]),
+            "intermediate_size": int(vision["intermediate_size"]),
+            "num_hidden_layers": int(vision["num_hidden_layers"]),
+            "num_attention_heads": int(vision["num_attention_heads"]),
+            "num_channels": int(vision.get("num_channels", 3)),
+            "in_channels": int(vision.get("num_channels", 3)),
+            "temporal_patch_size": 1,
+            "image_size": int(vision.get("image_size", vision.get("max_image_size", 1540))),
+            "max_image_size": int(vision.get("max_image_size", vision.get("image_size", 1540))),
+            "patch_size": int(vision["patch_size"]),
+            "spatial_merge_size": int(vision.get("spatial_merge_size", 1)),
+            "rope_theta": float(vision.get("rope_theta", 10000.0)),
+            "norm_eps": float(vision.get("norm_eps", 1e-5)),
+            "image_token_id": int(vision.get("image_token_id", 10)),
+            "image_break_token_id": int(vision.get("image_break_token_id", 12)),
+            "image_end_token_id": int(vision.get("image_end_token_id", 13)),
+            "mm_projector_id": vision.get("mm_projector_id", "patch_merge"),
+            "add_pre_mm_projector_layer_norm": bool(
+                vision.get("add_pre_mm_projector_layer_norm", False)),
+            "adapter_bias": bool(vision.get("adapter_bias", False)),
+            "projector_gelu_tanh_approximate": bool(
+                vision.get("projector_gelu_tanh_approximate", False)),
+            "hidden_act": "silu",
+            "out_hidden_size": int(params["dim"]),
+            "deepstack_visual_indexes": [],
+        }
     return adapted
+
+
+class NemoChonkTextConfig(KavorConfig):
+    model_type = "nemochonk_text"
+
+
+class NemoChonkVisionConfig(KavorConfig):
+    model_type = "nemochonk_vision"
+
+    @classmethod
+    def from_json(cls, model_dir: str, config_dict: dict) -> "NemoChonkVisionConfig":
+        config = super().from_json(model_dir, config_dict)
+        config.head_dim = int(config.hidden_size) // int(config.num_attention_heads)
+        config.num_heads = int(config.num_attention_heads)
+        config.depth = int(config.num_hidden_layers)
+        if getattr(config, "norm_eps", None) is None:
+            config.norm_eps = 1e-5
+        return config
 
 
 @register_config("nemochonk")
 class NemoChonkConfig(KavorConfig):
     model_type = "nemochonk"
+
+    @classmethod
+    def from_json(cls, model_dir: str, config_dict: dict) -> "NemoChonkConfig":
+        raw = dict(config_dict)
+        config_dict = dict(config_dict)
+        vision_dict = config_dict.pop("vision_config", None)
+        config = super().from_json(model_dir, config_dict)
+        config._raw = raw
+        config.vision_config = (
+            NemoChonkVisionConfig.from_json(model_dir, vision_dict)
+            if isinstance(vision_dict, dict) else None)
+        if config.vision_config is not None:
+            config.text_config = NemoChonkTextConfig.from_json(model_dir, config_dict)
+        return config
 
 
 def _fp8_quant_config(config, out_dim: int, in_dim: int,
@@ -1709,8 +1784,9 @@ class NemoChonkTextModel(nn.Module):
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(self, input_ids: torch.Tensor,
-                positions: torch.Tensor | None = None) -> torch.Tensor:
-        h = self.embed_tokens(input_ids)
+                positions: torch.Tensor | None = None,
+                inputs_embeds: torch.Tensor | None = None) -> torch.Tensor:
+        h = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
         if self.residual_in_fp32:
             h = h.float()
         streams = h.repeat(1, self.num_streams)
@@ -1855,7 +1931,7 @@ class NemoChonkMTP(nn.Module):
 
 
 class NemoChonkForCausalLM(nn.Module):
-    """Text-only NemoChonk causal LM."""
+    """NemoChonk causal LM (text-only or text + image with a vision tower)."""
 
     requires_kv_cache = True
     needs_prefill_block_table = True
@@ -1871,36 +1947,72 @@ class NemoChonkForCausalLM(nn.Module):
         "mtp_", "vision_encoder.", "patch_merger.",
         "pre_mm_projector_norm.", "vision_language_adapter.",
     )
+    vision_weight_prefixes = (
+        "vision_encoder.", "patch_merger.",
+        "pre_mm_projector_norm.", "vision_language_adapter.",
+    )
 
     def __init__(self, config):
         super().__init__()
         self.config = config
+        text_config = getattr(config, "text_config", None) or config
+        self.text_config = text_config
+        language_model_only = bool(
+            getattr(config, "language_model_only", False)
+            or getattr(text_config, "language_model_only", False))
+        self.language_model_only = language_model_only
+        vision_config = (
+            None if language_model_only else getattr(config, "vision_config", None))
+        self.vision_config = vision_config
         quant_config = getattr(config, "quant_config", None)
-        self.model = NemoChonkTextModel(config, quant_config)
+        if quant_config is not None:
+            # _fp8_quant_config reads it from the config object handed down to
+            # attention/MLP constructors (the split text_config).
+            text_config.quant_config = quant_config
+        self.model = NemoChonkTextModel(text_config, quant_config)
         self.lm_head = ParallelLMHead(
-            config.vocab_size, config.hidden_size)
-        self._sublayer_blocks = blocks_of_sublayers(config.hybrid_layer_pattern)
-        self.head_dtype_fp32 = getattr(config, "head_dtype", None) == "float32"
-        base_dtype = getattr(config, "dtype", torch.bfloat16)
+            text_config.vocab_size, text_config.hidden_size)
+        self._sublayer_blocks = blocks_of_sublayers(text_config.hybrid_layer_pattern)
+        self.head_dtype_fp32 = getattr(text_config, "head_dtype", None) == "float32"
+        base_dtype = getattr(text_config, "dtype", torch.bfloat16)
         if not isinstance(base_dtype, torch.dtype):
             base_dtype = torch.bfloat16
         self.kv_cache_dtype = (
             torch.float8_e4m3fn
-            if getattr(config, "dsa_fp8_kv_cache", False) else base_dtype)
+            if getattr(text_config, "dsa_fp8_kv_cache", False) else base_dtype)
         self._gdp_attn_modules = [
             layer.self_attn for layer in self.model.layers
             if isinstance(layer.self_attn, NemoChonkGDPAttention)]
         for idx, module in enumerate(self._gdp_attn_modules):
             module._gdp_layer_index = idx
 
+        self.vision_encoder = None
+        self.pre_mm_projector_norm = None
+        self.patch_merger = None
+        self.vision_language_adapter = None
+        self.image_token_id = None
+        if vision_config is not None:
+            if getattr(vision_config, "mm_projector_id", "patch_merge") != "patch_merge":
+                raise NotImplementedError(
+                    "only the patch_merge NemoChonk projector is supported")
+            self.vision_encoder = NemoChonkVisionTransformer(vision_config)
+            if bool(getattr(vision_config, "add_pre_mm_projector_layer_norm", False)):
+                self.pre_mm_projector_norm = VisionRMSNorm(
+                    int(vision_config.hidden_size),
+                    eps=float(getattr(vision_config, "norm_eps", 1e-5)))
+            self.patch_merger = NemoChonkPatchMerger(vision_config)
+            self.vision_language_adapter = NemoChonkVisionLanguageAdapter(
+                vision_config, text_config.hidden_size)
+            self.image_token_id = int(vision_config.image_token_id)
+
         self.mtp = None
         self.mtp_depth = 0
-        if getattr(config, "speculative_method", "none") == "mtp":
-            mtp_meta = getattr(config, "mtp_config", None) or {}
-            if not getattr(config, "mtp_depth", None):
+        if getattr(text_config, "speculative_method", "none") == "mtp":
+            mtp_meta = getattr(text_config, "mtp_config", None) or {}
+            if not getattr(text_config, "mtp_depth", None):
                 raise ValueError(
                     "checkpoint has no MTP config (params.json mtp.depth)")
-            mtp_config = copy(config)
+            mtp_config = copy(text_config)
             dsa = mtp_meta.get("dsa") or {}
             if dsa:
                 if dsa.get("topk") is not None:
@@ -1917,16 +2029,81 @@ class NemoChonkForCausalLM(nn.Module):
             # KV layout dtype must match the target cache layout. FP8 cache is
             # exact enough for a draft head (the target always verifies).
             mtp_config.dsa_fp8_kv_cache = bool(
-                getattr(config, "dsa_fp8_kv_cache", False))
+                getattr(text_config, "dsa_fp8_kv_cache", False))
             mtp_config.speculative_method = "none"
             self.mtp = NemoChonkMTP(mtp_config, quant_config)
             self.mtp_depth = int(
-                getattr(config, "mtp_depth", 0)
-                or getattr(config, "speculative_num_tokens", 1))
+                getattr(text_config, "mtp_depth", 0)
+                or getattr(text_config, "speculative_num_tokens", 1))
 
     def forward(self, input_ids: torch.Tensor,
-                positions: torch.Tensor | None = None) -> torch.Tensor:
-        return self.model(input_ids, positions)
+                positions: torch.Tensor | None = None,
+                image_embeds: torch.Tensor | None = None,
+                deepstack_image_embeds: list[torch.Tensor] | None = None,
+                pixel_values: torch.Tensor | None = None,
+                image_grid_thw: torch.Tensor | None = None,
+                image_visible_ranges: list[tuple[int, int]] | None = None,
+                video_embeds: torch.Tensor | None = None,
+                **kwargs) -> torch.Tensor:
+        if video_embeds is not None or kwargs.get("pixel_values_videos") is not None:
+            raise ValueError("NemoChonk 只支持图片输入,不支持视频")
+        inputs_embeds = None
+        if image_embeds is not None or pixel_values is not None:
+            if self.image_token_id is None:
+                raise ValueError("NemoChonk checkpoint has no vision tower")
+            if image_embeds is None:
+                if image_grid_thw is None:
+                    raise ValueError("传了 pixel_values 就要同时传 image_grid_thw")
+                image_embeds, _ = self.get_mm_embeddings(
+                    pixel_values, image_grid_thw, "image")
+                image_embeds = select_visible_rows(
+                    image_embeds, image_grid_thw,
+                    int(self.vision_config.spatial_merge_size),
+                    image_visible_ranges)
+            inputs_embeds = self.model.embed_tokens(input_ids)
+            image_embeds = image_embeds.to(
+                device=inputs_embeds.device, dtype=inputs_embeds.dtype)
+            mask = input_ids == self.image_token_id
+            n_tokens = int(mask.sum())
+            n_features = image_embeds.numel() // inputs_embeds.shape[-1]
+            if n_tokens != n_features:
+                raise ValueError(
+                    f"图像特征和占位符对不上: 本步有 {n_tokens} 个占位符,"
+                    f"但特征有 {n_features} 个 token。检查 processor 的输入 "
+                    "或 image_visible_ranges 是否算错")
+            inputs_embeds = inputs_embeds.masked_scatter(
+                mask.unsqueeze(-1), image_embeds.contiguous())
+        return self.model(input_ids, positions, inputs_embeds=inputs_embeds)
+
+    @property
+    def mm_pixel_dtype(self) -> torch.dtype:
+        if self.vision_encoder is None:
+            raise RuntimeError("NemoChonk checkpoint has no vision tower")
+        return self.vision_encoder.patch_conv.weight.dtype
+
+    def get_mm_embeddings(
+        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor,
+        modality: str = "image"
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Engine mm-cache hook: run only the vision tower + adapter."""
+        if modality != "image":
+            raise ValueError(f"NemoChonk 不支持模态 {modality!r}")
+        if self.vision_encoder is None:
+            raise RuntimeError("NemoChonk checkpoint has no vision tower")
+        return vision_embeddings_parallel(self, pixel_values, grid_thw)
+
+    def mm_position_ids(self, seq) -> torch.LongTensor:
+        """Sequential token positions in the (3, tokens) layout used with mm batches.
+
+        NemoChonk's text tower is NoPE/DSA + GDP, so there is no 3D M-RoPE
+        mesh to compute; image tokens simply consume one sequence position
+        each, and decode keeps ``rope_delta == 0``.
+        """
+        if seq.mm_inputs is not None:
+            seq.mm_inputs.rope_delta = 0
+        length = len(seq.prompt_token_ids)
+        positions = torch.arange(length, dtype=torch.long)
+        return positions.unsqueeze(0).expand(3, -1)
 
     def compute_logits_all(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states = hidden_states.contiguous()
@@ -2013,9 +2190,11 @@ class NemoChonkForCausalLM(nn.Module):
             raise FileNotFoundError(
                 f"No weight files (*.safetensors) found under {path}")
         block_pattern = model._sublayer_blocks
+        has_vision = getattr(model, "vision_encoder", None) is not None
         ignore_prefixes = tuple(
             p for p in cls.ignore_weight_prefixes
-            if not (p == "mtp_" and getattr(model, "mtp", None) is not None))
+            if not (p == "mtp_" and getattr(model, "mtp", None) is not None)
+            and not (has_vision and p in cls.vision_weight_prefixes))
         expert_re = re.compile(
             r"^layers\.(\d+)\.experts\.(\d+)\.(w1|w2)\.(weight|weight_scale)$")
         mtp_expert_re = re.compile(
@@ -2160,6 +2339,19 @@ class NemoChonkForCausalLM(nn.Module):
                     elif raw_name.startswith("mm_embeddings."):
                         continue
                     if "image_tokens_fake_quantizer" in raw_name:
+                        continue
+
+                    # Vision tower + projector weights keep checkpoint naming
+                    # one-to-one, so each one maps straight to a parameter.
+                    if raw_name.startswith(cls.vision_weight_prefixes):
+                        if not has_vision:
+                            skipped_count += 1
+                            continue
+                        loaded = f.get_tensor(raw_name)
+                        param = model.get_parameter(raw_name)
+                        param.data.copy_(loaded.to(
+                            device=param.device, dtype=param.dtype))
+                        loaded_names.add(raw_name)
                         continue
 
                     # root tensors
@@ -2494,7 +2686,7 @@ class NemoChonkForCausalLM(nn.Module):
         if use_tqdm or skipped_count:
             from kavor.utils.logger import logger
             logger.info(
-                "NemoChonk weight load: ignored %d tensors (%.1f GB vision/MTP), "
+                "NemoChonk weight load: ignored %d tensors (%.1f GB disabled MTP/vision), "
                 "%d qscale_weight scales converted MXFP8 1x32 trunk linears",
                 skipped_count, skipped_bytes / 2**30, qscale_total)
         if torch.cuda.is_available():

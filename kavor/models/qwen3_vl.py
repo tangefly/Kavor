@@ -479,9 +479,13 @@ class Qwen3VLModel(nn.Module):
     def __init__(self, config: Qwen3VLConfig):
         super().__init__()
         self.config = config
-        self.visual = Qwen3VLVisionModel(config.vision_config)
+        language_model_only = bool(getattr(config, "language_model_only", False))
+        self.visual = (
+            None if language_model_only else Qwen3VLVisionModel(config.vision_config))
         self.language_model = Qwen3VLTextModel(config.text_config)
-        self.spatial_merge_size = config.vision_config.spatial_merge_size
+        self.spatial_merge_size = (
+            config.vision_config.spatial_merge_size
+            if config.vision_config is not None else 1)
 
     @staticmethod
     def get_vision_position_ids(
@@ -578,6 +582,8 @@ class Qwen3VLModel(nn.Module):
         self, pixel_values: torch.FloatTensor, image_grid_thw: torch.LongTensor
     ) -> list[torch.Tensor]:
         """非分片路径:一次算完整批图,返回按图切开的列表(和 Qwen3_5 的接口一致)。"""
+        if self.visual is None:
+            raise RuntimeError("模型以 --language-model-only 运行,没有加载视觉塔")
         pixel_values = pixel_values.to(self.visual.patch_embed.proj.weight.dtype)
         merged, _ = self.visual(pixel_values, grid_thw=image_grid_thw)
         split_sizes = (image_grid_thw.prod(-1) // (self.spatial_merge_size ** 2)).tolist()
@@ -602,7 +608,8 @@ class Qwen3VLModel(nn.Module):
     def _vision_features_parallel(
         self, pixel_values: torch.Tensor, grid_thw: torch.Tensor
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        
+        if self.visual is None:
+            raise RuntimeError("模型以 --language-model-only 运行,没有加载视觉塔")
         world_size = dist.get_world_size()
         rank = dist.get_rank()
         vision_config = self.config.vision_config
@@ -789,6 +796,8 @@ class Qwen3VLModel(nn.Module):
 
 class Qwen3VLForCausalLM(nn.Module):
 
+    vision_weight_prefixes = ("model.visual.",)
+
     packed_modules_mapping = {
         "q_proj": ("qkv_proj", "q"),
         "k_proj": ("qkv_proj", "k"),
@@ -799,6 +808,7 @@ class Qwen3VLForCausalLM(nn.Module):
 
     def __init__(self, config: Qwen3VLConfig):
         super().__init__()
+        self.language_model_only = bool(getattr(config, "language_model_only", False))
         self.model = Qwen3VLModel(config)
         self.lm_head = ParallelLMHead(config.text_config.vocab_size, config.text_config.hidden_size)
         if config.text_config.tie_word_embeddings:
@@ -807,11 +817,15 @@ class Qwen3VLForCausalLM(nn.Module):
     @property
     def mm_pixel_dtype(self) -> torch.dtype:
         """引擎按这个 dtype 把像素张量发给各 rank,省一次无用的大张量转换。"""
+        if self.model.visual is None:
+            raise RuntimeError("模型以 --language-model-only 运行,没有加载视觉塔")
         return self.model.visual.patch_embed.proj.weight.dtype
 
     def get_mm_embeddings(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor,
                           modality: str = "image") -> tuple[torch.Tensor, list[torch.Tensor]]:
         """给 ModelRunner 的 mm cache 用:只算视觉塔,不做占位符填充。"""
+        if self.model.visual is None:
+            raise RuntimeError("模型以 --language-model-only 运行,没有加载视觉塔")
         return self.model.get_mm_embeddings(pixel_values, grid_thw, modality)
 
     def mm_position_ids(self, seq) -> torch.LongTensor:

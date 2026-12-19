@@ -1370,7 +1370,9 @@ class Qwen4MoeModel(Qwen3_5MoeModel):
     def __init__(self, config, quant_config=None, prefix: str = "model"):
         nn.Module.__init__(self)
         self.config = config
-        self.visual = Qwen3_5VisionModel(config.vision_config)
+        language_model_only = bool(getattr(config, "language_model_only", False))
+        self.visual = (
+            None if language_model_only else Qwen3_5VisionModel(config.vision_config))
         self.language_model = Qwen4MoeTextModel(
             config.text_config, quant_config, f"{prefix}.language_model")
         self.rope_deltas = None
@@ -1403,6 +1405,7 @@ class Qwen4MoeForCausalLM(Qwen3_5MoeForCausalLM):
 
     def __init__(self, config):
         nn.Module.__init__(self)
+        self.language_model_only = bool(getattr(config, "language_model_only", False))
         self.model = Qwen4MoeModel(config, getattr(config, "quant_config", None))
         self.lm_head = ParallelLMHead(
             config.text_config.vocab_size, config.text_config.hidden_size)

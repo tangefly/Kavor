@@ -53,6 +53,11 @@ class Config:
     max_num_seqs: int = 512
     max_model_len: int = 4096
 
+    # Text-only serving for multimodal checkpoints: disables multimodal
+    # inputs and skips vision-tower module construction / weight loading,
+    # mirroring vLLM's --language-model-only.
+    language_model_only: bool = False
+
     # GPU memory.
     gpu_memory_utilization: float = 0.9
     disable_cache: bool = False
@@ -119,6 +124,15 @@ class Config:
             self.vision_config = self.hf_config.vision_config
         else:
             self.text_config = self.hf_config
+
+        # Text-only mode: keep text_config intact (models read text fields
+        # from it) but hide the vision config from the engine, disable the
+        # multimodal processor, and pass the flag to the model so it skips
+        # constructing/loading the vision tower.
+        if self.language_model_only:
+            self.vision_config = None
+        self.hf_config.language_model_only = self.language_model_only
+        self.text_config.language_model_only = self.language_model_only
 
         max_position_embeddings = self.text_config.max_position_embeddings
         self.max_model_len = min(self.max_model_len, max_position_embeddings)
@@ -193,6 +207,7 @@ class Config:
             f"snapshot_decode_states={self.snapshot_decode_states}, "
             f"disable_cache={self.disable_cache}, "
             f"disable_kv_cache={self.disable_kv_cache}, "
+            f"language_model_only={self.language_model_only}, "
             f"enable_mm_cache={self.enable_mm_cache}, "
             f"mm_cache_size_gb={self.mm_cache_size_gb}, "
             f"enforce_eager={self.enforce_eager}, "

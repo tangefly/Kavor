@@ -117,6 +117,7 @@ Common flags:
 | `--max-num-seqs` | 512 | Max sequences batched per step |
 | `--gpu-memory-utilization` | 0.9 | Fraction of GPU memory available for KV cache |
 | `--disable-cache` | off | Disable all caching: no cross-request prefix-cache reuse (every request prefills from scratch), and `--enable-mm-cache` is ignored |
+| `--language-model-only` | off | Text-only mode for multimodal checkpoints: reject image/video inputs and skip loading vision-tower modules/weights to save memory |
 | `--enforce-eager` | off | Disable CUDA Graph and run in eager mode |
 | `--trust-remote-code` | on | Allow custom code in the model directory when loading config/tokenizer/processor; disable with `--no-trust-remote-code` |
 | `--temperature` | model `generation_config.json` (0.0 if absent) | Server-side default sampling temperature; 0 means greedy; request `temperature` overrides it |
@@ -148,5 +149,6 @@ The OpenAI endpoint also maps provider reasoning controls (`reasoning_effort` / 
 | Qwen3-VL | Qwen3-VL family (image / video input) |
 | Qwen3.5 / Qwen3.6 | Dense and MoE variants; MoE 35B-A3B in bf16 and FP8 blockwise, with TP, CUDA Graph and image / video input |
 | Mistral | [Mistral-7B-Instruct-v0.2](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2) |
+| NemoChonk (Mistral 5 Nano) | Native Mistral checkpoint (`params.json` + `tekken.json`), MoE + DSA/GDP hybrid, MTP speculative decoding, image input |
 | ERNIE 4.5 | [ERNIE-4.5-0.3B-PT](https://huggingface.co/baidu/ERNIE-4.5-0.3B-PT) |
 | Ouro | [Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B), [Ouro-1.4B-Thinking](https://huggingface.co/ByteDance/Ouro-1.4B-Thinking), [Ouro-2.6B](https://huggingface.co/ByteDance/Ouro-2.6B), [Ouro-2.6B-Thinking](https://huggingface.co/ByteDance/Ouro-2.6B-Thinking) |

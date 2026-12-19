@@ -339,14 +339,17 @@ def build_app(args: argparse.Namespace, engine: AsyncEngine) -> FastAPI:
 
         template_kwargs = build_template_kwargs(req, app.state.args)
 
-        inputs = PromptInputs.build_inputs(
-            app.state.engine.tokenizer,
-            app.state.engine.processor,
-            messages,
-            max_pixels=getattr(app.state.args, "mm_max_pixels", None),
-            tools=req.tools,
-            **template_kwargs,
-        )
+        try:
+            inputs = PromptInputs.build_inputs(
+                app.state.engine.tokenizer,
+                app.state.engine.processor,
+                messages,
+                max_pixels=getattr(app.state.args, "mm_max_pixels", None),
+                tools=req.tools,
+                **template_kwargs,
+            )
+        except ValueError as exc:
+            raise APIError(str(exc), status_code=400, param="messages") from exc
         parsed_prompt = inputs.prompt
 
         queue = await app.state.engine.add_request(
@@ -434,6 +437,7 @@ def run(args: argparse.Namespace):
         max_num_seqs=args.max_num_seqs,
         gpu_memory_utilization=args.gpu_memory_utilization,
         disable_cache=getattr(args, "disable_cache", False),
+        language_model_only=getattr(args, "language_model_only", False),
         enable_mm_cache=args.enable_mm_cache,
         mm_cache_size_gb=args.mm_cache_size_gb,
         enforce_eager=args.enforce_eager,

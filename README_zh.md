@@ -117,6 +117,7 @@ curl http://localhost:8000/v1/chat/completions \
 | `--max-num-seqs` | 512 | 单步最大并发序列数 |
 | `--gpu-memory-utilization` | 0.9 | 可用于 KV cache 的显存比例 |
 | `--disable-cache` | 关 | 完全关闭缓存:不做跨请求的 prefix cache 复用(每个请求都从头 prefill),`--enable-mm-cache` 也会被忽略 |
+| `--language-model-only` | 关 | 多模态模型只运行语言模型:拒绝图片/视频输入，并跳过视觉塔模块与视觉权重加载以节省显存 |
 | `--enforce-eager` | 关 | 关闭 CUDA Graph，全部走 eager 执行 |
 | `--trust-remote-code` | 开 | 加载 config/tokenizer/processor 时允许执行模型目录里的自定义代码;用 `--no-trust-remote-code` 关闭 |
 | `--temperature` | 模型 `generation_config.json`（没有则 0.0） | 服务端默认采样温度，0 表示 greedy；请求里的 `temperature` 优先级更高 |
@@ -148,5 +149,6 @@ OpenAI 接口还支持把 ZCode 等客户端发来的 `reasoning_effort` / `reas
 | Qwen3-VL | Qwen3-VL 系列（图片 / 视频输入） |
 | Qwen3.5 / Qwen3.6 | 稠密与 MoE 版本；MoE 35B-A3B 支持 bf16 与 FP8 blockwise，TP、CUDA Graph、图文 / 视频输入 |
 | Mistral | [Mistral-7B-Instruct-v0.2](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2) |
+| NemoChonk（Mistral 5 Nano） | 原生 Mistral checkpoint（`params.json` + `tekken.json`），MoE + DSA/GDP 混合架构，MTP 推测解码，图片输入 |
 | ERNIE 4.5 | [ERNIE-4.5-0.3B-PT](https://huggingface.co/baidu/ERNIE-4.5-0.3B-PT) |
 | Ouro | [Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B)、[Ouro-1.4B-Thinking](https://huggingface.co/ByteDance/Ouro-1.4B-Thinking)、[Ouro-2.6B](https://huggingface.co/ByteDance/Ouro-2.6B)、[Ouro-2.6B-Thinking](https://huggingface.co/ByteDance/Ouro-2.6B-Thinking) |

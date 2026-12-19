@@ -21,6 +21,10 @@ def add_server_args(parser: argparse.ArgumentParser):
         help="完全关闭缓存:不做跨请求的 prefix cache 复用(每个请求都从头 prefill),"
              "同时忽略 --enable-mm-cache")
     parser.add_argument(
+        "--language-model-only", action="store_true",
+        help="只运行语言模型:拒绝所有图片/视频输入,并跳过视觉塔模块与视觉权重的加载"
+             "以节省显存(等价于 vLLM 的 --language-model-only)")
+    parser.add_argument(
         "--enable-mm-cache", action="store_true",
         help="启用多模态 embedding 缓存:同一张图/同一段视频跨请求复用视觉塔输出")
     parser.add_argument(

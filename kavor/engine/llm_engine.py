@@ -15,6 +15,7 @@ from kavor.engine.scheduler import Scheduler
 from kavor.engine.sequence import Sequence
 from kavor.sampling_params import SamplingParams
 from kavor.utils.logger import setup_logging
+from kavor.utils.tekken import TekkenTokenizer
 
 from .multimodal import PromptInputs
 
@@ -72,20 +73,25 @@ class LLMEngine:
             tekken_path = os.path.join(self.config.model, "tekken.json")
             if os.path.isfile(tekken_path) and not os.path.isfile(
                     os.path.join(self.config.model, "tokenizer_config.json")):
-                from kavor.utils.tekken import TekkenTokenizer
                 self.tokenizer = TekkenTokenizer(tekken_path)
             else:
                 self.tokenizer = AutoTokenizer.from_pretrained(
                     self.config.model, use_fast=True,
                     trust_remote_code=self.config.trust_remote_code
                 )
-            self.processor = (
-                AutoProcessor.from_pretrained(
-                    self.config.model, 
-                    trust_remote_code=self.config.trust_remote_code
-                )
-                if getattr(self.config, "vision_config", None) is not None else None
-            )
+            if getattr(self.config, "vision_config", None) is not None:
+                if (isinstance(self.tokenizer, TekkenTokenizer)
+                        and getattr(self.config.hf_config, "model_type", None) == "nemochonk"):
+                    from kavor.models.nemochonk_processor import NemoChonkProcessor
+                    self.processor = NemoChonkProcessor(
+                        self.tokenizer, self.config.vision_config)
+                else:
+                    self.processor = AutoProcessor.from_pretrained(
+                        self.config.model,
+                        trust_remote_code=self.config.trust_remote_code
+                    )
+            else:
+                self.processor = None
             eos_ids = normalize_eos_token_ids(self.tokenizer.eos_token_id)
             eos_ids += normalize_eos_token_ids(
                 self.config.generation_config.get("eos_token_id"))
@@ -145,9 +151,6 @@ class LLMEngine:
         processor_kwargs: dict | None = None,
         **template_kwargs
     ) -> PromptInputs:
-        assert self.processor is not None, (
-            f"{self.config.model} has no processor (AutoProcessor); "
-            "multimodal inputs are not supported")
         return PromptInputs.build_inputs(
             self.tokenizer, 
             self.processor, 
