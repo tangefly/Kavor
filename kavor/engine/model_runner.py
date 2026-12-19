@@ -555,6 +555,9 @@ class ModelRunner:
                         block_tables=block_tables[:bs],
                         linear_slot_ids=None if linear_slot_ids is None else linear_slot_ids[:bs])
             outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # warmup
+            # Drop per-step caches populated during the eager warmup so the
+            # captured graph allocates and recomputes them in its own pool.
+            get_context().dense_row_offsets = None
             if self.graph_captures_head:
                 forward_with_head(bs)    # eager first so JIT and memory land in the pool
             with torch.cuda.graph(graph, self.graph_pool):
@@ -805,7 +808,9 @@ class ModelRunner:
             has_prefix=has_prefix,
             gdn_chunk_indices=gdn_chunk_indices,
             prefill_token_pos=prefill_token_pos,
-            prefill_token_req=prefill_token_req)
+            prefill_token_req=prefill_token_req,
+            prefill_token_pos_host=tuple(token_pos),
+            prefill_token_req_host=tuple(req_ids))
         return input_ids, positions
 
     def prepare_decode(self, seqs: list[Sequence]):

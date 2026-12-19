@@ -15,17 +15,23 @@ Architecture summary (from the checkpoint's ``params.json``):
 * Latent MoE: router on the shortcut input (sigmoid + bias, score space),
   routed experts in 768-dim latent space stored as packed MXFP4, RMSNorm +
   latent->hidden up-projection, plus a shared clamped-ReLU^2 expert.
-* No multimodal / MTP (ignored at load time).
+* No multimodal / MTP in the target forward (checkpoint MTP weights are ignored
+  at load time).
+* Decode-oriented vLLM-inspired schedule: MoE routing + latent down-projection
+  run on a side stream overlapped with the mixer for decode batches, and the
+  shared expert overlaps the routed-expert path on the main stream.
 
-Trunk linears follow the checkpoint's reference precision: the linears that
-carry `qscale_weight` (DSA attention, indexer wq_b, dense and shared experts)
-are converted to MXFP8 (E4M3 values + 1x32 UE8M0 scales) with those exact
-checkpoint scales; GDP projections, routed-expert latent projections, the MoE
-router, embeddings and the output head stay BF16. `dsa.fp8_indexer` and
-`dsa.fp8_kv_cache` use the reference FP8 cache layouts (UE8M0 per-token
+Trunk linears follow the checkpoint's reference precision for the quantized
+projections: layers carrying `qscale_weight` (DSA attention, indexer wq_b,
+dense and shared experts) use MXFP8 (E4M3 + 1x32 UE8M0 checkpoint scales);
+routed experts stay packed MXFP4. For bandwidth-bound BF16 linears (GDP
+projections and output projection, MoE latent down/up projections, LM head)
+weights are blockwise (128x128 symmetric) INT8 with BF16 activations, cutting
+weight bytes in half while preserving BF16 accumulation. `dsa.fp8_indexer`
+and `dsa.fp8_kv_cache` use the reference FP8 cache layouts (UE8M0 per-token
 indexer scales, per-128 UE8M0 scales for the DSA K/V cache). GDP/DSA
-projections are fused after loading to reduce launches; the output head keeps
-the checkpoint BF16 weights and computes logits in fp32 (`unemb_logits_in_fp32`).
+projections are fused after loading to reduce launches; the output head
+computes logits in fp32 (`unemb_logits_in_fp32`).
 """
 
 import math
@@ -51,6 +57,7 @@ from kavor.kernels.attention.flash_attention_kvcache import (
     store_kvcache_fp8,
 )
 from kavor.kernels.attention.indexer import (
+    finalize_prefill_selection,
     indexer_decode_scores,
     indexer_prefill_scores,
     indexer_write_k_cache,
@@ -62,7 +69,12 @@ from kavor.kernels.attention.gdp import (
     gdp_decode_fused,
     gdp_prefill,
 )
-from kavor.kernels.attention.sparse_mqa import sparse_mqa_attention
+from kavor.kernels.attention.sparse_mqa import (
+    dense_cache_row_offsets,
+    dense_prefill_row_offsets,
+    sparse_mqa_attention,
+)
+from kavor.kernels.fp8.decode_gemm import int8_w8a16_linear
 from kavor.kernels.fp8.mxfp8 import mxfp8_w8a16_linear, quantize_weight_to_mxfp8
 from kavor.kernels.layernorm import RMSNorm
 from kavor.kernels.mxfp4_moe import mxfp4_fused_moe
@@ -84,9 +96,14 @@ from kavor.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from kavor.layers.quant.fp8 import Mxfp8LinearMethod
+from kavor.layers.quant.fp8 import Mxfp8LinearMethod, quantize_weight_blocks_int8
 from kavor.models.configuration_auto import KavorConfig, register_config
 from kavor.utils.context import get_context
+
+
+# torch 2.14 renamed all_gather_into_tensor -> all_gather_single (old name kept).
+_all_gather_into_tensor = getattr(
+    dist, "all_gather_single", dist.all_gather_into_tensor)
 
 
 # One side stream per device for the MoE shared expert (overlaps with the
@@ -97,7 +114,11 @@ _AUX_STREAMS = {}
 def _aux_stream(device):
     ctx = _AUX_STREAMS.get(device.index)
     if ctx is None:
+        # ready/done bracket the shared-expert side-stream work; the extra
+        # route events bracket the MoE router + down projection that is
+        # staged before the mixer (vLLM staged-MoE style overlap).
         ctx = (torch.cuda.Stream(device=device),
+               torch.cuda.Event(), torch.cuda.Event(),
                torch.cuda.Event(), torch.cuda.Event())
         _AUX_STREAMS[device.index] = ctx
     return ctx
@@ -352,6 +373,123 @@ class WideResidualConnection(WideResidualReadout):
                           self.num_streams, extra_update=extra_update)
 
 
+class Int8Linear(nn.Module):
+    """BF16-activation linear with 128x128 blockwise INT8 weights."""
+
+    def __init__(self, input_size: int, output_size: int):
+        super().__init__()
+        assert input_size % 128 == 0 and output_size % 128 == 0
+        self.input_size = input_size
+        self.output_size = output_size
+        self.weight = nn.Parameter(
+            torch.empty(output_size, input_size, dtype=torch.int8),
+            requires_grad=False)
+        self.weight_scale = nn.Parameter(
+            torch.empty(output_size // 128, input_size // 128,
+                        dtype=torch.float32),
+            requires_grad=False)
+
+    def load_from_bf16(self, loaded_weight: torch.Tensor) -> None:
+        assert tuple(loaded_weight.shape) == (self.output_size, self.input_size)
+        w = loaded_weight.to(self.weight.device)
+        q, scale = quantize_weight_blocks_int8(w)
+        self.weight.data.copy_(q)
+        self.weight_scale.data.copy_(scale)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return int8_w8a16_linear(x, self.weight, self.weight_scale)
+
+
+_GDP_REMOTE_SCRATCH: dict = {}
+
+
+def _gdp_remote_scratch(device, hidden_size: int, local_input: int):
+    key = (device.index, hidden_size, local_input)
+    bufs = _GDP_REMOTE_SCRATCH.get(key)
+    if bufs is None:
+        bufs = (
+            torch.empty((hidden_size, local_input), dtype=torch.int8, device=device),
+            torch.empty((hidden_size // 128, local_input // 128),
+                        dtype=torch.float32, device=device),
+        )
+        _GDP_REMOTE_SCRATCH[key] = bufs
+    return bufs
+
+
+class GDPOutputProjection(nn.Module):
+    """Wide output projection with block-INT8 weights and prefill all-gather.
+
+    Rank-local half lives on GPU as 128x128 blockwise INT8 (decode + prefill).
+    The other rank's INT8 half is kept in pinned CPU memory and streamed
+    through one reusable scratch tile during prefill all-gather, preserving
+    KV-cache capacity.
+    """
+
+    def __init__(self, input_size: int, hidden_size: int):
+        super().__init__()
+        self.tp_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+        self.tp_rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+        self.input_size = input_size
+        self.hidden_size = hidden_size
+        self.local_input = input_size // self.tp_size
+        assert hidden_size % 128 == 0 and self.local_input % 128 == 0
+        self.weight = nn.Parameter(
+            torch.empty(hidden_size, self.local_input, dtype=torch.int8),
+            requires_grad=False)
+        self.weight_scale = nn.Parameter(
+            torch.empty(hidden_size // 128, self.local_input // 128,
+                        dtype=torch.float32),
+            requires_grad=False)
+        self._remote_cpu: list = []
+
+    def load_weight(self, loaded_weight: torch.Tensor) -> None:
+        assert tuple(loaded_weight.shape) == (self.hidden_size, self.input_size)
+        self._remote_cpu = []
+        dev = self.weight.device
+        for h in range(self.tp_size):
+            start = h * self.local_input
+            src = loaded_weight.narrow(1, start, self.local_input).to(dev)
+            q, s = quantize_weight_blocks_int8(src)
+            if h == self.tp_rank:
+                self.weight.data.copy_(q)
+                self.weight_scale.data.copy_(s)
+            else:
+                pin = torch.cuda.is_available()
+                cpu_q = torch.empty(q.shape, dtype=torch.int8, device="cpu",
+                                    pin_memory=pin)
+                cpu_s = torch.empty(s.shape, dtype=torch.float32, device="cpu",
+                                    pin_memory=pin)
+                cpu_q.copy_(q.cpu())
+                cpu_s.copy_(s.cpu())
+                self._remote_cpu.append((h, cpu_q, cpu_s))
+            del src
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        T = x.shape[0]
+        x = x.reshape(T, self.local_input).contiguous()
+        if self.tp_size == 1:
+            return int8_w8a16_linear(x, self.weight, self.weight_scale)
+        if get_context().is_prefill:
+            gathered = torch.empty(
+                (self.tp_size * T, self.local_input),
+                dtype=x.dtype, device=x.device)
+            _all_gather_into_tensor(gathered, x)
+            per_rank = gathered.view(self.tp_size, T, self.local_input)
+            total = int8_w8a16_linear(
+                per_rank[self.tp_rank], self.weight, self.weight_scale).float()
+            for h, cpu_q, cpu_s in self._remote_cpu:
+                scratch_q, scratch_s = _gdp_remote_scratch(
+                    x.device, self.hidden_size, self.local_input)
+                scratch_q.copy_(cpu_q, non_blocking=True)
+                scratch_s.copy_(cpu_s, non_blocking=True)
+                y_h = int8_w8a16_linear(per_rank[h], scratch_q, scratch_s)
+                total = total + y_h.float()
+            return total.to(x.dtype)
+        y = int8_w8a16_linear(x, self.weight, self.weight_scale)
+        dist.all_reduce(y)
+        return y
+
+
 # ---------------------------------------------------------------------------
 # GDP linear attention
 # ---------------------------------------------------------------------------
@@ -404,9 +542,8 @@ class NemoChonkGDPAttention(nn.Module):
             self.hidden_size, self.num_v_heads * n, bias=False, quant_config=None)
         self.w_decay = ColumnParallelLinear(
             self.hidden_size, self.num_v_heads, bias=False, quant_config=None)
-        self.o_proj = RowParallelLinear(
-            self.output_dim_total, self.hidden_size, bias=False,
-            quant_config=None)
+        self.o_proj = GDPOutputProjection(
+            self.output_dim_total, self.hidden_size)
 
         # depthwise causal conv filter stacked [q, k, v] for this rank's heads
         self.conv_weight = nn.Parameter(
@@ -447,7 +584,10 @@ class NemoChonkGDPAttention(nn.Module):
         T = hidden_states.shape[0]
         fused = getattr(self, "_fused_qkvg", None)
         if fused is not None:
-            qkvg = F.linear(hidden_states, fused)
+            if isinstance(fused, tuple):
+                qkvg = int8_w8a16_linear(hidden_states, fused[0], fused[1])
+            else:
+                qkvg = F.linear(hidden_states, fused)
             # q/k/v are the leading conv_dim columns (strided view, no cat copy)
             mixed = qkvg[:, :self.conv_dim]
             gate = qkvg[:, self.conv_dim:]
@@ -540,8 +680,15 @@ class NemoChonkGDPAttention(nn.Module):
                 torch.zeros(
                     num_seqs, self.local_heads, self.head_k_dim, self.head_v_dim,
                     dtype=torch.float32, device=qh.device))
+        cu_cpu = None
+        if context.cu_seqlens_q_host is not None:
+            cu_cpu = context.gdp_cu_seqlens_cpu
+            if cu_cpu is None:
+                cu_cpu = torch.tensor(context.cu_seqlens_q_host, dtype=torch.long)
+                context.gdp_cu_seqlens_cpu = cu_cpu
         out, final_state = gdp_prefill(
-            qh, kh, vh, g, beta, initial_state, cu_q, scale, self.num_householder)
+            qh, kh, vh, g, beta, initial_state, cu_q, scale,
+            self.num_householder, cu_seqlens_cpu=cu_cpu)
         if slots is not None:
             self.recurrent_pool[slots] = final_state.to(torch.float32)
         return out, final_state
@@ -700,8 +847,16 @@ class NemoChonkIndexer(nn.Module):
         k = self.k_norm(k_proj if k_proj is not None else self.wk(hidden_normed))
         self._write_k_cache(k, slot_mapping)
 
-        visible = token_positions + 1
-        max_visible = int(visible.max().item()) if T > 0 else 0
+        context = get_context()
+        pos_host = context.prefill_token_pos_host
+        req_host = context.prefill_token_req_host
+        use_host = (T > 0 and pos_host is not None and req_host is not None
+                    and len(pos_host) == T and len(req_host) == T)
+        if use_host:
+            max_visible = max(pos_host) + 1
+        else:
+            visible = token_positions + 1
+            max_visible = int(visible.max().item()) if T > 0 else 0
         if max_visible <= self.topk:
             return None
 
@@ -716,6 +871,68 @@ class NemoChonkIndexer(nn.Module):
         block_size = self.block_size
         k_cache = self.k_cache
         k_scale = self.k_scale if self.fp8_cache else None
+        if use_host:
+            # Queries whose visible prefix already fits in the indexer budget
+            # select every visible position; skip scoring/top-k for them and
+            # use the host metadata to avoid per-chunk GPU->CPU syncs.
+            start_idx = 0
+            while start_idx < T:
+                r = req_host[start_idx]
+                end_idx = start_idx + 1
+                while end_idx < T and req_host[end_idx] == r:
+                    end_idx += 1
+                cheap_end = start_idx
+                while cheap_end < end_idx and pos_host[cheap_end] < self.topk:
+                    cheap_end += 1
+                if cheap_end > start_idx:
+                    vis = token_positions[start_idx:cheap_end] + 1
+                    pos = torch.arange(
+                        self.topk, device=device, dtype=torch.int32)
+                    selected[start_idx:cheap_end] = torch.where(
+                        pos[None, :] < vis.to(torch.int32)[:, None],
+                        pos[None, :], -1)
+                    counts[start_idx:cheap_end] = vis.to(torch.int32)
+                if cheap_end < end_idx:
+                    max_p_seq = int(pos_host[end_idx - 1])
+                    num_blocks = (max_p_seq + 1 + block_size - 1) // block_size
+                    blocks = block_table[r, :num_blocks].to(torch.long).contiguous()
+                    exp_start = cheap_end
+                    for off in range(0, end_idx - exp_start, _INDEXER_PREFILL_Q_CHUNK):
+                        lo = exp_start + off
+                        hi = min(lo + _INDEXER_PREFILL_Q_CHUNK, end_idx)
+                        Q = hi - lo
+                        p_rows = token_positions[lo:hi]
+                        max_p = int(pos_host[hi - 1])
+                        q_chunk = q[lo:hi].contiguous()
+                        w_chunk = w[lo:hi].contiguous()
+                        run_val = None
+                        run_idx = None
+                        for key_start in range(
+                                0, max_p + 1, _INDEXER_PREFILL_KEY_TILE):
+                            key_len = min(
+                                _INDEXER_PREFILL_KEY_TILE, max_p + 1 - key_start)
+                            scores = indexer_prefill_scores(
+                                q_chunk, w_chunk, k_cache, k_scale, blocks,
+                                p_rows, key_start, key_len, block_size)
+                            k_take = min(self.topk, key_len)
+                            tile_val, tile_idx = torch.topk(
+                                scores, k=k_take, dim=-1, largest=True, sorted=False)
+                            tile_idx = tile_idx + key_start
+                            if run_val is None:
+                                run_val, run_idx = tile_val, tile_idx
+                            else:
+                                all_val = torch.cat((run_val, tile_val), dim=1)
+                                all_idx = torch.cat((run_idx, tile_idx), dim=1)
+                                keep = min(self.topk, all_val.shape[1])
+                                run_val, sel = torch.topk(
+                                    all_val, k=keep, dim=-1,
+                                    largest=True, sorted=False)
+                                run_idx = all_idx.gather(1, sel)
+                        finalize_prefill_selection(
+                            run_idx, p_rows, blocks, selected[lo:hi],
+                            counts[lo:hi], block_size)
+                start_idx = end_idx
+            return selected, counts
         num_seqs = int(token_reqs.max().item()) + 1 if T > 0 else 0
         for r in range(num_seqs):
             rows = torch.nonzero(token_reqs == r, as_tuple=False).squeeze(1)
@@ -878,28 +1095,29 @@ class NemoChonkDSAAttention(nn.Module):
                 context, T, q.device)
             out = torch.empty_like(q)
             chunk = 1024
-            for start in range(0, T, chunk):
-                end = min(start + chunk, T)
-                p_chunk = token_positions[start:end]
-                req_chunk = token_reqs[start:end]
-                visible = p_chunk + 1
-                cols = int(visible.max().item())
+            cached = context.dense_prefill_chunks
+            if (cached is None or cached[0] != T
+                    or cached[1] != stride_block
+                    or cached[2] != context.block_tables.shape[1]):
+                chunks = []
+                for start in range(0, T, chunk):
+                    end = min(start + chunk, T)
+                    p_chunk = token_positions[start:end]
+                    req_chunk = token_reqs[start:end]
+                    cols = int((p_chunk + 1).max().item())
+                    if cols == 0:
+                        chunks.append((start, end, None, None, 0))
+                        continue
+                    row_offsets, counts = dense_prefill_row_offsets(
+                        context.block_tables, req_chunk, p_chunk, cols,
+                        block_size, stride_block, stride_token)
+                    chunks.append((start, end, row_offsets, counts, cols))
+                cached = (T, stride_block, context.block_tables.shape[1], chunks)
+                context.dense_prefill_chunks = cached
+            for start, end, row_offsets, counts, cols in cached[3]:
                 if cols == 0:
                     out[start:end].zero_()
                     continue
-                pos = torch.arange(cols, device=q.device)
-                bt_rows = context.block_tables.index_select(0, req_chunk.long())
-                max_blocks = bt_rows.shape[1]
-                blk_idx = (pos // block_size).clamp_max(max_blocks - 1)
-                blocks = torch.gather(
-                    bt_rows.long(), 1, blk_idx.unsqueeze(0).expand(end - start, -1))
-                valid = (pos.unsqueeze(0) < visible[:, None]) & (blocks >= 0)
-                row_offsets = (blocks * stride_block
-                               + (pos.unsqueeze(0) % block_size) * stride_token)
-                row_offsets = torch.where(
-                    valid, row_offsets,
-                    torch.full_like(row_offsets, -1)).to(torch.int32)
-                counts = visible.clamp_max(cols).to(torch.int32)
                 out[start:end] = sparse_mqa_attention(
                     q[start:end], k_cache, v_cache, row_offsets, counts,
                     self.scaling, **scale_kwargs)
@@ -907,22 +1125,18 @@ class NemoChonkDSAAttention(nn.Module):
         max_keys = context.block_tables.shape[1] * block_size
         if max_keys == 0:
             return torch.zeros_like(q)
-        pos = torch.arange(max_keys, device=q.device)
-        width = context.block_tables.shape[1]
-        blk_idx = (pos // block_size).clamp_max(width - 1)
-        blocks = torch.gather(
-            context.block_tables.long(), 1,
-            blk_idx.unsqueeze(0).expand(T, -1))
-        valid = (pos.unsqueeze(0) < context.context_lens[:, None].long()) & (blocks >= 0)
-        row_offsets = (blocks * stride_block
-                       + (pos.unsqueeze(0) % block_size) * stride_token)
-        row_offsets = torch.where(
-            valid, row_offsets,
-            torch.full_like(row_offsets, -1)).to(torch.int32)
-        counts = context.context_lens.clamp_max(max_keys).to(torch.int32)
+        # Same block table across all DSA layers in this step: compute the
+        # paged row offsets once and reuse (captured once per CUDA graph).
+        row_offsets = context.dense_row_offsets
+        if (row_offsets is None or row_offsets.shape[0] != T
+                or row_offsets.shape[1] != max_keys):
+            row_offsets = dense_cache_row_offsets(
+                context.block_tables, context.context_lens,
+                block_size, stride_block, stride_token)
+            context.dense_row_offsets = row_offsets
         return sparse_mqa_attention(
-            q, k_cache, v_cache, row_offsets, counts, self.scaling,
-            **scale_kwargs)
+            q, k_cache, v_cache, row_offsets, None, self.scaling,
+            fixed_topk=True, **scale_kwargs)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         T = hidden_states.shape[0]
@@ -1062,6 +1276,8 @@ class NemoChonkClampedReLU2MLP(nn.Module):
             hidden, intermediate_size, bias=False,
             quant_config=_fp8_quant_config(
                 config, intermediate_size, hidden, sharded_out=True))
+        # Fuse clamped-ReLU^2 into the MXFP8 GEMM epilogue (reference rounding).
+        self.w1.fused_activation_clamp = self.clamp
         self.w2 = RowParallelLinear(
             intermediate_size, hidden, bias=False,
             quant_config=_fp8_quant_config(
@@ -1069,7 +1285,10 @@ class NemoChonkClampedReLU2MLP(nn.Module):
             reduce_results=reduce_results)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.w2(clamped_relu2(self.w1(x), self.clamp))
+        w1_out = self.w1(x)
+        if not isinstance(getattr(self.w1, "quant_method", None), Mxfp8LinearMethod):
+            w1_out = clamped_relu2(w1_out, self.clamp)
+        return self.w2(w1_out)
 
 
 class NemoChonkMxfp4Experts(nn.Module):
@@ -1166,12 +1385,10 @@ class NemoChonkMoE(nn.Module):
         self.scoring_func = getattr(config, "scoring_func", "sigmoid")
 
         self.tp_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
-        # Latent projections have no qscale_weight in the checkpoint: BF16.
-        self.routed_expert_down_proj = ReplicatedLinear(
-            hidden, latent, bias=False, quant_config=None)
+        # Latent projections use block-INT8 weights (decode bandwidth bound).
+        self.routed_expert_down_proj = Int8Linear(hidden, latent)
         self.routed_expert_norm = RMSNorm(latent, eps=config.rms_norm_eps)
-        self.routed_expert_up_proj = ReplicatedLinear(
-            latent, hidden, bias=False, quant_config=None)
+        self.routed_expert_up_proj = Int8Linear(latent, hidden)
         self.experts = NemoChonkMxfp4Experts(config)
         # The shared expert runs on a side stream while routed experts execute
         # on the main stream. Its row-parallel all-reduce is deferred to the
@@ -1201,31 +1418,69 @@ class NemoChonkMoE(nn.Module):
         topk_w = topk_w * self.routed_scaling_factor
         return topk_ids, topk_w
 
-    def forward(self, ffn_input: torch.Tensor, shortcut: torch.Tensor) -> torch.Tensor:
-        use_side = ffn_input.is_cuda and self.tp_size > 1
-        if use_side:
-            stream, ready, done = _aux_stream(ffn_input.device)
-            main = torch.cuda.current_stream()
+    def begin_staged(self, shortcut: torch.Tensor):
+        """Route and project the next MoE input on the side stream.
+
+        Mirrors vLLM's staged MoE: the router + routed latent down-projection
+        depend only on the shortcut input, so they are launched before the
+        mixer and overlap its kernels.  Returns the tensors plus the side
+        stream completion event (None when staging is disabled).
+        """
+        # Decode-sized batches overlap routing with the mixer; large prefill
+        # batches stay single-stream (more efficient tensor-core utilization).
+        stage = (shortcut.is_cuda and self.tp_size > 1
+                 and shortcut.shape[0] <= 64)
+        if not stage:
+            topk_ids, topk_w = self._route(shortcut)
+            routed_in = self.routed_expert_down_proj(shortcut)
+            return topk_ids, topk_w, routed_in, None
+        stream, _, _, route_ready, route_done = _aux_stream(shortcut.device)
+        main = torch.cuda.current_stream()
+        route_ready.record(main)
+        with torch.cuda.stream(stream):
+            stream.wait_event(route_ready)
+            topk_ids, topk_w = self._route(shortcut)
+            routed_in = self.routed_expert_down_proj(shortcut)      # [T, latent]
+        route_done.record(stream)
+        return topk_ids, topk_w, routed_in, route_done
+
+    def finish_staged(self, ffn_input: torch.Tensor, staged):
+        topk_ids, topk_w, routed_in, route_done = staged
+        # Shared expert runs on the side stream for decode-sized batches only;
+        # for large prefills the serial path gives better tensor-core occupancy.
+        use_shared_side = (ffn_input.is_cuda and self.tp_size > 1
+                           and ffn_input.shape[0] <= 64)
+        main = (torch.cuda.current_stream()
+                if (use_shared_side or route_done is not None) else None)
+        if use_shared_side:
+            stream, ready, done, _, _ = _aux_stream(ffn_input.device)
             ready.record(main)
             with torch.cuda.stream(stream):
                 stream.wait_event(ready)
                 shared = self.shared_experts(ffn_input)
-                done.record(stream)
-        topk_ids, topk_w = self._route(shortcut)
-        routed_in = self.routed_expert_down_proj(shortcut)          # [T, latent]
+            done.record(stream)
+        if route_done is not None:
+            main.wait_event(route_done)
         routed = self.experts(routed_in, topk_ids, topk_w)          # fp32 latent
         routed = routed.to(torch.bfloat16) if routed.dtype != torch.bfloat16 else routed
         routed = self.routed_expert_norm(routed)
         routed = self.routed_expert_up_proj(routed)
-        if use_side:
+        if use_shared_side:
             main.wait_event(done)
+            # Keep collectives on the main stream: issuing them concurrently
+            # from two CUDA streams on one NCCL communicator can deadlock ranks.
             dist.all_reduce(shared)
         else:
             shared = self.shared_experts(ffn_input)
+            if self.tp_size > 1:
+                dist.all_reduce(shared)
         # Return the two partial updates separately so the wide-residual write
         # adds them in fp32 (reference fused write kernel) instead of rounding
         # their sum to bf16 first.
         return routed, shared
+
+    def forward(self, ffn_input: torch.Tensor, shortcut: torch.Tensor) -> torch.Tensor:
+        return self.finish_staged(ffn_input, self.begin_staged(shortcut))
 
 
 class NemoChonkDecoderLayer(nn.Module):
@@ -1262,6 +1517,7 @@ class NemoChonkDecoderLayer(nn.Module):
                 raise ValueError(f"unknown ffn type {self.ffn_type!r}")
 
     def forward(self, streams: torch.Tensor) -> torch.Tensor:
+        staged_moe = None
         if isinstance(self.mlp, NemoChonkMoE):
             mixer_input, shortcut = wide_read_norm_dual(
                 streams,
@@ -1270,6 +1526,7 @@ class NemoChonkDecoderLayer(nn.Module):
                 self.mlp.shortcut_read.read_logit,
                 self.mlp.shortcut_norm.weight, self.mlp.shortcut_norm.eps,
                 self.attention_wide_residual.num_streams)
+            staged_moe = self.mlp.begin_staged(shortcut)
         else:
             mixer_input = self.attention_wide_residual.read_normed(
                 streams, self.input_layernorm)
@@ -1287,7 +1544,7 @@ class NemoChonkDecoderLayer(nn.Module):
             self.post_attention_layernorm.eps,
             self.attention_wide_residual.num_streams)
         if isinstance(self.mlp, NemoChonkMoE):
-            routed_out, shared_out = self.mlp(ffn_input, shortcut)
+            routed_out, shared_out = self.mlp.finish_staged(ffn_input, staged_moe)
             return self.ffn_wide_residual.write(
                 streams, routed_out, extra_update=shared_out)
         ffn_out = self.mlp(ffn_input)
@@ -1412,9 +1669,11 @@ class NemoChonkForCausalLM(nn.Module):
         else:
             hidden_states = hidden_states.contiguous()
         flat = hidden_states.reshape(-1, hidden_states.shape[-1])
-        # Reference serves the output head in BF16 (excluded from quantization)
-        # and accumulates logits in fp32 (`unemb_logits_in_fp32`).
-        if self.head_dtype_fp32:
+        scale = getattr(self.lm_head, "_i8_scale", None)
+        if scale is not None:
+            logits = int8_w8a16_linear(
+                flat, self.lm_head.weight, scale, out_dtype=torch.float32)
+        elif self.head_dtype_fp32:
             logits = torch.mm(flat, self.lm_head.weight.t(),
                               out_dtype=torch.float32)
         else:
@@ -1437,6 +1696,15 @@ class NemoChonkForCausalLM(nn.Module):
         skipped_bytes = 0
         skipped_count = 0
         loaded_names: set[str] = set()
+        # Free the pre-allocated BF16 output head; it is replaced by a block-INT8
+        # shard when ``output.weight`` is loaded.
+        head_w = getattr(getattr(model, "lm_head", None), "weight", None)
+        if head_w is not None and head_w.numel() > 0 and head_w.is_cuda:
+            model.lm_head.weight = nn.Parameter(
+                torch.empty(0, dtype=torch.bfloat16, device=head_w.device),
+                requires_grad=False)
+            del head_w
+            torch.cuda.empty_cache()
         iterable = tqdm(files, desc="Loading weights") if use_tqdm else files
 
         # The checkpoint stores MXFP8 trunk weights as BF16 + FP32 power-of-two
@@ -1566,6 +1834,20 @@ class NemoChonkForCausalLM(nn.Module):
                         continue
 
                     # root tensors
+                    if raw_name == "output.weight":
+                        loaded = f.get_tensor(raw_name)
+                        local_rows = model.lm_head.num_embeddings_per_partition
+                        rank = model.lm_head.tp_rank
+                        src = loaded.narrow(
+                            0, rank * local_rows, local_rows).to(
+                                model.lm_head.weight.device)
+                        del loaded
+                        q, scale = quantize_weight_blocks_int8(src)
+                        del src
+                        model.lm_head.weight = nn.Parameter(q, requires_grad=False)
+                        model.lm_head._i8_scale = scale
+                        loaded_names.add("lm_head.weight")
+                        continue
                     if raw_name in ("tok_embeddings.weight", "output.weight", "norm.weight",
                                     "wide_residual_readout.read_logit"):
                         target = {
@@ -1644,6 +1926,22 @@ class NemoChonkForCausalLM(nn.Module):
 
                     mod_path = target_path.rpartition(".")[0]
                     mod = model.get_submodule(mod_path) if mod_path else model
+                    if isinstance(mod, GDPOutputProjection):
+                        if not raw_name.endswith(".weight"):
+                            raise RuntimeError(
+                                f"unexpected parameter for GDP output projection: {raw_name}")
+                        mod.load_weight(loaded)
+                        loaded_names.add(f"{mod_path}.weight")
+                        loaded_names.add(f"{mod_path}.weight_scale")
+                        continue
+                    if isinstance(mod, Int8Linear):
+                        if not raw_name.endswith(".weight"):
+                            raise RuntimeError(
+                                f"unexpected parameter for INT8 layer: {raw_name}")
+                        mod.load_from_bf16(loaded)
+                        loaded_names.add(target_path)
+                        loaded_names.add(f"{mod_path}.weight_scale")
+                        continue
                     if isinstance(getattr(mod, "quant_method", None), Mxfp8LinearMethod):
                         if not raw_name.endswith(".weight"):
                             raise RuntimeError(
@@ -1683,8 +1981,13 @@ class NemoChonkForCausalLM(nn.Module):
                                 fw = torch.cat(
                                     [m.weight.data for m in mods], dim=0
                                 ).contiguous()
-                                attn._fused_qkvg = fw
                                 dev = fw.device
+                                if fw.shape[0] % 128 == 0 and fw.shape[1] % 128 == 0:
+                                    qi, si = quantize_weight_blocks_int8(fw)
+                                    attn._fused_qkvg = (qi, si)
+                                    del fw
+                                else:
+                                    attn._fused_qkvg = fw
                                 for m in mods:
                                     m.weight = nn.Parameter(
                                         torch.empty(0, dtype=torch.bfloat16,

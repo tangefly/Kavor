@@ -28,15 +28,42 @@ class Context:
     # prefill 的 QSA indexer 主机元数据:每个 token 的序列内绝对位置和所属序列号。
     prefill_token_pos: torch.Tensor | None = None
     prefill_token_req: torch.Tensor | None = None
+    # decode 时 NemoChonk 稠密 FP8 attention 的 paged 行偏移,同一 step 内 8 层共享。
+    dense_row_offsets: torch.Tensor | None = None
+    # prefill indexer 的 token 元数据主机副本:避免层内 .item() 逐块同步。
+    prefill_token_pos_host: tuple[int, ...] | None = None
+    prefill_token_req_host: tuple[int, ...] | None = None
+    # 稠密 FP8 prefill attention 按 chunk 预计算的 paged 偏移,8 个 DSA 层共享。
+    dense_prefill_chunks: tuple | None = None
+    # GDP prefill 的 cu_seqlens CPU 副本,供 FLA prepare_chunk_indices 免同步复用。
+    gdp_cu_seqlens_cpu: torch.Tensor | None = None
 
 _CONTEXT = Context()
 
 def get_context():
     return _CONTEXT
 
-def set_context(is_prefill, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=0, max_seqlen_k=0, slot_mapping=None, context_lens=None, block_tables=None, linear_slot_ids=None, cu_seqlens_q_host=None, cu_seqlens_k_host=None, has_prefix=False, gdn_chunk_indices=None, prefill_token_pos=None, prefill_token_req=None):
+def set_context(is_prefill, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=0, max_seqlen_k=0, slot_mapping=None, context_lens=None, block_tables=None, linear_slot_ids=None, cu_seqlens_q_host=None, cu_seqlens_k_host=None, has_prefix=False, gdn_chunk_indices=None, prefill_token_pos=None, prefill_token_req=None, prefill_token_pos_host=None, prefill_token_req_host=None):
     global _CONTEXT
-    _CONTEXT = Context(is_prefill, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, context_lens, block_tables, linear_slot_ids, cu_seqlens_q_host, cu_seqlens_k_host, has_prefix, gdn_chunk_indices, prefill_token_pos, prefill_token_req)
+    _CONTEXT = Context(
+        is_prefill=is_prefill,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        slot_mapping=slot_mapping,
+        context_lens=context_lens,
+        block_tables=block_tables,
+        linear_slot_ids=linear_slot_ids,
+        cu_seqlens_q_host=cu_seqlens_q_host,
+        cu_seqlens_k_host=cu_seqlens_k_host,
+        has_prefix=has_prefix,
+        gdn_chunk_indices=gdn_chunk_indices,
+        prefill_token_pos=prefill_token_pos,
+        prefill_token_req=prefill_token_req,
+        prefill_token_pos_host=prefill_token_pos_host,
+        prefill_token_req_host=prefill_token_req_host,
+    )
 
 def reset_context():
     global _CONTEXT

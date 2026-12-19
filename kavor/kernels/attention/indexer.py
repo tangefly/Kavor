@@ -190,6 +190,43 @@ if HAS_TRITON:
         )
 
     @triton.jit
+    def _finalize_prefill_selection_kernel(
+        run_idx_ptr, pos_ptr, blocks_ptr, out_ptr, counts_ptr,
+        width, topk, stride_run, block_size, num_blocks,
+        BLOCK_W: tl.constexpr,
+    ):
+        """Stable-partition picked top-k indices into ``out [Q, topk]``.
+
+        Matches the reference argsort layout (picked rows first in their
+        original order, then -1 padding) and writes counts in one launch
+        instead of a chain of gather/where/argsort ops.
+        """
+        q = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_W)
+        mask = offs < width
+        idx = tl.load(
+            run_idx_ptr + q * stride_run + offs, mask=mask, other=-1
+        ).to(tl.int64)
+        pos = tl.load(pos_ptr + q).to(tl.int64)
+        vis = pos + 1
+        valid = mask & (idx >= 0) & (idx < vis)
+        idx_safe = tl.where(valid, idx, 0)
+        blk = idx_safe // block_size
+        blk_ok = blk < num_blocks
+        phys = tl.load(
+            blocks_ptr + blk, mask=valid & blk_ok, other=-1
+        ).to(tl.int64)
+        picked = valid & blk_ok & (phys >= 0)
+        cum = tl.cumsum(picked.to(tl.int32), axis=0)
+        dest = cum - 1
+        tl.store(
+            out_ptr + q * topk + dest, idx.to(tl.int32),
+            mask=picked & (dest < topk),
+        )
+        cnt = tl.sum(picked.to(tl.int32), axis=0)
+        tl.store(counts_ptr + q, cnt.to(tl.int32))
+
+    @triton.jit
     def _topk_to_offsets_kernel(
         top_idx_ptr, block_table_ptr, context_lens_ptr, out_ptr,
         topk, width, block_size, stride_bt, stride_block, stride_token,
@@ -246,6 +283,51 @@ def topk_to_cache_offsets(
         BLOCK_K=BLOCK_K, num_warps=4,
     )
     return out
+
+
+def finalize_prefill_selection(
+    run_idx: torch.Tensor,
+    token_positions: torch.Tensor,
+    blocks: torch.Tensor,
+    out: torch.Tensor,
+    counts: torch.Tensor,
+    block_size: int,
+) -> None:
+    """Write stable-partitioned picked indices + counts for a query chunk."""
+    Q, width = run_idx.shape
+    if Q == 0:
+        return
+    if not (HAS_TRITON and run_idx.is_cuda) or width > 4096:
+        vis = token_positions.long() + 1
+        pos_safe = run_idx.clamp_min(0)
+        blk_idx = pos_safe // block_size
+        if blocks.numel() > 0:
+            blk_ok = blk_idx < blocks.numel()
+            phys = blocks[blk_idx.clamp_max(blocks.numel() - 1)]
+            picked = ((run_idx >= 0) & (pos_safe < vis[:, None])
+                      & blk_ok & (phys >= 0))
+        else:
+            picked = torch.zeros_like(run_idx, dtype=torch.bool)
+        counts.copy_(picked.sum(dim=1).to(torch.int32))
+        order = torch.argsort((~picked).to(torch.int8), dim=-1, stable=True)
+        run_idx = run_idx.gather(1, order)
+        picked = picked.gather(1, order)
+        vals = torch.where(picked, run_idx.to(torch.int32),
+                           torch.full_like(run_idx, -1, dtype=torch.int32))
+        if width < out.shape[1]:
+            pad = torch.full(
+                (Q, out.shape[1] - width), -1,
+                dtype=torch.int32, device=out.device)
+            vals = torch.cat((vals, pad), dim=-1)
+        out.copy_(vals)
+        return
+    BLOCK_W = triton.next_power_of_2(max(width, 16))
+    _finalize_prefill_selection_kernel[(Q,)](
+        run_idx.contiguous(), token_positions.contiguous(),
+        blocks.contiguous(), out, counts,
+        width, out.shape[1], run_idx.stride(0), block_size, blocks.numel(),
+        BLOCK_W=BLOCK_W, num_warps=4,
+    )
 
 
 def indexer_write_k_cache(k: torch.Tensor, cache: torch.Tensor,
@@ -409,7 +491,7 @@ def indexer_prefill_scores(
     wc = weights.contiguous()
     blocks_c = blocks.contiguous()
     qpos = query_positions.long().contiguous()
-    BLOCK_Q, BLOCK_K = 32, 64
+    BLOCK_Q, BLOCK_K = 32, 128
     _indexer_prefill_scores_kernel[
         (triton.cdiv(Q, BLOCK_Q), triton.cdiv(key_len, BLOCK_K))
     ](

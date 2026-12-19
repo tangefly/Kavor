@@ -114,7 +114,9 @@ class Mxfp8LinearMethod:
     def apply(self, layer, x, bias):
         from kavor.kernels.fp8.mxfp8 import mxfp8_w8a16_linear
 
-        return mxfp8_w8a16_linear(x, layer.weight, layer.weight_scale, bias)
+        clamp = getattr(layer, "fused_activation_clamp", None)
+        return mxfp8_w8a16_linear(
+            x, layer.weight, layer.weight_scale, bias, clamp=clamp)
 
 
 class Fp8BlockMoeMethod:

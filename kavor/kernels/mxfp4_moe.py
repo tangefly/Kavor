@@ -90,9 +90,8 @@ if HAS_TRITON:
         """Fast E2M1 decode via bfloat16 bit construction."""
         ci = code.to(tl.int32)
         mag = ci & 7
-        bits = tl.where(
-            mag < 2, mag * 0x3F00,
-            ((126 + (mag >> 1)) << 7) | ((mag & 1) << 6))
+        # mag 0/1: 0 and 0.5; mag 2..7: 1 + (mag-2)/2 -> (mag<<6)+0x3F00.
+        bits = tl.where(mag < 2, mag * 0x3F00, (mag << 6) + 0x3F00)
         bits = bits | ((ci & 8) << 12)
         return bits.to(tl.uint16).to(tl.bfloat16, bitcast=True)
 
@@ -108,8 +107,11 @@ if HAS_TRITON:
         BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
         HAS_CLAMP: tl.constexpr,
     ):
-        pid_m = tl.program_id(0)
-        pid_n = tl.program_id(1)
+        # N-tile is the fastest-varying grid axis so all N tiles of one
+        # expert block are scheduled together and reuse its activation rows
+        # from L2 instead of re-reading them from HBM per N tile.
+        pid_n = tl.program_id(0)
+        pid_m = tl.program_id(1)
         expert = tl.load(eid_ptr + pid_m)
         if expert < 0:
             return
@@ -160,8 +162,8 @@ if HAS_TRITON:
         total_rows, N, K2, Ks,
         BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
     ):
-        pid_m = tl.program_id(0)
-        pid_n = tl.program_id(1)
+        pid_n = tl.program_id(0)
+        pid_m = tl.program_id(1)
         expert = tl.load(eid_ptr + pid_m)
         if expert < 0:
             return
@@ -354,14 +356,28 @@ def mxfp4_fused_moe(
     num_blocks = expert_ids.numel()
     total_rows = num_blocks * block_m
     act = torch.empty((total_rows, local_inter), dtype=torch.bfloat16, device=x.device)
-    def pick_tiles(N, K):
-        BK = 128 if K % 128 == 0 else 64 if K % 64 == 0 else 32
-        BN = 32 if N % 32 == 0 else 16
+    def pick_tiles(N, K, desired_bn, desired_bk):
+        BK = desired_bk
+        while BK > 32 and K % BK:
+            BK //= 2
+        if K % BK:
+            BK = 32
+        BN = desired_bn
+        while BN > 16 and N % BN:
+            BN //= 2
+        if N % BN:
+            BN = 16
         assert K % BK == 0 and N % BN == 0, (N, K)
         return BN, BK
-    BN_u, BK_u = pick_tiles(local_inter, latent)
-    num_warps = 4 if block_m <= 16 else 8
-    _mxfp4_up_kernel[(num_blocks, local_inter // BN_u)](
+    # Wider N tiles amortize activation loads; smaller BK on the larger
+    # block_m regime trims register pressure.  All choices are bit-identical
+    # to the reference accumulation order.
+    desired_bn = 128
+    desired_bk = 256 if block_m <= 16 else 64
+    BN_u, BK_u = pick_tiles(local_inter, latent, desired_bn, desired_bk)
+    num_warps = 4
+    # Grid x-axis is the N tile (see kernel) for L2 activation reuse.
+    _mxfp4_up_kernel[(local_inter // BN_u, num_blocks)](
         x_cont, sorted_ids, expert_ids, w1, s1, act,
         T, local_inter, w1.shape[2], s1.shape[2],
         float(clamp) if clamp is not None else 0.0,
@@ -369,8 +385,8 @@ def mxfp4_fused_moe(
         num_warps=num_warps, num_stages=2,
     )
     slot_out = torch.empty((total_rows, latent), dtype=torch.float32, device=x.device)
-    BN_d, BK_d = pick_tiles(latent, local_inter)
-    _mxfp4_down_kernel[(num_blocks, latent // BN_d)](
+    BN_d, BK_d = pick_tiles(latent, local_inter, desired_bn, desired_bk)
+    _mxfp4_down_kernel[(latent // BN_d, num_blocks)](
         act, expert_ids, w2, s2, slot_out,
         total_rows, latent, w2.shape[2], s2.shape[2],
         BM=block_m, BN=BN_d, BK=BK_d,

@@ -56,6 +56,7 @@ def gdp_prefill(
     cu_seqlens: torch.Tensor | None,
     scale: float,
     num_householder: int,
+    cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Packed chunked prefill.
 
@@ -81,6 +82,7 @@ def gdp_prefill(
         output_final_state=True,
         use_qk_l2norm_in_kernel=True,
         cu_seqlens=cu,
+        cu_seqlens_cpu=cu_seqlens_cpu,
     )
     return out[0], final_state
 
