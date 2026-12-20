@@ -928,6 +928,13 @@ class NemoChonkIndexer(nn.Module):
             return block_size * self.head_dim + block_size * 4
         return block_size * self.head_dim * 2
 
+    def extra_cache_block_views(self, layout):
+        """Per-block views used by KV cache offload."""
+        views = [self.k_cache.reshape(layout.num_blocks, -1)]
+        if self.fp8_cache:
+            views.append(self.k_scale.reshape(layout.num_blocks, -1))
+        return views
+
     def bind_extra_cache(self, layout):
         self.block_size = layout.block_size
         self.num_rows = layout.num_blocks * layout.block_size
@@ -1224,6 +1231,15 @@ class NemoChonkDSAAttention(nn.Module):
         if not self.fp8_kv:
             return 0
         return block_size * 2 * self.num_kv_groups * 4
+
+    def extra_cache_block_views(self, layout):
+        """Per-block views used by KV cache offload."""
+        if not self.fp8_kv:
+            return []
+        return [
+            self.k_scale.reshape(layout.num_blocks, -1),
+            self.v_scale.reshape(layout.num_blocks, -1),
+        ]
 
     def bind_extra_cache(self, layout):
         if not self.fp8_kv:

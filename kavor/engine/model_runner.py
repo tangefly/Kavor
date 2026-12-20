@@ -17,6 +17,7 @@ from kavor.engine.expert_store import (
     setup_expert_offload,
     wait_pending_expert_copies,
 )
+from kavor.engine.kv_offload import KVOffloadExecutor
 from kavor.engine.mm_assembler import MMInputAssembler
 from kavor.engine.mm_cache import MMCache
 from kavor.engine.sequence import Sequence
@@ -140,6 +141,7 @@ class ModelRunner:
         self._penalty_state: dict[int, dict] = {}
         self._penalty_step = 0
         self.mm_cache = None
+        self.kv_offload = None
         # Models with a CPU-resident lookup table (Qwen4 PLE) do their decode lookup
         # outside the graph: the model exposes prepare_ple_step(input_ids_host, bs).
         self.prepare_ple_step = getattr(self.model, "prepare_ple_step", None)
@@ -220,6 +222,11 @@ class ModelRunner:
                         logger.warning(
                             "Failed to save expert profile to %s: %s",
                             save_path, exc)
+        if self.kv_offload is not None:
+            if self.enable_log:
+                logger.info("KV cache offload executor: %s", self.kv_offload.summary())
+            self.kv_offload.close()
+            self.kv_offload = None
         torch.cuda.synchronize()
         dist.destroy_process_group()
 
@@ -567,7 +574,13 @@ class ModelRunner:
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
     @torch.inference_mode()
-    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
+    def run(self, seqs: list[Sequence], is_prefill: bool,
+            kv_offload_ops=()) -> list[int]:
+        if kv_offload_ops:
+            if self.kv_offload is None:
+                raise RuntimeError(
+                    "received KV cache offload ops but offload is not configured")
+            self.kv_offload.execute(kv_offload_ops)
         if self.spec is not None and self.spec.enabled:
             return (self._spec_run_prefill(seqs) if is_prefill
                     else self._spec_run_decode(seqs))
@@ -1101,6 +1114,9 @@ class ModelRunner:
             self.config.num_kvcache_blocks = 0
             self.config.has_linear_attention = False
             self.config.num_linear_state_groups = 0
+            self.config.kv_offload_unit_bytes = 0
+            self.config.kv_offload_cpu_units = 0
+            self.config.kv_offload_disk_units = 0
             return
         # The mm pool must come first: the KV budget comes from mem_get_info, so a
         # live mm pool is subtracted automatically.
@@ -1151,6 +1167,7 @@ class ModelRunner:
         self.config.num_kvcache_blocks = layout.num_blocks
         self.config.has_linear_attention = self.cache.has_linear_attention
         self.config.num_linear_state_groups = self.cache.num_state_groups
+        self._setup_kv_offload(layout)
 
         # 4) Clamp max_num_seqs to what the pool can hold; the Scheduler and the
         #    CUDA graphs both use this value.
@@ -1171,6 +1188,56 @@ class ModelRunner:
             reset_expert_offload_stats(self.model)
             self._expert_adapt_steps = 0
             self._expert_profile_save_steps = 0
+
+    def _setup_kv_offload(self, layout):
+        config = self.config
+        self.kv_offload = None
+        config.kv_offload_unit_bytes = 0
+        config.kv_offload_cpu_units = 0
+        config.kv_offload_disk_units = 0
+        cpu_gb = float(getattr(config, "kv_offload_cpu_gb", 0.0) or 0.0)
+        disk_gb = float(getattr(config, "kv_offload_disk_gb", 0.0) or 0.0)
+        if cpu_gb <= 0 and disk_gb <= 0:
+            return
+        if getattr(config, "disable_cache", False):
+            if self.enable_log:
+                logger.warning(
+                    "KV cache offload disabled: --disable-cache disables prefix caching")
+            return
+        if not self.cache.supports_block_offload:
+            raise ValueError(
+                "KV cache offload is not supported: a module-owned side cache "
+                "does not expose per-block views for offload")
+        unit_bytes = self.cache.block_payload_bytes
+        # Budgets are total across TP ranks; every rank owns an identical shard.
+        cpu_units = int(cpu_gb * 2**30) // self.world_size // unit_bytes
+        disk_units = int(disk_gb * 2**30) // self.world_size // unit_bytes
+        if cpu_gb > 0 and cpu_units <= 0:
+            raise ValueError(
+                f"kv_offload_cpu_gb={cpu_gb} is too small: one KV payload unit is "
+                f"{unit_bytes / 2**20:.2f} MiB per rank (TP={self.world_size}); "
+                "raise --kv-offload-cpu-gb or set it to 0")
+        if disk_gb > 0 and disk_units <= 0:
+            raise ValueError(
+                f"kv_offload_disk_gb={disk_gb} is too small: one KV payload unit is "
+                f"{unit_bytes / 2**20:.2f} MiB per rank (TP={self.world_size}); "
+                "raise --kv-offload-disk-gb or set it to 0")
+        config.kv_offload_unit_bytes = unit_bytes
+        config.kv_offload_cpu_units = cpu_units
+        config.kv_offload_disk_units = disk_units
+        self.kv_offload = KVOffloadExecutor(
+            self.cache, layout, config, self.rank, self.world_size,
+            device=torch.device("cuda", self.rank))
+        if self.enable_log:
+            logger.info(
+                "KV cache offload enabled: unit=%.2f MiB, CPU=%s, disk=%s%s",
+                unit_bytes / 2**20,
+                (f"{cpu_units} units/rank (~{cpu_units * unit_bytes * self.world_size / 2**30:.2f} GiB total)"
+                 if cpu_units else "off"),
+                (f"{disk_units} units/rank (~{disk_units * unit_bytes * self.world_size / 2**30:.2f} GiB total)"
+                 if disk_units else "off"),
+                (f", dir={config.kv_offload_disk_dir}" if disk_units else ""),
+            )
 
     def prepare_prefill(self, seqs: list[Sequence]):
         # Sequences that hit a prefix snapshot or just crossed a chunk boundary:

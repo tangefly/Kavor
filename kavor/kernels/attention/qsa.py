@@ -790,6 +790,10 @@ class QSAIndexerState(nn.Module):
         rows = block_size // self.compress_ratio
         return rows * self.index_kv_heads * self.index_head_dim * self.cache_dtype.itemsize
 
+    def extra_cache_block_views(self, layout):
+        """Per-block views used by KV cache offload (one contiguous slice per block)."""
+        return [self.compressed_cache.reshape(layout.num_blocks, -1)]
+
     def bind_extra_cache(self, layout):
         assert layout.block_size % self.compress_ratio == 0, (
             f"kvcache block size ({layout.block_size}) must be a multiple of "

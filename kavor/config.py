@@ -78,6 +78,19 @@ class Config:
     # mirroring vLLM's --language-model-only.
     language_model_only: bool = False
 
+    # Tiered KV cache offload: when a cached GPU page (prefix KV or linear
+    # state snapshot) is about to be reused, spill it to CPU memory / disk
+    # instead of dropping it, and restore it on prefix-cache hits.
+    # Budgets are total across TP ranks; 0 disables the corresponding tier.
+    kv_offload_cpu_gb: float = 0.0
+    kv_offload_disk_gb: float = 0.0
+    kv_offload_disk_dir: str | None = None
+    kv_offload_pin_memory: bool = True
+    # Filled by ModelRunner after the GPU page layout is planned (per-rank).
+    kv_offload_unit_bytes: int = 0
+    kv_offload_cpu_units: int = 0
+    kv_offload_disk_units: int = 0
+
     # GPU memory.
     gpu_memory_utilization: float = 0.9
     disable_cache: bool = False
@@ -172,6 +185,15 @@ class Config:
         assert self.mm_cache_size_gb >= 0, "mm_cache_size_gb must be non-negative"
         if self.decode_steps_per_prefill < 0:
             raise ValueError("decode_steps_per_prefill must be non-negative")
+        if self.kv_offload_cpu_gb < 0:
+            raise ValueError("kv_offload_cpu_gb must be non-negative")
+        if self.kv_offload_disk_gb < 0:
+            raise ValueError("kv_offload_disk_gb must be non-negative")
+        if self.kv_offload_disk_gb > 0 and not self.kv_offload_disk_dir:
+            base = os.environ.get("KAVOR_CACHE_DIR")
+            if not base:
+                base = os.path.join(os.path.expanduser("~"), ".cache", "kavor")
+            self.kv_offload_disk_dir = os.path.join(base, "kv_offload")
         if self.cpu_offload_gb is not None and self.cpu_offload_gb <= 0:
             raise ValueError("cpu_offload_gb must be positive")
         if self.cpu_offload_gb is not None and not self.expert_offload:
@@ -352,6 +374,10 @@ class Config:
             f"speculative_num_tokens={self.speculative_num_tokens}, "
             f"speculative_draft_logit_scale={self.speculative_draft_logit_scale}, "
             f"ngram_disk_offload={self.ngram_disk_offload}, "
+            f"kv_offload_cpu_gb={self.kv_offload_cpu_gb}, "
+            f"kv_offload_disk_gb={self.kv_offload_disk_gb}, "
+            f"kv_offload_disk_dir={self.kv_offload_disk_dir}, "
+            f"kv_offload_pin_memory={self.kv_offload_pin_memory}, "
             f"expert_offload={self.expert_offload}, "
             f"cpu_offload_gb={self.cpu_offload_gb}, "
             f"expert_cache_gb={self.expert_cache_gb}, "

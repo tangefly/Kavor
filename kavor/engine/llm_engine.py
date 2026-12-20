@@ -111,6 +111,12 @@ class LLMEngine:
         if self._exiting:
             return
         self._exiting = True
+        scheduler = getattr(self, "scheduler", None)
+        if scheduler is not None:
+            try:
+                scheduler.log_kv_offload_summary()
+            except Exception:
+                pass
         workers_alive = all(
             process.is_alive() for process in self.worker_processes)
         if getattr(self, "model_runner", None) is not None and workers_alive:
@@ -174,7 +180,10 @@ class LLMEngine:
 
     def step(self):
         scheduled_seqs, is_prefill = self.scheduler.schedule()
-        token_ids = self.model_runner.call("run", scheduled_seqs, is_prefill)
+        kv_ops = self.scheduler.take_kv_offload_ops()
+        token_ids = self.model_runner.call(
+            "run", scheduled_seqs, is_prefill, kv_ops)
+        self.scheduler.commit_kv_offload_ops()
         if is_prefill:
             for seq in scheduled_seqs:
                 # 无 KV cache 模式下每步都是 prefill,首 token 时间只记第一次
@@ -258,7 +267,10 @@ class LLMEngine:
         num_tokens = sum(seq.num_scheduled_tokens for seq in scheduled_seqs)
         before_lens = [seq.num_tokens for seq in scheduled_seqs]
         forward = perf_counter()
-        token_ids = self.model_runner.call("run", scheduled_seqs, is_prefill)
+        kv_ops = self.scheduler.take_kv_offload_ops()
+        token_ids = self.model_runner.call(
+            "run", scheduled_seqs, is_prefill, kv_ops)
+        self.scheduler.commit_kv_offload_ops()
         forward_time = perf_counter() - forward
         if is_prefill:
             for seq in scheduled_seqs:

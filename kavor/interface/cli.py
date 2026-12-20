@@ -133,6 +133,22 @@ def add_server_args(parser: argparse.ArgumentParser):
              "分片按行读取(走 SSD/page cache)。适合内存较小的机器;需要 safetensors "
              "格式的 checkpoint,且服务期间模型目录保持可读、文件不要改动")
     parser.add_argument(
+        "--kv-offload-cpu-gb", type=float, default=0.0,
+        help="KV cache host offload: CPU 内存预算(GiB,所有 TP rank 合计;0=关闭)。"
+             "GPU 页池里的 prefix KV / 线性状态快照被逐出前先落到 CPU 内存,"
+             "后续命中时恢复,避免长上下文重复 prefill")
+    parser.add_argument(
+        "--kv-offload-disk-gb", type=float, default=0.0,
+        help="KV cache 磁盘二级缓存预算(GiB,所有 TP rank 合计;0=关闭)。"
+             "CPU 层满时 LRU 溢出到磁盘,或未配置 CPU 层时直接从 GPU 写入磁盘")
+    parser.add_argument(
+        "--kv-offload-disk-dir", type=str, default=None,
+        help="KV cache 磁盘缓存目录(默认 ~/.cache/kavor/kv_offload 或 "
+             "$KAVOR_CACHE_DIR/kv_offload);每个 TP rank 一个临时文件,退出时删除")
+    parser.add_argument(
+        "--kv-offload-pin-memory", action=argparse.BooleanOptionalAction, default=True,
+        help="KV offload 的 CPU 缓冲优先使用 pinned memory(失败自动退回 pageable)")
+    parser.add_argument(
         "--snapshot-decode-states", action="store_true",
         help="decode 阶段也冻结线性注意力状态快照(默认关)。只在生成内容会被后续请求"
              "原样复用时才有收益(非 thinking 模式、agent 回灌完整输出);"

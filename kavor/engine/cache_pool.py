@@ -35,6 +35,12 @@ class CachePool:
         self.layout: CacheLayout | None = None
         self.pools: torch.Tensor | None = None
         self.linear_state_len: list[int] = []
+        # Per-block views into module-owned side caches (QSA compressed keys,
+        # NemoChonk indexer / FP8 scales).  Each entry is
+        # ``(view [num_blocks, per_block_elems], byte_offset, nbytes)`` packed
+        # after the attention pages in one offload payload unit.
+        self._extra_block_views: list[tuple[torch.Tensor, int, int]] = []
+        self._extra_views_complete = True
 
     # plan and allocate
 
@@ -111,10 +117,13 @@ class CachePool:
         self._bind_linear_state_pages(layout)
         for module in self._collect_extra_cache_modules():
             module.bind_extra_cache(layout)
+        self._build_extra_block_views(layout)
         self._init_linear_state(layout)
         return layout
 
     def unbind(self):
+        self._extra_block_views = []
+        self._extra_views_complete = True
         if self.pools is None:
             return
         for module in self.model.modules():
@@ -171,6 +180,76 @@ class CachePool:
             return None
         start = self.num_blocks - self.num_state_groups
         return list(range(start, self.num_blocks))
+
+    # offload payloads
+
+    @property
+    def supports_block_offload(self) -> bool:
+        """Whether every module-owned side cache exposes per-block views."""
+        return self._extra_views_complete
+
+    @property
+    def block_payload_bytes(self) -> int:
+        assert self.layout is not None, "page pool has not been planned yet"
+        layout = self.layout
+        return layout.num_pools * layout.page_bytes + layout.extra_bytes
+
+    def _build_extra_block_views(self, layout: CacheLayout):
+        self._extra_block_views = []
+        self._extra_views_complete = True
+        modules = self._collect_extra_cache_modules()
+        if not modules and layout.extra_bytes == 0:
+            return
+        offset = layout.num_pools * layout.page_bytes
+        total = 0
+        for module in modules:
+            builder = getattr(module, "extra_cache_block_views", None)
+            if builder is None:
+                self._extra_views_complete = False
+                continue
+            for view in builder(layout):
+                if view.dim() != 2 or view.shape[0] != layout.num_blocks:
+                    raise ValueError(
+                        f"{type(module).__name__}.extra_cache_block_views() must "
+                        f"return [num_blocks, elems] views, got {tuple(view.shape)}")
+                nbytes = view.shape[1] * view.element_size()
+                self._extra_block_views.append((view, offset, nbytes))
+                offset += nbytes
+                total += nbytes
+        if total != layout.extra_bytes:
+            self._extra_views_complete = False
+
+    def save_block_to_host(self, block_id: int, host_unit: torch.Tensor,
+                           include_extra: bool = True, non_blocking: bool = False):
+        """Copy one GPU page block into a host payload unit."""
+        layout = self.layout
+        assert layout is not None and self.pools is not None
+        offset = 0
+        page_bytes = layout.page_bytes
+        for pool in range(layout.num_pools):
+            host_unit[offset:offset + page_bytes].copy_(
+                self.pools[pool, block_id], non_blocking=non_blocking)
+            offset += page_bytes
+        if include_extra:
+            for view, extra_offset, nbytes in self._extra_block_views:
+                dst = host_unit[extra_offset:extra_offset + nbytes].view(view.dtype)
+                dst.copy_(view[block_id], non_blocking=non_blocking)
+
+    def load_block_from_host(self, block_id: int, host_unit: torch.Tensor,
+                             include_extra: bool = True, non_blocking: bool = False):
+        """Copy a host payload unit back into one GPU page block."""
+        layout = self.layout
+        assert layout is not None and self.pools is not None
+        offset = 0
+        page_bytes = layout.page_bytes
+        for pool in range(layout.num_pools):
+            self.pools[pool, block_id].copy_(
+                host_unit[offset:offset + page_bytes], non_blocking=non_blocking)
+            offset += page_bytes
+        if include_extra:
+            for view, extra_offset, nbytes in self._extra_block_views:
+                src = host_unit[extra_offset:extra_offset + nbytes].view(view.dtype)
+                view[block_id].copy_(src, non_blocking=non_blocking)
 
     def copy_blocks(self, src_ids: list[int], dst_ids: list[int]):
         """Whole-page D2D copy across all layer pools; currently only the linear

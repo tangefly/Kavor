@@ -2,8 +2,10 @@ from collections import deque
 
 from kavor.config import Config, normalize_eos_token_ids
 from kavor.engine.block_manager import BlockManager
+from kavor.engine.kv_offload import KVOffloadPlanner
 from kavor.engine.sequence import Sequence, SequenceStatus
 from kavor.kernels.sampler import Sampler
+from kavor.utils.logger import logger
 
 
 class Scheduler:
@@ -31,19 +33,49 @@ class Scheduler:
         self.speculative_method = getattr(config, "speculative_method", "none")
         self.speculative_num_tokens = int(
             getattr(config, "speculative_num_tokens", 0) or 0)
+        self.kv_offload = None
         if self.disable_kv_cache:
             # 无 KV cache:没有页池,也就没有块管理;每步都要装下整条序列
+            self.kv_offload = None
             self.block_manager = None
             self.max_num_batched_tokens = max(
                 self.max_num_batched_tokens, config.max_model_len)
         else:
+            self.kv_offload = self._build_kv_offload_planner()
             self.block_manager = BlockManager(
                 config.num_kvcache_blocks, config.kvcache_block_size,
                 has_linear_attention=config.has_linear_attention,
                 num_state_groups=config.num_linear_state_groups,
-                disable_cache=getattr(config, "disable_cache", False))
+                disable_cache=getattr(config, "disable_cache", False),
+                kv_offload=self.kv_offload)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
+
+    def _build_kv_offload_planner(self) -> KVOffloadPlanner | None:
+        config = self.config
+        if getattr(config, "disable_cache", False):
+            return None
+        unit_bytes = int(getattr(config, "kv_offload_unit_bytes", 0) or 0)
+        cpu_units = int(getattr(config, "kv_offload_cpu_units", 0) or 0)
+        disk_units = int(getattr(config, "kv_offload_disk_units", 0) or 0)
+        if unit_bytes <= 0 or (cpu_units <= 0 and disk_units <= 0):
+            return None
+        return KVOffloadPlanner(
+            unit_bytes=unit_bytes,
+            cpu_units=cpu_units,
+            disk_units=disk_units,
+            num_state_groups=getattr(config, "num_linear_state_groups", 0) or 0)
+
+    def take_kv_offload_ops(self):
+        return [] if self.kv_offload is None else self.kv_offload.take_ops()
+
+    def commit_kv_offload_ops(self):
+        if self.kv_offload is not None:
+            self.kv_offload.commit()
+
+    def log_kv_offload_summary(self):
+        if self.kv_offload is not None:
+            logger.info("KV cache offload summary: %s", self.kv_offload.summary())
 
     def is_finished(self):
         return not self.waiting and not self.running

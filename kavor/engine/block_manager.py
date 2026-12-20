@@ -39,8 +39,10 @@ class BlockManager:
         has_linear_attention: bool = False,
         num_state_groups: int = 0,
         disable_cache: bool = False,
+        kv_offload=None,
     ):
         self.block_size = block_size
+        self.kv_offload = kv_offload
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self.hash_to_block_id: dict[int, int] = dict()
         self.linear_hash_to_block_id: dict[int, list[int]] = dict()
@@ -66,6 +68,9 @@ class BlockManager:
         self.linear_state_cached = 0
         self.linear_state_skipped = 0
         self.linear_state_shortage_warned = False
+        # 最近一次 can_allocate_prefill 的完整计划(含 host 层命中的块);
+        # allocate_prefill 紧跟着消费它,避免重复哈希和丢失 host 命中信息。
+        self._prefill_plans: dict[int, dict] = {}
 
     @classmethod
     def hash_block_tokens(cls, parent_block_hash: int, curr_block_token_ids: list[int], extra_keys=None):
@@ -80,11 +85,20 @@ class BlockManager:
         block = self.blocks[block_id]
         assert block.ref_count == 0
         if block.hash != -1:
-            if self.hash_to_block_id.get(block.hash) == block_id:
-                del self.hash_to_block_id[block.hash]
-            state_ids = self.linear_hash_to_block_id.get(block.hash)
-            if state_ids is not None and block_id in state_ids:
-                del self.linear_hash_to_block_id[block.hash]
+            block_hash = block.hash
+            kv_block = self.hash_to_block_id.get(block_hash) == block_id
+            state_ids = self.linear_hash_to_block_id.get(block_hash)
+            state_block = state_ids is not None and block_id in state_ids
+            if self.kv_offload is not None:
+                if kv_block:
+                    self.kv_offload.plan_save_kv(
+                        block_hash, block.token_ids, block_id)
+                if state_block:
+                    self.kv_offload.plan_save_state(block_hash, state_ids)
+            if kv_block:
+                del self.hash_to_block_id[block_hash]
+            if state_block:
+                del self.linear_hash_to_block_id[block_hash]
                 for other in state_ids:
                     self.blocks[other].hash = -1
         block.reset()
@@ -113,30 +127,57 @@ class BlockManager:
         if block.ref_count == 0:
             self.deallocate_block(block_id)
 
+    def _prefill_prefix_chain(self, seq: Sequence):
+        """Longest cached prefix chain, allowing blocks that live in the host tier.
+
+        Entries are ``(block_hash, gpu_block_id or None, token_ids)``; ``None``
+        marks a block that is only present in CPU memory / disk and must be
+        restored into a fresh GPU block during allocation.
+        """
+        chain = []
+        prefix_hash_id = NONE_HASH
+        offload = self.kv_offload
+        for i in range(seq.num_blocks - 1):
+            token_ids = seq.block(i)
+            prefix_hash_id = self.hash_block_tokens(
+                prefix_hash_id, token_ids, seq.block_media_hashes(i))
+            block_id = self.hash_to_block_id.get(prefix_hash_id, -1)
+            if block_id != -1 and self.blocks[block_id].token_ids == token_ids:
+                chain.append((prefix_hash_id, block_id, token_ids))
+                continue
+            if offload is not None and offload.has_kv(prefix_hash_id, token_ids):
+                chain.append((prefix_hash_id, None, token_ids))
+                continue
+            break
+        return chain
+
     def can_allocate_prefill(self, seq: Sequence):
         num_cached_blocks = 0
         state_ids = None
+        state_host_hash = None
+        chain = []
         num_needed_blocks = seq.num_blocks
 
         if self.enable_prefix_cache:
-            prefix_hash_id = NONE_HASH
-            chain = []
-            for i in range(seq.num_blocks - 1):
-                token_ids = seq.block(i)
-                prefix_hash_id = self.hash_block_tokens(prefix_hash_id, token_ids, seq.block_media_hashes(i))
-                block_id = self.hash_to_block_id.get(prefix_hash_id, -1)
-                if block_id == -1 or self.blocks[block_id].token_ids != token_ids:
-                    break
-                chain.append((prefix_hash_id, block_id))
+            chain = self._prefill_prefix_chain(seq)
             if self.has_linear_attention:
                 for i in range(len(chain) - 1, -1, -1):
-                    state_ids = self.linear_hash_to_block_id.get(chain[i][0])
+                    block_hash = chain[i][0]
+                    state_ids = self.linear_hash_to_block_id.get(block_hash)
                     if state_ids is not None:
+                        num_cached_blocks = i + 1
+                        break
+                    if (self.kv_offload is not None
+                            and self.kv_offload.has_state(block_hash)):
+                        state_ids = None
+                        state_host_hash = block_hash
                         num_cached_blocks = i + 1
                         break
             else:
                 num_cached_blocks = len(chain)
-            num_needed_blocks -= sum(1 for _, block_id in chain[:num_cached_blocks] if block_id in self.used_block_ids)
+            num_needed_blocks -= sum(
+                1 for _, block_id, _ in chain[:num_cached_blocks]
+                if block_id is not None and block_id in self.used_block_ids)
             if state_ids is not None:
                 # A cached linear-state snapshot is held on top of the new state
                 # blocks; count snapshot pages that currently sit in the free list.
@@ -146,25 +187,82 @@ class BlockManager:
         num_needed_blocks = resident_blocks_per_seq(num_needed_blocks, self.num_state_groups)
         # lack of enough blocks for prefill
         if len(self.free_block_ids) < num_needed_blocks:
+            self._prefill_plans.pop(seq.seq_id, None)
             return -1, None
+        self._prefill_plans[seq.seq_id] = {
+            "num_tokens": seq.num_tokens,
+            "num_cached_blocks": num_cached_blocks,
+            "chain": chain[:num_cached_blocks],
+            "state_ids": state_ids,
+            "state_host_hash": state_host_hash,
+        }
         return num_cached_blocks, state_ids
 
     def allocate_prefill(self, seq: Sequence, num_cached_blocks: int, state_ids: list[int] | None):
         assert not seq.block_table
-        
+        plan = self._prefill_plans.pop(seq.seq_id, None)
+        if plan is not None and (
+                plan["num_cached_blocks"] != num_cached_blocks
+                or plan["num_tokens"] != seq.num_tokens):
+            plan = None
+        if plan is None:
+            # Direct/manual callers that did not go through can_allocate_prefill:
+            # reconstruct the GPU-resident plan the old way.
+            chain = []
+            prefix_hash_id = NONE_HASH
+            for i in range(num_cached_blocks):
+                token_ids = seq.block(i)
+                prefix_hash_id = self.hash_block_tokens(
+                    prefix_hash_id, token_ids, seq.block_media_hashes(i))
+                block_id = self.hash_to_block_id[prefix_hash_id]
+                chain.append((prefix_hash_id, block_id, token_ids))
+            state_host_hash = None
+        else:
+            chain = plan["chain"]
+            state_ids = plan["state_ids"]
+            state_host_hash = plan["state_host_hash"]
+
+        # Hold GPU-resident snapshot / prefix pages first, so the allocations
+        # below (host restores and new blocks) cannot evict them.
         if state_ids is not None:
             for state_block_id in state_ids:
                 self._hold_block(state_block_id)
             seq.state_copy_src = list(state_ids)
+        for _, block_id, _ in chain:
+            if block_id is not None:
+                self._hold_block(block_id)
 
-        # KV Cache block reuse
-        prefix_hash_id = -1
-        for i in range(num_cached_blocks):
-            token_ids = seq.block(i)
-            prefix_hash_id = self.hash_block_tokens(prefix_hash_id, token_ids, seq.block_media_hashes(i))
-            block_id = self.hash_to_block_id[prefix_hash_id]
-            self._hold_block(block_id)
-            seq.block_table.append(block_id)
+        # Pin host-resident entries so our own allocations cannot evict them
+        # from the CPU/disk LRU before their restore ops are appended.
+        host_entries = [
+            (block_hash, token_ids)
+            for block_hash, block_id, token_ids in chain if block_id is None]
+        if host_entries:
+            assert self.kv_offload is not None
+            for block_hash, token_ids in host_entries:
+                if not self.kv_offload.pin_kv(block_hash, token_ids):
+                    raise RuntimeError(
+                        f"KV offload entry for block hash {block_hash!r} vanished "
+                        "between prefill planning and allocation")
+        if state_host_hash is not None:
+            assert self.kv_offload is not None
+            if not self.kv_offload.pin_state(state_host_hash):
+                raise RuntimeError(
+                    f"KV offload state snapshot {state_host_hash!r} vanished "
+                    "between prefill planning and allocation")
+
+        # KV cache block reuse / restore
+        for block_hash, block_id, token_ids in chain:
+            if block_id is not None:
+                seq.block_table.append(block_id)
+                continue
+            new_id = self.allocate_block()
+            if not self.kv_offload.plan_load_kv(block_hash, new_id, token_ids):
+                raise RuntimeError(
+                    f"failed to plan KV offload restore for block hash {block_hash!r}")
+            self.blocks[new_id].update(block_hash, list(token_ids))
+            self.hash_to_block_id[block_hash] = new_id
+            seq.block_table.append(new_id)
         cached_tokens = num_cached_blocks * self.block_size
 
         # allocate new KV blocks
@@ -175,6 +273,11 @@ class BlockManager:
         if self.has_linear_attention:
             assert seq.state_block_ids is None
             seq.state_block_ids = [self.allocate_block() for _ in range(self.num_state_groups)]
+            if state_host_hash is not None:
+                if not self.kv_offload.plan_load_state(
+                        state_host_hash, seq.state_block_ids):
+                    raise RuntimeError(
+                        f"failed to plan state snapshot restore for {state_host_hash!r}")
         seq.num_cached_tokens = cached_tokens
         if self.enable_prefix_cache:
             self.prefix_cache_hit_tokens += cached_tokens
@@ -187,6 +290,10 @@ class BlockManager:
             return
         parent_hash = self.blocks[seq.block_table[seq.num_cached_tokens // self.block_size - 1]].hash
         if parent_hash in self.linear_hash_to_block_id:
+            return
+        if (self.kv_offload is not None
+                and self.kv_offload.has_state(parent_hash)):
+            # 这个边界的状态快照已经在 host 层缓存里,不需要再冻结一份 GPU 快照
             return
         new_ids = None
         if rotate:
@@ -221,6 +328,7 @@ class BlockManager:
         seq.state_copy_src = None
 
     def deallocate(self, seq: Sequence):
+        self._prefill_plans.pop(seq.seq_id, None)
         for block_id in reversed(seq.block_table):
             self._release_block(block_id)
         if seq.state_block_ids is not None:
