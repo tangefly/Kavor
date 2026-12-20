@@ -215,6 +215,178 @@ def fused_recurrent_gdn_decode(
     )
     return o
 
+@triton.jit(do_not_specialize=['T', 'W'])
+def gdn_state_repair_kernel(
+    mixed_ptr, a_ptr, beta_ptr, w_ptr, A_log_ptr, dt_bias_ptr,
+    conv_pool_ptr, state_pool_ptr, slots_ptr, counts_ptr,
+    scale,
+    stride_mixed_row, stride_ab_row,
+    stride_conv_slot, stride_state_slot, stride_slots,
+    T, W,
+    KEY_DIM: tl.constexpr, HV: tl.constexpr, HK: tl.constexpr,
+    HK_DIM: tl.constexpr, HV_DIM: tl.constexpr,
+    BK: tl.constexpr, BV: tl.constexpr, NV: tl.constexpr,
+):
+    """Replay accepted GDN rows into the recurrent state pool.
+
+    One program per (seq, v-head, v-tile) walks the accepted prefix of a
+    verify window, recomputing conv + silu + q/k L2-norm from the captured raw
+    projection and the *old* conv state (``conv_state_repair`` must run after
+    this kernel to overwrite the conv state), then applies the gated-delta
+    recurrence to its state tile and writes it back in place.
+    """
+    pid = tl.program_id(0)
+    i_v = pid % NV
+    i_nh = pid // NV
+    i_n = i_nh // HV
+    i_hv = i_nh % HV
+    i_h = i_hv // (HV // HK)
+
+    count = tl.load(counts_ptr + i_n).to(tl.int32)
+    if count <= 0:
+        return
+    slot = tl.load(slots_ptr + i_n * stride_slots).to(tl.int64)
+
+    idx_k = tl.arange(0, BK)
+    mask_k = idx_k < HK_DIM
+    idx_v = i_v * BV + tl.arange(0, BV)
+    mask_v = idx_v < HV_DIM
+    mask_h = mask_k[:, None] & mask_v[None, :]
+
+    q_ch = i_h * HK_DIM + idx_k
+    k_ch = KEY_DIM + i_h * HK_DIM + idx_k
+    v_ch = KEY_DIM * 2 + i_hv * HV_DIM + idx_v
+    L: tl.constexpr = 3   # KCONV - 1 (Qwen4 GDN conv kernel is 4)
+
+    p_conv = conv_pool_ptr + slot * stride_conv_slot
+    q0 = tl.load(p_conv + q_ch * L + 0, mask=mask_k, other=0.0).to(tl.float32)
+    q1 = tl.load(p_conv + q_ch * L + 1, mask=mask_k, other=0.0).to(tl.float32)
+    q2 = tl.load(p_conv + q_ch * L + 2, mask=mask_k, other=0.0).to(tl.float32)
+    k0 = tl.load(p_conv + k_ch * L + 0, mask=mask_k, other=0.0).to(tl.float32)
+    k1 = tl.load(p_conv + k_ch * L + 1, mask=mask_k, other=0.0).to(tl.float32)
+    k2 = tl.load(p_conv + k_ch * L + 2, mask=mask_k, other=0.0).to(tl.float32)
+    v0 = tl.load(p_conv + v_ch * L + 0, mask=mask_v, other=0.0).to(tl.float32)
+    v1 = tl.load(p_conv + v_ch * L + 1, mask=mask_v, other=0.0).to(tl.float32)
+    v2 = tl.load(p_conv + v_ch * L + 2, mask=mask_v, other=0.0).to(tl.float32)
+
+    wq0 = tl.load(w_ptr + q_ch * 4 + 0, mask=mask_k, other=0.0).to(tl.float32)
+    wq1 = tl.load(w_ptr + q_ch * 4 + 1, mask=mask_k, other=0.0).to(tl.float32)
+    wq2 = tl.load(w_ptr + q_ch * 4 + 2, mask=mask_k, other=0.0).to(tl.float32)
+    wq3 = tl.load(w_ptr + q_ch * 4 + 3, mask=mask_k, other=0.0).to(tl.float32)
+    wk0 = tl.load(w_ptr + k_ch * 4 + 0, mask=mask_k, other=0.0).to(tl.float32)
+    wk1 = tl.load(w_ptr + k_ch * 4 + 1, mask=mask_k, other=0.0).to(tl.float32)
+    wk2 = tl.load(w_ptr + k_ch * 4 + 2, mask=mask_k, other=0.0).to(tl.float32)
+    wk3 = tl.load(w_ptr + k_ch * 4 + 3, mask=mask_k, other=0.0).to(tl.float32)
+    wv0 = tl.load(w_ptr + v_ch * 4 + 0, mask=mask_v, other=0.0).to(tl.float32)
+    wv1 = tl.load(w_ptr + v_ch * 4 + 1, mask=mask_v, other=0.0).to(tl.float32)
+    wv2 = tl.load(w_ptr + v_ch * 4 + 2, mask=mask_v, other=0.0).to(tl.float32)
+    wv3 = tl.load(w_ptr + v_ch * 4 + 3, mask=mask_v, other=0.0).to(tl.float32)
+
+    o_k = tl.arange(0, BK)
+    o_v = i_v * BV + tl.arange(0, BV)
+    p_h = (state_pool_ptr + slot * stride_state_slot
+           + i_hv * HK_DIM * HV_DIM
+           + o_k[:, None] * HV_DIM + o_v[None, :])
+    m_h = (o_k[:, None] < HK_DIM) & (o_v[None, :] < HV_DIM)
+    b_h = tl.load(p_h, mask=m_h, other=0.0).to(tl.float32)
+    A_val = tl.load(A_log_ptr + i_hv).to(tl.float32)
+    dt_val = tl.load(dt_bias_ptr + i_hv).to(tl.float32)
+    bf = mixed_ptr.dtype.element_ty
+    eps: tl.constexpr = 1e-6
+
+    base_row = i_n * W
+    for t in tl.range(0, count):
+        row = base_row + t
+        mrow = mixed_ptr + row * stride_mixed_row
+        xq = tl.load(mrow + q_ch, mask=mask_k, other=0.0).to(tl.float32)
+        xk = tl.load(mrow + k_ch, mask=mask_k, other=0.0).to(tl.float32)
+        xv = tl.load(mrow + v_ch, mask=mask_v, other=0.0).to(tl.float32)
+
+        accq = wq0 * q0 + wq1 * q1 + wq2 * q2 + wq3 * xq
+        acck = wk0 * k0 + wk1 * k1 + wk2 * k2 + wk3 * xk
+        accv = wv0 * v0 + wv1 * v1 + wv2 * v2 + wv3 * xv
+        q0, q1, q2 = q1, q2, xq
+        k0, k1, k2 = k1, k2, xk
+        v0, v1, v2 = v1, v2, xv
+
+        accq = accq.to(bf).to(tl.float32)
+        acck = acck.to(bf).to(tl.float32)
+        accv = accv.to(bf).to(tl.float32)
+        accq = (accq * tl.sigmoid(accq)).to(bf).to(tl.float32)
+        acck = (acck * tl.sigmoid(acck)).to(bf).to(tl.float32)
+        accv = (accv * tl.sigmoid(accv)).to(bf).to(tl.float32)
+
+        rq = 1.0 / tl.sqrt(tl.sum(accq * accq, axis=0) + eps)
+        rk = 1.0 / tl.sqrt(tl.sum(acck * acck, axis=0) + eps)
+        bq = (accq * rq).to(bf).to(tl.float32) * scale
+        bk = (acck * rk).to(bf).to(tl.float32)
+        bv = accv
+
+        ab_row = row * stride_ab_row
+        b_a = tl.load(a_ptr + ab_row + i_hv).to(tl.float32)
+        b_beta = tl.load(beta_ptr + ab_row + i_hv).to(tl.float32)
+        sp_x = b_a + dt_val
+        sp = tl.where(sp_x <= 20.0, tldevice.log1p(tl.exp(sp_x)), sp_x)
+        b_g = -tl.exp(A_val) * sp
+
+        b_h *= tl.exp(b_g)
+        b_v = b_beta * (bv - tl.sum(b_h * bk[:, None], axis=0))
+        b_h += bk[:, None] * b_v
+
+    tl.store(p_h, b_h.to(p_h.dtype.element_ty), mask=m_h)
+
+
+def gdn_state_repair(
+    mixed_rows: torch.Tensor,
+    a_rows: torch.Tensor,
+    beta_rows: torch.Tensor,
+    conv_weight: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    conv_pool: torch.Tensor,
+    state_pool: torch.Tensor,
+    slots: torch.Tensor,
+    accept_counts: torch.Tensor,
+    *,
+    key_dim: int,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    conv_kernel_size: int,
+    sequence_width: int,
+) -> None:
+    """Replay accepted GDN rows from captured raw projections into state pools."""
+    B = slots.shape[0]
+    W = int(sequence_width)
+    assert conv_kernel_size == 4, "GDN repair kernel assumes conv kernel size 4"
+    if not (mixed_rows.is_cuda and mixed_rows.numel() > 0):
+        raise ValueError("GDN repair requires CUDA tensors")
+    conv_weight = conv_weight.contiguous()
+    assert conv_weight.shape == (key_dim * 2 + num_v_heads * head_v_dim, 4)
+    assert conv_pool.stride(1) == 3 and conv_pool.stride(2) == 1
+    assert state_pool.stride()[-3:] == (
+        head_k_dim * head_v_dim, head_v_dim, 1)
+    slots = slots.contiguous()
+    counts = accept_counts.contiguous()
+    BK = triton.next_power_of_2(head_k_dim)
+    BV = min(32, triton.next_power_of_2(head_v_dim))
+    NV = triton.cdiv(head_v_dim, BV)
+    grid = (B * num_v_heads * NV,)
+    gdn_state_repair_kernel[grid](
+        mixed_rows, a_rows, beta_rows, conv_weight, A_log, dt_bias,
+        conv_pool, state_pool, slots, counts,
+        head_k_dim ** -0.5,
+        mixed_rows.stride(0), a_rows.stride(0),
+        conv_pool.stride(0), state_pool.stride(0), slots.stride(0),
+        B * W, W,
+        KEY_DIM=key_dim, HV=num_v_heads, HK=num_k_heads,
+        HK_DIM=head_k_dim, HV_DIM=head_v_dim,
+        BK=BK, BV=BV, NV=NV,
+        num_warps=2, num_stages=2,
+    )
+
+
 def torch_chunk_gated_delta_rule(
     query: torch.Tensor,
     key: torch.Tensor,

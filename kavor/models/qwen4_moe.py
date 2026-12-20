@@ -18,6 +18,7 @@ import math
 import mmap
 import os
 import re
+from copy import copy
 
 import torch
 import torch.distributed as dist
@@ -119,6 +120,13 @@ class Qwen4MoeTextConfig(KavorConfig):
             config.ple_layer_ids = []
         if getattr(config, "ple_embed_dim", None) is None:
             config.ple_embed_dim = config.hidden_size
+        if getattr(config, "mtp_depth", None) is None:
+            # 默认草稿步数(= 物理 MTP 层数);用户可用
+            # --speculative-config '{"method":"mtp","num_speculative_tokens":K}' 覆盖。
+            mtp = getattr(config, "mtp", None) or {}
+            depth = (mtp.get("num_hidden_layers")
+                     or getattr(config, "mtp_num_hidden_layers", None))
+            config.mtp_depth = int(depth) if depth else None
         return config
 
 
@@ -685,6 +693,8 @@ class Qwen4MoeTextPLELayer(nn.Module):
         # `_pinned_embed` 是 H2D 的暂存(必须 pinned,否则 copy_ 不是异步的)。
         self._graph_embed: torch.Tensor | None = None
         self._pinned_embed: torch.Tensor | None = None
+        # 验证步捕获缓冲槽位(由 Qwen4MoeForCausalLM 分配,用于接受前缀的状态修复)
+        self._capture_slot: int | None = None
 
     # ---------------- CUDA graph 的 host 前处理 ----------------
 
@@ -744,6 +754,49 @@ class Qwen4MoeTextPLELayer(nn.Module):
             dist.broadcast(embed[:bs], src=0)
         elif table.needs_tp_reduce:
             dist.all_reduce(embed[:bs])
+
+    def prepare_step_verify(self, input_ids_rows_host: list[int], bs: int,
+                            seq_width: int, linear_slot_ids: torch.Tensor) -> None:
+        """验证步的 graph 外前处理:一次算好 ``bs * seq_width`` 行的 PLE embedding。
+
+        每序列的 ``seq_width`` 个输入 token 依次推进 host 侧 token ring,和逐 token
+        decode 的 ``_decode_history`` 语义逐位一致。
+        """
+        embed = self._graph_embed
+        assert embed is not None, "prepare_step_verify 之前要先 bind_graph_embed"
+        rows_n = bs * seq_width
+        if rows_n == 0:
+            return
+        table = self.ple_embedding.ngram_embedding
+        tp = (dist.is_available() and dist.is_initialized()
+              and dist.get_world_size() > 1)
+        rank0_reads = tp and getattr(table, "disk_offload", False)
+        if rank0_reads and dist.get_rank() != 0:
+            dist.broadcast(embed[:rows_n], src=0)
+            return
+        slot_ids = linear_slot_ids[:bs, self.state_group]
+        prev = self.recurrent_pool[slot_ids].cpu().tolist()    # (bs, context_len)
+        eos = self.ple_embedding.eos_token_id
+        context_len = self.ple_embedding.context_len
+        histories = []
+        for seq in range(bs):
+            ring = list(prev[seq])
+            base = seq * seq_width
+            for t in range(seq_width):
+                token = int(input_ids_rows_host[base + t])
+                histories.append(self._decode_history(ring, token, eos))
+                ring = (ring + [token])[-context_len:]
+        history = torch.tensor(histories, dtype=torch.long, device="cpu")
+        emb = self.ple_embedding.embed_host(history)
+        if self._pinned_embed is None or self._pinned_embed.shape[0] < rows_n:
+            self._pinned_embed = torch.empty(
+                (rows_n, emb.shape[-1]), dtype=emb.dtype, device="cpu", pin_memory=True)
+        self._pinned_embed[:rows_n].copy_(emb)
+        embed[:rows_n].copy_(self._pinned_embed[:rows_n], non_blocking=True)
+        if rank0_reads:
+            dist.broadcast(embed[:rows_n], src=0)
+        elif table.needs_tp_reduce:
+            dist.all_reduce(embed[:rows_n])
 
     def _advance_recurrent_state(self, slot_ids: torch.Tensor | None,
                                  input_ids: torch.Tensor | None) -> None:
@@ -875,15 +928,48 @@ class Qwen4MoeTextPLELayer(nn.Module):
         self.conv_pool[slot_ids] = window[..., 1:]               # 整体前移一格
         return F.silu(acc).to(hidden_states.dtype)
 
+    def _short_conv_window(self, hidden_states: torch.Tensor,
+                           slot_ids: torch.Tensor, seq_width: int,
+                           defer: bool) -> torch.Tensor:
+        """多行窗口(每序列 ``seq_width`` 行)的 depthwise conv,状态按序列推进。
+
+        张量形状只依赖 batch 和 ``seq_width``,无逐序列循环/主机同步,可进 CUDA graph。
+        ``defer=True`` 时只读旧状态不写回(验证步由接受前缀的 repair 更新)。
+        """
+        B = slot_ids.numel()
+        T, C = hidden_states.shape
+        assert T == B * seq_width, (T, B, seq_width)
+        x = hidden_states.view(B, seq_width, C)
+        state = self.conv_pool[slot_ids]                          # (B, C, L)
+        weight = self.conv1d.weight                              # (C, 1, K)
+        kernel_size = weight.shape[-1]
+        out = torch.empty_like(x)
+        for t in range(seq_width):
+            window = torch.cat((state, x[:, t].unsqueeze(-1)), dim=-1)
+            acc = None
+            for tap in range(kernel_size):
+                term = (window[..., tap * self.conv_dilation].float()
+                        * weight[:, 0, tap].float())
+                acc = term if acc is None else acc + term
+            out[:, t] = F.silu(acc).to(hidden_states.dtype)
+            state = window[..., 1:]
+        if not defer:
+            self.conv_pool[slot_ids] = state
+        return out.view(T, C)
+
     # ---------------- 前向 ----------------
 
     def forward(self, hidden_states: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
+        context = get_context()
         slot_ids = self._state_slot_ids()
+        is_verify = context.verify_tokens and not context.is_prefill
+        group = int(getattr(context, "decode_group_size", 1) or 1)
         # decode 用 graph 外算好的 embedding(prefill 永远是 eager,走真实查表)
-        graph_embed = None if get_context().is_prefill else self._graph_embed
+        graph_embed = None if context.is_prefill else self._graph_embed
         if graph_embed is not None:
             embeddings = graph_embed[: hidden_states.shape[0]]
-            self._advance_recurrent_state(slot_ids, input_ids)
+            if not is_verify and not context.defer_linear_state:
+                self._advance_recurrent_state(slot_ids, input_ids)
         else:
             embeddings = self.ple_embedding(self.token_history(input_ids, slot_ids))
 
@@ -895,6 +981,12 @@ class Qwen4MoeTextPLELayer(nn.Module):
         gated_value = (torch.sigmoid(gate) * value.unsqueeze(-2)).flatten(-2)
 
         normed = self.norm_conv(gated_value)
+        if is_verify or (not context.is_prefill and group > 1):
+            store = getattr(context, "gdp_capture_store", None)
+            if is_verify and store is not None and self._capture_slot is not None:
+                store.capture_ple(self._capture_slot, normed, input_ids)
+            return gated_value + self._short_conv_window(
+                normed, slot_ids, group, defer=context.defer_linear_state)
         return gated_value + self.short_conv(normed, slot_ids)
 
 
@@ -1329,6 +1421,10 @@ class Qwen4MoeTextModel(nn.Module):
         self.has_ple = any(ple is not None for ple in
                            (layer.ple for layer in self.layers))
         self.linear_padding_slot: int | None = None
+        # MTP 投机解码需要把"最终 mixer 之前"的 multi-stream hidden 交给草稿头;
+        # 开启时 forward 返回 hc_count * hidden_size 维隐藏状态,compute_logits 再收拢。
+        self.return_multi_stream = (
+            getattr(config, "speculative_method", "none") == "mtp")
         # 上层 Qwen3_5Model.forward 只把 inputs_embeds 传下来,PLE 需要原始 token ids,
         # 这里留一个"待用 id"的槽(Qwen4MoeModel.forward 填,本层消费一次)。
         self.pending_input_ids: torch.LongTensor | None = None
@@ -1361,6 +1457,118 @@ class Qwen4MoeTextModel(nn.Module):
                 ple_input_ids=input_ids,
             )
 
+        if self.return_multi_stream:
+            return hidden_states
+        return self.hyper_connection_mixer(hidden_states)
+
+
+class Qwen4CaptureStore:
+    """验证步的中间结果缓冲:接受前缀的 GDN / PLE / QSA 状态修复用。
+
+    GDN 保存 pre-conv 投影 + 门控投影,PLE 保存 conv 输入(normed)与 token id,
+    QSA indexer 保存 raw keys 与每行绝对位置。缓冲区按 (模块槽位, max_rows) 排布,
+    verify 图里的写入是固定切片,repair 按接受长度挑行回放。
+    """
+
+    def __init__(self, num_gdn: int, gdn_conv_dim: int, gdn_v_heads: int,
+                 num_qsa: int, qsa_kv_heads: int, qsa_head_dim: int,
+                 num_ple: int, ple_dim: int, max_rows: int, device):
+        bf16 = torch.bfloat16
+        self.max_rows = int(max_rows)
+        self.device = device
+        self.gdn_mixed = torch.empty(
+            (num_gdn, self.max_rows, gdn_conv_dim), dtype=bf16, device=device)
+        self.gdn_a = torch.empty(
+            (num_gdn, self.max_rows, gdn_v_heads), dtype=bf16, device=device)
+        self.gdn_beta = torch.empty(
+            (num_gdn, self.max_rows, gdn_v_heads), dtype=bf16, device=device)
+        self.qsa_keys = torch.empty(
+            (num_qsa, self.max_rows, qsa_kv_heads, qsa_head_dim),
+            dtype=bf16, device=device)
+        self.ple_normed = torch.empty(
+            (num_ple, self.max_rows, ple_dim), dtype=bf16, device=device)
+        self.positions = torch.empty(
+            self.max_rows, dtype=torch.int64, device=device)
+        self.ple_input_ids = torch.empty(
+            self.max_rows, dtype=torch.int64, device=device)
+
+    def capture_gdn(self, slot: int, mixed: torch.Tensor, a: torch.Tensor,
+                    beta: torch.Tensor) -> None:
+        T = mixed.shape[0]
+        assert T <= self.max_rows, (T, self.max_rows)
+        self.gdn_mixed[slot, :T].copy_(mixed)
+        self.gdn_a[slot, :T].copy_(a)
+        self.gdn_beta[slot, :T].copy_(beta)
+
+    def capture_qsa(self, slot: int, raw_keys: torch.Tensor,
+                    positions: torch.Tensor) -> None:
+        T = raw_keys.shape[0]
+        assert T <= self.max_rows, (T, self.max_rows)
+        self.qsa_keys[slot, :T].copy_(raw_keys)
+        if slot == 0:
+            self.positions[:T].copy_(positions)
+
+    def capture_ple(self, slot: int, normed: torch.Tensor,
+                    input_ids: torch.Tensor) -> None:
+        T = normed.shape[0]
+        assert T <= self.max_rows, (T, self.max_rows)
+        self.ple_normed[slot, :T].copy_(normed)
+        if slot == 0:
+            self.ple_input_ids[:T].copy_(input_ids)
+
+
+class Qwen4MoeMTP(nn.Module):
+    """Qwen4 的 MTP 草稿头。
+
+    输入 = target(或上一步草稿)的 **最终 mixer 之前**的 multi-stream hidden
+    (``hc_count * hidden_size`` 维)+ 右移一位的 token embedding:
+    ``hidden = fc_hidden(norm_h(hidden_multi))`` 逐条流投影,
+    ``emb = fc_embedding(norm_e(embed(next_token)))`` 作为单位权重残差加到每条流,
+    过一层 full-attention decoder layer(与主干同构),输出仍是 multi-stream hidden;
+    采样 logits 时再用 ``hyper_connection_mixer`` 收拢回 ``hidden_size``。
+    """
+
+    def __init__(self, config, quant_config=None):
+        super().__init__()
+        self.config = config
+        self.hidden_size = config.hidden_size
+        self.hc_count = config.hc_count
+        eps = config.rms_norm_eps
+        self.pre_fc_norm_embedding = Qwen4MoeTextRMSNorm(
+            self.hidden_size, eps=eps)
+        self.pre_fc_norm_hidden = Qwen4MoeTextRMSNorm(
+            self.hidden_size * self.hc_count, eps=eps)
+        self.fc_embedding = ReplicatedLinear(
+            self.hidden_size, self.hidden_size, bias=False,
+            quant_config=quant_config, prefix="mtp.fc_embedding")
+        self.fc_hidden = ReplicatedLinear(
+            self.hidden_size, self.hidden_size, bias=False,
+            quant_config=quant_config, prefix="mtp.fc_hidden")
+        self.layers = nn.ModuleList([
+            Qwen4MoeTextDecoderLayer(
+                config, layer_idx, quant_config, f"mtp.layers.{layer_idx}")
+            for layer_idx in range(config.num_hidden_layers)])
+        self.hyper_connection_mixer = Qwen4MoeTextGatedResidual(
+            config, use_combine=False, quant_config=quant_config,
+            prefix="mtp.hyper_connection_mixer")
+
+    def forward(self, inputs_embeds: torch.Tensor,
+                hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None,
+                layer_idx: int = 0) -> torch.Tensor:
+        T = hidden_states.shape[0]
+        emb = self.pre_fc_norm_embedding(inputs_embeds)
+        hid = self.pre_fc_norm_hidden(hidden_states)
+        emb_proj = self.fc_embedding(emb)                         # [T, H]
+        hid_proj = self.fc_hidden(
+            hid.reshape(T, self.hc_count, self.hidden_size)).reshape(
+                T, self.hc_count * self.hidden_size)
+        # embedding 分支以单位权重加到每条 hyper-connection 流上
+        hidden = hid_proj + emb_proj.unsqueeze(1).expand(
+            -1, self.hc_count, self.hidden_size).reshape(T, -1)
+        layer = self.layers[layer_idx % len(self.layers)]
+        return layer(hidden, position_ids=position_ids, ple_input_ids=None)
+
+    def collapse(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.hyper_connection_mixer(hidden_states)
 
 
@@ -1406,14 +1614,74 @@ class Qwen4MoeForCausalLM(Qwen3_5MoeForCausalLM):
     def __init__(self, config):
         nn.Module.__init__(self)
         self.language_model_only = bool(getattr(config, "language_model_only", False))
-        self.model = Qwen4MoeModel(config, getattr(config, "quant_config", None))
+        self.config = config
+        text_config = config.text_config
+        self._text_hidden_size = int(text_config.hidden_size)
+        self._hc_count = int(text_config.hc_count)
+        self._multi_hidden_size = self._text_hidden_size * self._hc_count
+        self.return_multi_stream = (
+            getattr(text_config, "speculative_method", "none") == "mtp")
+        quant_config = getattr(config, "quant_config", None)
+        self.model = Qwen4MoeModel(config, quant_config)
         self.lm_head = ParallelLMHead(
-            config.text_config.vocab_size, config.text_config.hidden_size)
-        if config.text_config.tie_word_embeddings:
+            text_config.vocab_size, self._text_hidden_size)
+        if text_config.tie_word_embeddings:
             self.lm_head.weight.data = self.model.language_model.embed_tokens.weight.data
         self._ple_layers = [
             module for module in self.model.modules()
             if isinstance(module, Qwen4MoeTextPLELayer)]
+        self.mtp = None
+        self.mtp_depth = 0
+        self.supports_mtp = True
+        self.spec_hidden_size = self._text_hidden_size
+        self.capture_repair_graphs = True
+        self._gdn_layers: list[nn.Module] = []
+        self._qsa_states: list[nn.Module] = []
+        if self.return_multi_stream:
+            self._build_mtp(config)
+            if self.mtp is not None:
+                # 启用 MTP 时不再忽略 checkpoint 的 mtp.* 权重
+                self.ignore_weight_prefixes = ()
+                self.spec_hidden_size = self._multi_hidden_size
+                self._collect_spec_capture_modules()
+
+    def _build_mtp(self, config):
+        text_config = config.text_config
+        quant_config = getattr(config, "quant_config", None)
+        mtp_meta = getattr(text_config, "mtp", None) or {}
+        layer_types = mtp_meta.get("layer_types") or ["full_attention"]
+        layer_types = [normalize_layer_type(t) for t in layer_types]
+        num_layers = int(
+            mtp_meta.get("num_hidden_layers")
+            or getattr(text_config, "mtp_num_hidden_layers", 1) or 1)
+        if len(layer_types) < num_layers:
+            layer_types = (layer_types * num_layers)[:num_layers]
+        layer_types = layer_types[:num_layers]
+        mtp_config = copy(text_config)
+        mtp_config.layer_types = layer_types
+        mtp_config.num_hidden_layers = len(layer_types)
+        mtp_config.ple_layer_ids = []
+        mtp_config.speculative_method = "none"
+        mtp_config.expert_offload = False
+        self.mtp = Qwen4MoeMTP(mtp_config, quant_config)
+        depth = getattr(text_config, "mtp_depth", None)
+        self.mtp_depth = int(depth) if depth else int(len(layer_types))
+
+    def _collect_spec_capture_modules(self):
+        from kavor.kernels.attention.qsa import QSAIndexerState
+        self._gdn_layers = [
+            layer.linear_attn for layer in self.model.language_model.layers
+            if hasattr(layer, "linear_attn")]
+        for i, layer in enumerate(self._gdn_layers):
+            layer._capture_slot = i
+        for i, layer in enumerate(self._ple_layers):
+            layer._capture_slot = i
+        self._qsa_states = [
+            m for m in self.model.modules() if isinstance(m, QSAIndexerState)]
+        for i, state in enumerate(self._qsa_states):
+            state._capture_slot = i
+        self._mtp_qsa_states = [
+            m for m in self.mtp.modules() if isinstance(m, QSAIndexerState)]
 
     # ---------------- decode 的 graph 前处理 ----------------
 
@@ -1429,10 +1697,170 @@ class Qwen4MoeForCausalLM(Qwen3_5MoeForCausalLM):
         for layer in self._ple_layers:
             layer.prepare_step(input_ids_host, bs)
 
+    def prepare_ple_verify(self, input_ids_rows_host: list[int], bs: int,
+                           seq_width: int, linear_slot_ids: torch.Tensor) -> None:
+        """验证步的 graph 外前处理:按 ``bs * seq_width`` 行 token 查 PLE 码表。"""
+        for layer in self._ple_layers:
+            layer.prepare_step_verify(
+                input_ids_rows_host, bs, seq_width, linear_slot_ids)
+
     def finalize_weight_loading(self) -> None:
         """权重加载完后绑定 PLE 码表的 disk offload 分片(常驻模式为空操作)。"""
         for layer in self._ple_layers:
             layer.ple_embedding.ngram_embedding.bind_disk_shards()
+
+    # ---------------- 多流隐藏状态 / logits ----------------
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if hidden_states.shape[-1] == self._multi_hidden_size:
+            hidden_states = self.model.language_model.hyper_connection_mixer(
+                hidden_states)
+        return self.lm_head(hidden_states)
+
+    # ---------------- MTP hooks ----------------
+
+    def _mtp_position_ids(self, num_tokens: int, device) -> torch.Tensor:
+        context = get_context()
+        if context.is_prefill:
+            if context.prefill_token_pos is not None:
+                return context.prefill_token_pos.to(device=device, dtype=torch.int64)
+            cu_q = context.cu_seqlens_q
+            cu_k = context.cu_seqlens_k
+            lengths = (cu_q[1:] - cu_q[:-1]).to(torch.int64)
+            starts = (cu_k[1:] - cu_k[:-1]).to(torch.int64) - lengths
+            row_starts = cu_q[:-1].to(torch.int64)
+            return (torch.repeat_interleave(starts, lengths)
+                    + torch.arange(num_tokens, device=device)
+                    - torch.repeat_interleave(row_starts, lengths))
+        if context.context_lens is not None:
+            return (context.context_lens - 1).to(torch.int64)
+        return torch.arange(num_tokens, device=device, dtype=torch.int64)
+
+    def mtp_forward(self, hidden_states: torch.Tensor,
+                    input_ids: torch.Tensor,
+                    layer_idx: int = 0) -> torch.Tensor:
+        """一轮 MTP 草稿:multi-stream hidden + 右移 token → multi-stream hidden。"""
+        position_ids = self._mtp_position_ids(
+            hidden_states.shape[0], hidden_states.device)
+        inputs_embeds = self.model.language_model.embed_tokens(input_ids)
+        return self.mtp(inputs_embeds, hidden_states, position_ids, layer_idx)
+
+    def mtp_compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """草稿头 logits:先用 MTP 自己的最终 mixer 收拢 multi-stream,再走共享 LM head。"""
+        return self.lm_head(self.mtp.collapse(hidden_states))
+
+    def mtp_snapshot_state(self, linear_slot_ids):
+        """草稿递归开始时快照 MTP indexer 的 raw ring(只含当前 batch 槽位)。
+
+        递归草稿步会以推测位置写环;若草稿被拒绝,这些位置取模后可能覆盖接受上下文
+        的旧环槽位。propose 结束前用 :meth:`mtp_restore_state` 恢复,让下一次
+        refresh 从"只含接受前缀"的状态继续。
+        """
+        if linear_slot_ids is None or not getattr(self, "_mtp_qsa_states", None):
+            return None
+        backups = []
+        for state in self._mtp_qsa_states:
+            slots = linear_slot_ids[:, state.state_group]
+            backups.append((state, slots.clone(), state.raw_ring[slots].clone()))
+        return backups
+
+    def mtp_restore_state(self, backups) -> None:
+        if not backups:
+            return
+        for state, slots, ring in backups:
+            state.raw_ring[slots] = ring
+
+    # ---------------- verify 捕获 / 状态修复 ----------------
+
+    def setup_spec_capture(self, max_bs: int, max_spec_tokens: int):
+        if self.mtp is None:
+            return None
+        max_rows = max(1, int(max_bs)) * (int(max_spec_tokens) + 1)
+        gdn = self._gdn_layers[0] if self._gdn_layers else None
+        state0 = self._qsa_states[0] if self._qsa_states else None
+        ple0 = self._ple_layers[0] if self._ple_layers else None
+        return Qwen4CaptureStore(
+            len(self._gdn_layers),
+            gdn.conv_dim if gdn is not None else 0,
+            gdn.num_v_heads if gdn is not None else 0,
+            len(self._qsa_states),
+            state0.index_kv_heads if state0 is not None else 0,
+            state0.index_head_dim if state0 is not None else 0,
+            len(self._ple_layers),
+            ple0.hidden_size * ple0.hc_count if ple0 is not None else 0,
+            max_rows, torch.device("cuda"))
+
+    def repair_linear_state_verify(self, capture_store, accept_counts,
+                                   linear_slot_ids, sequence_width: int) -> None:
+        """用接受前缀回放 GDN / PLE / QSA indexer 的状态池。
+
+        全程只用固定形状张量与 GPU 上的 ``accept_counts``(不读回 host),因此既能
+        eager 调用,也能整体捕获进修复 CUDA graph。padding 序列的 count 为 0,
+        对应分支全部跳过。
+        """
+        if capture_store is None:
+            return
+        W = int(sequence_width)
+        bs = int(accept_counts.shape[0])
+        if bs == 0 or linear_slot_ids is None:
+            return
+        R = bs * W
+        counts_t = accept_counts.contiguous()
+
+        # ---- GDN: recurrent + conv 状态回放(先读旧 conv 状态,再写回 conv 池)----
+        if self._gdn_layers:
+            from kavor.kernels.attention.gated_delta_rule import gdn_state_repair
+            from kavor.kernels.attention.causal_conv1d import conv_state_repair
+            for li, layer in enumerate(self._gdn_layers):
+                slots = linear_slot_ids[:, layer.state_group].contiguous()
+                mixed = capture_store.gdn_mixed[li, :R]
+                gdn_state_repair(
+                    mixed,
+                    capture_store.gdn_a[li, :R],
+                    capture_store.gdn_beta[li, :R],
+                    layer.conv1d.weight.view(
+                        layer.conv_dim, layer.conv_kernel_size),
+                    layer.A_log, layer.dt_bias,
+                    layer.conv_pool, layer.recurrent_pool, slots, counts_t,
+                    key_dim=layer.key_dim,
+                    num_k_heads=layer.num_k_heads,
+                    num_v_heads=layer.num_v_heads,
+                    head_k_dim=layer.head_k_dim,
+                    head_v_dim=layer.head_v_dim,
+                    conv_kernel_size=layer.conv_kernel_size,
+                    sequence_width=W)
+                conv_state_repair(
+                    mixed, layer.conv_pool, slots, counts_t,
+                    kernel_size=layer.conv_kernel_size, sequence_width=W)
+
+        # ---- PLE: conv 状态 + token ring ----
+        for slot_i, layer in enumerate(self._ple_layers):
+            slots = linear_slot_ids[:, layer.state_group].contiguous()
+            state = layer.conv_pool[slots]
+            normed = capture_store.ple_normed[slot_i, :R].view(bs, W, -1)
+            for t in range(W):
+                active = counts_t > t
+                window = torch.cat(
+                    (state[:, :, 1:], normed[:, t].unsqueeze(-1)), dim=-1)
+                state = torch.where(active[:, None, None], window, state)
+            layer.conv_pool[slots] = state
+            ring = layer.recurrent_pool[slots]
+            tokens = capture_store.ple_input_ids[:R].view(bs, W)
+            for t in range(W):
+                active = counts_t > t
+                new_ring = torch.cat(
+                    (ring[:, 1:], tokens[:, t:t + 1].to(ring.dtype)), dim=1)
+                ring = torch.where(active[:, None], new_ring, ring)
+            layer.recurrent_pool[slots] = ring
+
+        # ---- QSA indexer: raw key 环 ----
+        if self._qsa_states:
+            positions = capture_store.positions[:R]
+            for slot_i, state in enumerate(self._qsa_states):
+                slots = linear_slot_ids[:, state.state_group].contiguous()
+                state.repair_raw_ring(
+                    capture_store.qsa_keys[slot_i, :R], positions, slots,
+                    counts_t, W)
 
     def resolve_stacked_weight(self, weight_name: str, loaded_weight: torch.Tensor):
         match = self._EXPERT_KEY.match(weight_name)

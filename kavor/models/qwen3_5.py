@@ -269,7 +269,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return ids[:, self.state_group]
 
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
-        if get_context().is_prefill:
+        context = get_context()
+        if context.is_prefill or context.verify_tokens:
             return self.prefill(hidden_states)
         return self.decode(hidden_states)
 
@@ -345,6 +346,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         z = self.in_proj_z(hidden_states)                          # [T, value_dim]
         beta = self.in_proj_b(hidden_states).sigmoid()             # [T, HV]
         a = self.in_proj_a(hidden_states)                          # raw gate (fused in FLA)
+        store = getattr(context, "gdp_capture_store", None)
+        capture_slot = getattr(self, "_capture_slot", None)
+        if (context.verify_tokens and store is not None
+                and capture_slot is not None):
+            # 验证步延迟写状态:保留恢复接受前缀所需的原始投影。
+            store.capture_gdn(capture_slot, mixed_qkv, a, beta)
 
         # 2) conv:前缀序列的状态从池里取,fresh 序列补零;一个 kernel 卷完整个 batch。
         #    `has_prefix` 由调度侧在主机上算好:避免 per-layer `.any()` / `.max()`
@@ -381,9 +388,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             v_flat = value.contiguous().view(total_tokens, self.value_dim)
 
         # 3) 新 conv 状态直接写回状态池(单 Triton kernel,无 eager gather/scatter)
-        if slots_t is not None:
+        if slots_t is not None and not context.defer_linear_state:
+            # Triton 内核按 slots_ptr + i 线性寻址,列切片需先转连续
             varlen_conv_state_update(
-                mixed_qkv, cu_q_t, conv_states, slots_t, self.conv_pool)
+                mixed_qkv, cu_q_t, conv_states, slots_t.contiguous(),
+                self.conv_pool)
 
         # 4) varlen chunk:初始状态只给有前缀的行,其余从零开始(同旧逻辑)
         initial_state = None
@@ -417,7 +426,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         # 5) 状态落池(tensor 索引,无 host 同步)。这块页之后由 BlockManager 决定去向:
         #    跨过 chunk 边界就冻结成前缀快照,序列换新块接着算(见 CachePool.copy_linear_states)
-        if slots_t is not None:
+        if slots_t is not None and not context.defer_linear_state:
             self.recurrent_pool[slots_t] = last_state
 
         return self._finalize(

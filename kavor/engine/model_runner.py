@@ -143,12 +143,18 @@ class ModelRunner:
         # Models with a CPU-resident lookup table (Qwen4 PLE) do their decode lookup
         # outside the graph: the model exposes prepare_ple_step(input_ids_host, bs).
         self.prepare_ple_step = getattr(self.model, "prepare_ple_step", None)
+        self.prepare_ple_verify = getattr(self.model, "prepare_ple_verify", None)
         if self.prepare_ple_step is not None:
             if self.config.disable_kv_cache:
                 # No page pool means no linear state slots to address.
                 self.prepare_ple_step = None
+                self.prepare_ple_verify = None
             else:
-                self.model.setup_graph_ple(max(1, self.config.max_num_seqs))
+                ple_rows = max(1, self.config.max_num_seqs)
+                if self.spec is not None:
+                    # verify 步一次要算 bs * (K+1) 行的 PLE embedding
+                    ple_rows *= (self.spec.max_spec_tokens + 1)
+                self.model.setup_graph_ple(ple_rows)
         self.allocate_kv_cache()
         self.mm_assembler = MMInputAssembler(
             self.model, config, self.mm_cache, self.rank, self.world_size, self.enable_log)
@@ -663,7 +669,7 @@ class ModelRunner:
         max_bs = self.plan_bs
         rows_max = max_bs * W
         text_config = self.config.text_config
-        H = text_config.hidden_size
+        H = getattr(self.model, "spec_hidden_size", text_config.hidden_size)
         G = self.cache.num_state_groups if self.cache is not None else 0
         dev = torch.device("cuda", self.rank)
         dtype = text_config.dtype
@@ -684,10 +690,18 @@ class ModelRunner:
             self.spec_verify_linear_slots = (
                 self.spec_padding_slot_row.unsqueeze(0)
                 .expand(max_bs, -1).clone())
+            self.spec_refresh_linear_slots = (
+                self.spec_padding_slot_row.unsqueeze(0)
+                .expand(max_bs, -1).clone())
+            self.spec_decode_linear_slots = (
+                self.spec_padding_slot_row.unsqueeze(0)
+                .expand(max_bs, -1).clone())
         else:
             self.spec_padding_slot_row = None
             self.spec_verify_linear_slots = torch.zeros(
                 max_bs, G, dtype=torch.int64, device=dev)
+            self.spec_refresh_linear_slots = None
+            self.spec_decode_linear_slots = None
 
         # MTP context-refresh buffers (bs * W rows) and recursive decode buffers.
         self.spec_refresh_hidden_in = torch.zeros(rows_max, H, dtype=dtype, device=dev)
@@ -715,6 +729,7 @@ class ModelRunner:
         self.spec_verify_graphs = {}
         self.spec_mtp_refresh_graphs = {}
         self.spec_mtp_decode_graphs = {}
+        self.spec_verify_gdn_chunks = {}
         self.spec_graph_widths_by_bs = {bs: [] for bs in self.graph_batch_sizes()}
         self.spec_graph_bs = self.graph_batch_sizes()
         self.spec_graph_pool = None
@@ -727,6 +742,12 @@ class ModelRunner:
             rows = bs * W
             cu_q_host = tuple(i * W for i in range(bs + 1))
             cu_k_host = tuple(i * (W + 1) for i in range(bs + 1))
+            chunk = self.spec_verify_gdn_chunks.get(bs)
+            if chunk is None:
+                pairs = [(i, c) for i in range(bs)
+                         for c in range((W + 63) // 64)]
+                chunk = torch.tensor(pairs, dtype=torch.int64, device=dev)
+                self.spec_verify_gdn_chunks[bs] = chunk
             set_context(
                 False, self.spec_verify_cu_q[:bs + 1], self.spec_verify_cu_k[:bs + 1],
                 W, W, self.spec_verify_slots[:rows],
@@ -736,7 +757,7 @@ class ModelRunner:
                 cu_seqlens_q_host=cu_q_host,
                 cu_seqlens_k_host=cu_k_host,
                 has_prefix=True,
-                gdn_chunk_indices=None,
+                gdn_chunk_indices=chunk,
                 prefill_token_pos=None, prefill_token_req=None,
                 prefill_token_pos_host=None, prefill_token_req_host=None,
                 defer_linear_state=True, gdp_input_capture=None,
@@ -752,7 +773,8 @@ class ModelRunner:
                 slot_mapping=self.spec_refresh_slots[:rows],
                 context_lens=self.spec_refresh_context_lens[:rows],
                 block_tables=self.spec_refresh_bt[width][:rows],
-                linear_slot_ids=None,
+                linear_slot_ids=(None if self.spec_refresh_linear_slots is None
+                                 else self.spec_refresh_linear_slots[:bs]),
                 decode_group_size=W)
 
         def decode_context(bs, width):
@@ -761,7 +783,8 @@ class ModelRunner:
                 slot_mapping=self.spec_decode_slots[:bs],
                 context_lens=self.spec_decode_context_lens[:bs],
                 block_tables=self.spec_decode_bt[width][:bs],
-                linear_slot_ids=None)
+                linear_slot_ids=(None if self.spec_decode_linear_slots is None
+                                 else self.spec_decode_linear_slots[:bs]))
 
         for bs, width in pbar:
             rows = bs * W
@@ -830,7 +853,8 @@ class ModelRunner:
         # Repair graphs (independent of block-table width): state kernels read
         # the captured projection buffers and per-batch acceptance metadata.
         self.spec_repair_graphs = {}
-        if self.spec.capture_store is not None:
+        if (self.spec.capture_store is not None
+                and getattr(self.model, "capture_repair_graphs", True)):
             self.spec_repair_counts = torch.zeros(max_bs, dtype=torch.int32, device=dev)
             if self.spec_padding_slot_row is not None:
                 self.spec_repair_slots = (
@@ -1348,9 +1372,11 @@ class ModelRunner:
         slots_t = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).to(
             dev, non_blocking=True)
         block_tables = self.prepare_block_tables(seqs)
+        linear_slots = (None if self.cache is None
+                        else self.cache.prepare_linear_slot_ids(seqs))
         set_context(
             True, cu_q_t, cu_k_t, max_q, max_k, slots_t, None,
-            block_tables, None,
+            block_tables, linear_slots,
             cu_seqlens_q_host=tuple(cu_q),
             cu_seqlens_k_host=tuple(cu_k),
             has_prefix=any(int(s) > 0 for s in start_positions),
@@ -1398,6 +1424,8 @@ class ModelRunner:
         last_t = torch.tensor(
             last_indices, dtype=torch.int64, pin_memory=True).to(
             dev, non_blocking=True)
+        linear_slots = (None if self.cache is None
+                        else self.cache.prepare_linear_slot_ids(seqs))
 
         needed_blocks = max(len(seq.block_table) for seq in seqs)
         info = self._select_spec_graph(
@@ -1435,6 +1463,12 @@ class ModelRunner:
             bt.copy_(torch.tensor(
                 bt_cpu, dtype=torch.int32, pin_memory=True).to(
                 dev, non_blocking=True))
+            if self.spec_refresh_linear_slots is not None and linear_slots is not None:
+                buf = self.spec_refresh_linear_slots[:bs_key]
+                if self.spec_padding_slot_row is not None:
+                    buf.copy_(self.spec_padding_slot_row.unsqueeze(0).expand(
+                        bs_key, -1))
+                buf[:bs].copy_(linear_slots)
             graph.replay()
             return self.spec_refresh_hidden_out[:rows].index_select(0, last_t)
 
@@ -1459,7 +1493,7 @@ class ModelRunner:
             bt_cpu, dtype=torch.int32, pin_memory=True).to(
             dev, non_blocking=True)
         set_context(False, slot_mapping=slots, context_lens=lens,
-                    block_tables=block_tables, linear_slot_ids=None,
+                    block_tables=block_tables, linear_slot_ids=linear_slots,
                     decode_group_size=W)
         try:
             out = self.spec.adapter.mtp_forward(hidden, input_ids, layer_idx)
@@ -1477,6 +1511,8 @@ class ModelRunner:
             slots.extend(self._slots_for_positions(
                 seq, [int(pos)], self.block_size))
         dev = hidden.device
+        linear_slots = (None if self.cache is None
+                        else self.cache.prepare_linear_slot_ids(seqs))
         needed_blocks = max(len(seq.block_table) for seq in seqs)
         info = self._select_spec_graph(
             self.spec_mtp_decode_graphs, bs, needed_blocks)
@@ -1507,6 +1543,12 @@ class ModelRunner:
             bt.copy_(torch.tensor(
                 bt_cpu, dtype=torch.int32, pin_memory=True).to(
                 dev, non_blocking=True))
+            if self.spec_decode_linear_slots is not None and linear_slots is not None:
+                buf = self.spec_decode_linear_slots[:bs_key]
+                if self.spec_padding_slot_row is not None:
+                    buf.copy_(self.spec_padding_slot_row.unsqueeze(0).expand(
+                        bs_key, -1))
+                buf[:bs].copy_(linear_slots)
             graph.replay()
             return self.spec_decode_hidden_out[:bs]
         slots_t = torch.tensor(slots, dtype=torch.int32, pin_memory=True).to(
@@ -1515,7 +1557,7 @@ class ModelRunner:
             dev, non_blocking=True)
         block_tables = self.prepare_block_tables(seqs)
         set_context(False, slot_mapping=slots_t, context_lens=lens_t,
-                    block_tables=block_tables, linear_slot_ids=None)
+                    block_tables=block_tables, linear_slot_ids=linear_slots)
         try:
             return self.spec.adapter.mtp_forward(
                 hidden.contiguous(),
@@ -1661,6 +1703,8 @@ class ModelRunner:
             self.spec_verify_cu_k[:bs_key + 1].copy_(torch.tensor(
                 cu_k_full, dtype=torch.int32, pin_memory=True).to(
                 dev, non_blocking=True))
+            if self.prepare_ple_verify is not None and linear_slots is not None:
+                self.prepare_ple_verify(input_ids, bs, W, linear_slots)
             graph.replay()
             return self.spec_verify_hidden[:rows]
 
@@ -1682,13 +1726,18 @@ class ModelRunner:
         cu_k_t = torch.tensor(
             cu_k, dtype=torch.int32, pin_memory=True).to(
             dev, non_blocking=True)
+        chunk_pairs = [(i, c) for i in range(bs)
+                       for c in range((W + 63) // 64)]
+        gdn_chunk_t = torch.tensor(
+            chunk_pairs, dtype=torch.int64, pin_memory=True).to(
+            dev, non_blocking=True)
         set_context(
             False, cu_q_t, cu_k_t, W, W, slots_t, context_lens_t,
             block_tables_expanded, linear_slots,
             cu_seqlens_q_host=tuple(cu_q),
             cu_seqlens_k_host=tuple(cu_k),
             has_prefix=True,
-            gdn_chunk_indices=None,
+            gdn_chunk_indices=gdn_chunk_t,
             prefill_token_pos=None,
             prefill_token_req=None,
             prefill_token_pos_host=None,
@@ -1700,6 +1749,8 @@ class ModelRunner:
             logits_all=True,
             decode_group_size=W)
         try:
+            if self.prepare_ple_verify is not None and linear_slots is not None:
+                self.prepare_ple_verify(input_ids, bs, W, linear_slots)
             return self.model(input_ids_t, positions_t)
         finally:
             reset_context()

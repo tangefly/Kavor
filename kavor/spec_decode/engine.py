@@ -57,6 +57,10 @@ class SpeculativeEngine:
         """Allocate persistent verify-projection buffers before cache planning."""
         if not self.enabled:
             return
+        setup = getattr(self.model, "setup_spec_capture", None)
+        if setup is not None:
+            self.capture_store = setup(max_bs, self.max_spec_tokens)
+            return
         mods = list(getattr(self.model, "_gdp_attn_modules", None) or [])
         if not mods:
             return
@@ -183,6 +187,15 @@ class SpeculativeEngine:
             return drafts, draft_logits
 
         active_seqs = [seq for _, seq, _ in active]
+        # 模型自带状态化草稿头(如 Qwen4 的 QSA indexer ring)在递归草稿中会被
+        # 推测位置改写;快照接受前缀状态,propose 结束前恢复。
+        snap_fn = getattr(self.model, "mtp_snapshot_state", None)
+        restore_fn = getattr(self.model, "mtp_restore_state", None)
+        state_backup = None
+        if snap_fn is not None:
+            cache = getattr(self.runner, "cache", None)
+            slots = None if cache is None else cache.prepare_linear_slot_ids(active_seqs)
+            state_backup = snap_fn(slots)
         # Sampling parameters are constant across all recursive draft steps of
         # this proposal (and usually across steps); reuse cached GPU tensors.
         active_tensors = self._prepare_sample_cached(active_seqs)
@@ -220,46 +233,50 @@ class SpeculativeEngine:
 
         max_k = max(k for _, _, k in active)
         # Recursive draft steps j=1..K-1.
-        for j in range(1, max_k):
-            step_active = [
-                (seq, k) for _, seq, k in active if k > j
-            ]
-            if not step_active:
-                break
-            s_seqs = [seq for seq, _ in step_active]
-            # Feedback hidden is the previous MTP output for this seq.
-            prev_hidden = []
-            prev_tokens = []
-            positions = []
-            for seq, _ in step_active:
-                sid = seq.seq_id
-                prev_hidden.append(feedback[sid])
-                prev_tokens.append(token_rows[sid][-1])
-                positions.append(slot_pos[sid] + 1)
-            h_cat = torch.stack(prev_hidden, dim=0).contiguous()
-            tok_cat = torch.cat(prev_tokens, dim=0).to(torch.int64).contiguous()
-            out_h = self.runner._spec_mtp_decode_step(
-                s_seqs, h_cat, tok_cat, positions,
-                [p + 1 for p in positions],
-                layer_idx=min(j, len(self.model.mtp.layers) - 1))
-            logits_j = self.adapter.mtp_logits(out_h)
-            if draft_scale != 1.0:
-                logits_j = logits_j / draft_scale
-            tokens_j = self._sample_draft_rows(
-                logits_j, s_seqs,
-                active_tensors if len(s_seqs) == len(active_seqs) else None)
-            for row, (seq, k) in enumerate(step_active):
-                sid = seq.seq_id
-                slot_pos[sid] = positions[row]
-                feedback[sid] = out_h[row].clone()
-                token_rows[sid].append(tokens_j[row:row + 1].clone())
-                if seq.temperature > 0:
-                    buf = draft_logits.get(sid)
-                    if buf is None:
-                        buf = torch.empty((k, v_local), dtype=logits_j.dtype,
-                                          device=logits_j.device)
-                        draft_logits[sid] = buf
-                    buf[j].copy_(logits_j[row])
+        try:
+            for j in range(1, max_k):
+                step_active = [
+                    (seq, k) for _, seq, k in active if k > j
+                ]
+                if not step_active:
+                    break
+                s_seqs = [seq for seq, _ in step_active]
+                # Feedback hidden is the previous MTP output for this seq.
+                prev_hidden = []
+                prev_tokens = []
+                positions = []
+                for seq, _ in step_active:
+                    sid = seq.seq_id
+                    prev_hidden.append(feedback[sid])
+                    prev_tokens.append(token_rows[sid][-1])
+                    positions.append(slot_pos[sid] + 1)
+                h_cat = torch.stack(prev_hidden, dim=0).contiguous()
+                tok_cat = torch.cat(prev_tokens, dim=0).to(torch.int64).contiguous()
+                out_h = self.runner._spec_mtp_decode_step(
+                    s_seqs, h_cat, tok_cat, positions,
+                    [p + 1 for p in positions],
+                    layer_idx=min(j, len(self.model.mtp.layers) - 1))
+                logits_j = self.adapter.mtp_logits(out_h)
+                if draft_scale != 1.0:
+                    logits_j = logits_j / draft_scale
+                tokens_j = self._sample_draft_rows(
+                    logits_j, s_seqs,
+                    active_tensors if len(s_seqs) == len(active_seqs) else None)
+                for row, (seq, k) in enumerate(step_active):
+                    sid = seq.seq_id
+                    slot_pos[sid] = positions[row]
+                    feedback[sid] = out_h[row].clone()
+                    token_rows[sid].append(tokens_j[row:row + 1].clone())
+                    if seq.temperature > 0:
+                        buf = draft_logits.get(sid)
+                        if buf is None:
+                            buf = torch.empty((k, v_local), dtype=logits_j.dtype,
+                                              device=logits_j.device)
+                            draft_logits[sid] = buf
+                        buf[j].copy_(logits_j[row])
+        finally:
+            if state_backup is not None and restore_fn is not None:
+                restore_fn(state_backup)
 
         # One D2H sync for all drafted tokens across all seqs.
         flat_tokens = []

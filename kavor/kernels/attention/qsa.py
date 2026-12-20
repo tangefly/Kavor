@@ -254,6 +254,147 @@ def _qsa_prefill_store_kernel(
 
 
 @triton.jit
+def _qsa_group_store_kernel(
+    raw_ptr, stride_rt,
+    pos_ptr, slot_ptr,
+    ring_ptr, stride_ring_slot,
+    cache_ptr, stride_cache_row,
+    block_table_ptr, stride_bt,
+    weight_ptr, inv_freq_ptr,
+    rows_per_block, dummy_row, eps,
+    D: tl.constexpr, R_HALF: tl.constexpr, RATIO: tl.constexpr,
+    GROUP: tl.constexpr, BLOCK: tl.constexpr,
+):
+    """Multi-row QSA indexer store for verify / MTP refresh windows.
+
+    Rows are sequence-major with ``GROUP`` rows per sequence (``row = seq *
+    GROUP + t``, ``pos = window_start + t``). A row that completes a compression
+    group builds the group mean from the previous ring (tokens before the
+    window) and the window's own raw keys, so no intermediate ring mutation is
+    needed. Ring updates are a separate kernel (``_qsa_group_ring_kernel``) run
+    after this one, so reads of the old ring cannot race with the window writes.
+    """
+    row = tl.program_id(0)
+    pos = tl.load(pos_ptr + row).to(tl.int64)
+    valid = pos >= 0
+    in_seq = row % GROUP
+    slot = tl.load(slot_ptr + row).to(tl.int64)
+    offs = tl.arange(0, BLOCK)
+    mask = offs < D
+    raw = tl.load(raw_ptr + row * stride_rt + offs, mask=mask, other=0.0)
+
+    if (not valid) or ((pos + 1) % RATIO) != 0:
+        return
+
+    acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    for r in tl.static_range(RATIO):
+        from_window = r <= in_seq
+        from_ring = r > in_seq
+        src_row = tl.where(from_window, row - r, 0).to(tl.int64)
+        v_win = tl.load(
+            raw_ptr + src_row * stride_rt + offs,
+            mask=mask & from_window, other=0.0)
+        ring_slot = tl.where(from_ring, (pos - r) % RATIO, 0).to(tl.int64)
+        v_ring = tl.load(
+            ring_ptr + slot * stride_ring_slot + ring_slot * D + offs,
+            mask=mask & from_ring, other=0.0)
+        acc += (v_win.to(tl.float32) + v_ring.to(tl.float32))
+    mean = (acc * (1.0 / RATIO)).to(tl.bfloat16).to(tl.float32)
+
+    var = tl.sum(mean * mean, axis=0) / D
+    rstd = tl.math.rsqrt(var + eps)
+    w = tl.load(weight_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    y = (mean * rstd * (1.0 + w)).to(tl.bfloat16)
+    D_HALF: tl.constexpr = D // 2
+    first, second = tl.split(tl.permute(tl.reshape(y, (2, D_HALF)), (1, 0)))
+    rot2 = tl.reshape(first, (2, R_HALF))
+    r0_bf, r1_bf = tl.split(tl.permute(rot2, (1, 0)))
+    r0 = r0_bf.to(tl.float32)
+    r1 = r1_bf.to(tl.float32)
+    i = tl.arange(0, R_HALF)
+    group_pos = ((pos // RATIO) * RATIO).to(tl.float32)
+    group_pos = tl.full((R_HALF,), 0.0, dtype=tl.float32) + group_pos
+    freq = tl.load(inv_freq_ptr + i)
+    ang = group_pos * freq
+    cos = tl.cos(ang).to(tl.bfloat16).to(tl.float32)
+    sin = tl.sin(ang).to(tl.bfloat16).to(tl.float32)
+    p0 = (r0 * cos).to(tl.bfloat16).to(tl.float32)
+    q0 = (r1 * sin).to(tl.bfloat16).to(tl.float32)
+    p1 = (r1 * cos).to(tl.bfloat16).to(tl.float32)
+    q1 = (r0 * sin).to(tl.bfloat16).to(tl.float32)
+    o0 = (p0 - q0).to(tl.bfloat16)
+    o1 = (p1 + q1).to(tl.bfloat16)
+    rotated = tl.reshape(tl.permute(tl.join(o0, o1), (1, 0)), (D_HALF,))
+    out = tl.reshape(tl.permute(tl.join(rotated, second), (1, 0)), (D,))
+
+    group_id = pos // RATIO
+    block_idx = group_id // rows_per_block
+    page = tl.load(
+        block_table_ptr + row * stride_bt + block_idx, mask=True, other=-1).to(tl.int64)
+    row_phys = tl.maximum(page, 0) * rows_per_block + group_id % rows_per_block
+    row_phys = tl.where(page < 0, dummy_row, row_phys).to(tl.int64)
+    tl.store(
+        cache_ptr + row_phys * stride_cache_row + offs,
+        out.to(cache_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _qsa_group_ring_kernel(
+    raw_ptr, stride_rt,
+    pos_ptr, slot_ptr,
+    ring_ptr, stride_ring_slot,
+    D: tl.constexpr, RATIO: tl.constexpr, GROUP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Advance the raw ring for a multi-row window (last ``RATIO`` valid rows)."""
+    row = tl.program_id(0)
+    pos = tl.load(pos_ptr + row).to(tl.int64)
+    if pos < 0:
+        return
+    in_seq = row % GROUP
+    base = row - in_seq
+    L = 0
+    for j in tl.static_range(GROUP):
+        pj = tl.load(pos_ptr + base + j)
+        L += (pj >= 0).to(tl.int32)
+    if in_seq < L - RATIO:
+        return
+    slot = tl.load(slot_ptr + row).to(tl.int64)
+    offs = tl.arange(0, BLOCK)
+    mask = offs < D
+    raw = tl.load(raw_ptr + row * stride_rt + offs, mask=mask, other=0.0)
+    tl.store(
+        ring_ptr + slot * stride_ring_slot + (pos % RATIO) * D + offs,
+        raw, mask=mask)
+
+
+@triton.jit
+def _qsa_repair_ring_kernel(
+    keys_ptr, stride_keys_row,
+    pos_ptr, slots_ptr, counts_ptr,
+    ring_ptr, stride_ring_slot,
+    D: tl.constexpr, RATIO: tl.constexpr, W, BLOCK: tl.constexpr,
+):
+    """Write accepted verify rows' raw keys back into the per-sequence ring."""
+    seq = tl.program_id(0).to(tl.int64)
+    count = tl.load(counts_ptr + seq).to(tl.int32)
+    if count <= 0:
+        return
+    slot = tl.load(slots_ptr + seq).to(tl.int64)
+    offs = tl.arange(0, BLOCK)
+    mask = offs < D
+    base = seq * W
+    for t in range(0, count):
+        row = base + t
+        pos = tl.load(pos_ptr + row).to(tl.int64)
+        key = tl.load(
+            keys_ptr + row * stride_keys_row + offs, mask=mask, other=0.0)
+        tl.store(
+            ring_ptr + slot * stride_ring_slot + (pos % RATIO) * D + offs,
+            key, mask=mask)
+
+
+@triton.jit
 def _qsa_score_decode_kernel(
     q_ptr, stride_qt, stride_qh,
     cache_ptr, stride_cr,
@@ -717,7 +858,8 @@ class QSAIndexerState(nn.Module):
                        compress_fn) -> None:
         context = get_context()
         ratio = self.compress_ratio
-        slot_ids = context.linear_slot_ids[:, self.state_group]
+        # 内核按 slots_ptr + req 线性寻址,必须先取连续列切片
+        slot_ids = context.linear_slot_ids[:, self.state_group].contiguous()
         if (HAS_TRITON and raw_keys.is_cuda and self._k_norm_weight is not None
                 and self.index_kv_heads == 1
                 and context.prefill_token_pos is not None
@@ -785,7 +927,7 @@ class QSAIndexerState(nn.Module):
                       eps: float = 1e-6, rotary_dim: int = 0) -> None:
         context = get_context()
         ratio = self.compress_ratio
-        slot_ids = context.linear_slot_ids[:, self.state_group]
+        slot_ids = context.linear_slot_ids[:, self.state_group].contiguous()
         if (HAS_TRITON and raw_keys.is_cuda and k_norm_weight is not None
                 and self.index_kv_heads == 1):
             _qsa_decode_store_kernel[(raw_keys.shape[0],)](
@@ -819,6 +961,115 @@ class QSAIndexerState(nn.Module):
         rows = pages.clamp_min(0) * self.rows_per_block + group_ids % self.rows_per_block
         rows = torch.where(valid, rows, torch.full_like(rows, self.dummy_row))
         self.compressed_cache[rows] = groups
+
+    def _row_slots(self, context, num_tokens: int) -> torch.Tensor:
+        """Per-token state slot ids; multi-row windows repeat each sequence."""
+        ids = context.linear_slot_ids
+        assert ids is not None, "QSA indexer 需要线性状态块(linear_slot_ids)"
+        slots = ids[:, self.state_group]
+        if slots.numel() == num_tokens:
+            return slots.contiguous()
+        group = int(getattr(context, "decode_group_size", 1) or 1)
+        if slots.numel() * group == num_tokens:
+            return slots.contiguous().repeat_interleave(group)
+        raise ValueError(
+            f"linear_slot_ids ({slots.numel()}) 与 token 数 ({num_tokens}) "
+            f"及 decode_group_size ({group}) 对不上")
+
+    def _store_group(self, raw_keys: torch.Tensor, token_positions: torch.Tensor,
+                     compress_fn, *, write_ring: bool, group: int) -> None:
+        """多行(每序列 ``group`` 行)压缩键更新。
+
+        verify 关闭写环(由接受前缀的 repair 补写),MTP refresh 窗口打开写环
+        (只写每序列窗口最后 ``RATIO`` 行,与 prefill store 的环形语义一致)。
+        压缩键计算读旧环,必须先把所有行的压缩键算完再更新环,避免同一次 kernel
+        里窗口行写环与其它行读旧环竞态。
+        """
+        context = get_context()
+        T = raw_keys.shape[0]
+        slots = self._row_slots(context, T)
+        ratio = self.compress_ratio
+        if (HAS_TRITON and raw_keys.is_cuda and self._k_norm_weight is not None
+                and self.index_kv_heads == 1):
+            _qsa_group_store_kernel[(T,)](
+                raw_keys, raw_keys.stride(0),
+                token_positions, slots,
+                self.raw_ring, self.raw_ring.stride(0),
+                self.compressed_cache, self.compressed_cache.stride(0),
+                context.block_tables, context.block_tables.stride(0),
+                self._k_norm_weight, self._inv_freq,
+                self.rows_per_block, self.dummy_row, self._norm_eps,
+                D=self.index_head_dim, R_HALF=self._rotary_dim // 2,
+                RATIO=ratio, GROUP=group, BLOCK=_next_pow2(self.index_head_dim),
+                num_warps=4)
+            if write_ring:
+                _qsa_group_ring_kernel[(T,)](
+                    raw_keys, raw_keys.stride(0),
+                    token_positions, slots,
+                    self.raw_ring, self.raw_ring.stride(0),
+                    D=self.index_head_dim, RATIO=ratio, GROUP=group,
+                    BLOCK=_next_pow2(self.index_head_dim), num_warps=4)
+            return
+        for row in range(T):
+            pos = int(token_positions[row].item())
+            if pos < 0:
+                continue
+            slot = int(slots[row].item())
+            in_seq = row % group
+            if (pos + 1) % ratio != 0:
+                continue
+            acc = raw_keys.new_zeros(
+                (self.index_kv_heads, self.index_head_dim), dtype=torch.float32)
+            for r in range(ratio):
+                if r <= in_seq:
+                    acc += raw_keys[row - r].float()
+                else:
+                    acc += self.raw_ring[slot, (pos - r) % ratio].float()
+            mean = (acc / ratio).to(raw_keys.dtype)
+            group_pos = torch.tensor(
+                [(pos // ratio) * ratio], dtype=torch.float32,
+                device=raw_keys.device)
+            compressed = compress_fn(mean.unsqueeze(0), group_pos)
+            group_id = pos // ratio
+            page = int(context.block_tables[row, group_id // self.rows_per_block].item())
+            if page < 0:
+                row_phys = self.dummy_row
+            else:
+                row_phys = page * self.rows_per_block + group_id % self.rows_per_block
+            self.compressed_cache[row_phys] = compressed[0].to(
+                self.compressed_cache.dtype)
+        if write_ring:
+            for row in range(T):
+                pos = int(token_positions[row].item())
+                if pos < 0:
+                    continue
+                in_seq = row % group
+                base = row - in_seq
+                L = int((token_positions[base:base + group] >= 0).sum().item())
+                if in_seq < L - ratio:
+                    continue
+                slot = int(slots[row].item())
+                self.raw_ring[slot, pos % ratio] = raw_keys[row]
+
+    def repair_raw_ring(self, raw_keys: torch.Tensor, positions: torch.Tensor,
+                        slots: torch.Tensor, accept_counts: torch.Tensor,
+                        sequence_width: int) -> None:
+        """把验证窗口里接受前缀的 raw key 写回环(拒绝后缀不落环)。"""
+        if self.raw_ring.numel() == 0 or raw_keys.numel() == 0:
+            return
+        assert self.index_kv_heads == 1, (
+            "QSA ring repair kernel assumes a single index KV head")
+        keys = raw_keys.contiguous()
+        slots = slots.contiguous()
+        counts = accept_counts.contiguous()
+        B = slots.shape[0]
+        _qsa_repair_ring_kernel[(B,)](
+            keys, keys.stride(0),
+            positions, slots, counts,
+            self.raw_ring, self.raw_ring.stride(0),
+            D=self.index_head_dim, RATIO=self.compress_ratio,
+            W=int(sequence_width),
+            BLOCK=_next_pow2(self.index_head_dim), num_warps=4)
 
     # ---------------- 选块 ----------------
 
@@ -951,12 +1202,26 @@ class QSAIndexerState(nn.Module):
             self._store_prefill(raw_keys, positions, compress_fn)
         else:
             token_positions = (context.context_lens - 1).to(torch.int64)
-            self._store_decode(
-                raw_keys, token_positions, compress_fn,
-                k_norm_weight=self._k_norm_weight,
-                inv_freq=self._inv_freq,
-                eps=self._norm_eps,
-                rotary_dim=self._rotary_dim)
+            group = int(getattr(context, "decode_group_size", 1) or 1)
+            if context.verify_tokens:
+                # 验证后缀:压缩键按"旧环 + 窗口内 raw keys"计算,环不在这里
+                # 更新,由接受前缀的 repair 写回,拒绝的后缀不会污染状态。
+                store = context.gdp_capture_store
+                slot = getattr(self, "_capture_slot", None)
+                if store is not None and slot is not None:
+                    store.capture_qsa(slot, raw_keys, token_positions)
+                self._store_group(raw_keys, token_positions, compress_fn,
+                                  write_ring=False, group=group)
+            elif group > 1:
+                self._store_group(raw_keys, token_positions, compress_fn,
+                                  write_ring=True, group=group)
+            else:
+                self._store_decode(
+                    raw_keys, token_positions, compress_fn,
+                    k_norm_weight=self._k_norm_weight,
+                    inv_freq=self._inv_freq,
+                    eps=self._norm_eps,
+                    rotary_dim=self._rotary_dim)
 
         block_ids = self._select(q, token_positions)
         if block_ids.shape[1] == 0:
