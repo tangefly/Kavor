@@ -130,6 +130,11 @@ class SpeculativeEngine:
             self._sample_tensor_cache[key] = cached
         return cached
 
+    @staticmethod
+    def _min_p_only(seqs) -> bool:
+        return all(
+            int(seq.top_k) <= 0 and float(seq.top_p) >= 1.0 for seq in seqs)
+
     def _sample_draft_rows(self, logits: torch.Tensor, seqs,
                            tensors: dict | None = None) -> torch.Tensor:
         if tensors is None:
@@ -141,6 +146,7 @@ class SpeculativeEngine:
             tensors["top_ks"],
             tensors["min_ps"],
             full_vocab=False,
+            min_p_only=self._min_p_only(seqs),
         )
 
     @torch.inference_mode()
@@ -152,7 +158,9 @@ class SpeculativeEngine:
         verification. (Greedy rows do not need cached proposal logits.)
         """
         drafts: list[list[int]] = [[] for _ in seqs]
-        draft_logits: dict[int, torch.Tensor] = {}
+        # Per-step logits row views; upstream copies them into a stacked
+        # buffer only when verification needs the combined tensor.
+        draft_logits: dict[int, list[torch.Tensor]] = {}
         if not seqs:
             return drafts, draft_logits
 
@@ -224,12 +232,11 @@ class SpeculativeEngine:
             sid = seq.seq_id
             token_rows[sid].append(tokens[row:row + 1].clone())
             if seq.temperature > 0:
-                buf = draft_logits.get(sid)
-                if buf is None:
-                    buf = torch.empty((k, v_local), dtype=logits.dtype,
-                                      device=logits.device)
-                    draft_logits[sid] = buf
-                buf[0].copy_(logits[row])
+                rows_logits = draft_logits.get(sid)
+                if rows_logits is None:
+                    rows_logits = []
+                    draft_logits[sid] = rows_logits
+                rows_logits.append(logits[row])
 
         max_k = max(k for _, _, k in active)
         # Recursive draft steps j=1..K-1.
@@ -268,12 +275,11 @@ class SpeculativeEngine:
                     feedback[sid] = out_h[row].clone()
                     token_rows[sid].append(tokens_j[row:row + 1].clone())
                     if seq.temperature > 0:
-                        buf = draft_logits.get(sid)
-                        if buf is None:
-                            buf = torch.empty((k, v_local), dtype=logits_j.dtype,
-                                              device=logits_j.device)
-                            draft_logits[sid] = buf
-                        buf[j].copy_(logits_j[row])
+                        rows_logits = draft_logits.get(sid)
+                        if rows_logits is None:
+                            rows_logits = []
+                            draft_logits[sid] = rows_logits
+                        rows_logits.append(logits_j[row])
         finally:
             if state_backup is not None and restore_fn is not None:
                 restore_fn(state_backup)
@@ -316,6 +322,7 @@ class SpeculativeEngine:
             tensors["top_ks"],
             tensors["min_ps"],
             full_vocab=full_vocab,
+            min_p_only=self._min_p_only(seqs),
         )
         out = tokens.tolist()
         if any(runner._penalty_active(s) for s in seqs):
@@ -414,7 +421,9 @@ class SpeculativeEngine:
             temps, top_ps, top_ks, min_ps = self._row_param_tensors(
                 row_params, comb.device)
             probs, _ = filtered_probabilities(
-                self.runner.sampler, comb, temps, top_ps, top_ks, min_ps)
+                self.runner.sampler, comb, temps, top_ps, top_ks, min_ps,
+                min_p_only=all(
+                    p[2] <= 0 and p[1] >= 1.0 for p in row_params))
             # Map each seq's target/draft probability row offsets.
             offsets = {}
             off = 0

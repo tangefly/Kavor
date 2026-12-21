@@ -90,6 +90,7 @@ from kavor.kernels.nemochonk_ops import (
     layer_norm as fused_layer_norm,
     quantize_indexer_q_ue8m0,
     router_sigmoid_topk,
+    small_m_bf16_linear,
     wide_read_norm,
     wide_read_norm_dual,
     wide_write,
@@ -113,6 +114,12 @@ from kavor.models.nemochonk_vision import (
     vision_embeddings_parallel,
 )
 from kavor.utils.context import get_context
+
+try:
+    from kavor.utils.fla_fast import install as _install_fla_fast
+    _install_fla_fast()
+except Exception:
+    pass
 
 
 # torch 2.14 renamed all_gather_into_tensor -> all_gather_single (old name kept).
@@ -696,7 +703,7 @@ class NemoChonkGDPAttention(nn.Module):
         fused_bd = getattr(self, "_fused_bd", None)
         if fused_bd is not None:
             bw, bdim = fused_bd
-            bd = torch.mm(hidden_states, bw.t())
+            bd = small_m_bf16_linear(hidden_states, bw)
             beta_logits = bd[:, :bdim].view(
                 T, self.local_heads, self.num_householder)
             decay_in = bd[:, bdim:]
@@ -832,7 +839,7 @@ class NemoChonkGDPAttention(nn.Module):
         fused_bd = getattr(self, "_fused_bd", None)
         if fused_bd is not None:
             bw, bdim = fused_bd
-            bd = torch.mm(hidden_states, bw.t())
+            bd = small_m_bf16_linear(hidden_states, bw)
             beta_logits = bd[:, :bdim].view(
                 T, self.local_heads, self.num_householder)
             decay_in = bd[:, bdim:]
@@ -865,6 +872,13 @@ class NemoChonkGDPAttention(nn.Module):
 # key tiles, so selection semantics match the previous dense computation.
 _INDEXER_PREFILL_Q_CHUNK = 256
 _INDEXER_PREFILL_KEY_TILE = 8192
+# Above this context length, streamed tile top-k merging does more selection
+# work (one top-k per tile plus a merge top-k per tile) than scoring the whole
+# accumulated context for a small query chunk and running one top-k over it.
+# The full score matrix is capped by this byte budget (Q is rounded down to
+# 16-row steps between 16 and 64); selection semantics are identical.
+_INDEXER_PREFILL_FULL_SCORE_THRESHOLD = _INDEXER_PREFILL_KEY_TILE
+_INDEXER_PREFILL_FULL_SCORE_BUDGET = 40 * 1024 * 1024
 
 
 def _prefill_token_meta(context, num_tokens: int, device):
@@ -1000,6 +1014,46 @@ class NemoChonkIndexer(nn.Module):
         return torch.topk(scores, k=self.topk, dim=-1,
                           sorted=False).indices.to(torch.int32)
 
+    def _prefill_q_chunk_size(self, max_p: int) -> int:
+        """Query chunk for the full-context score path under the memory budget."""
+        key_len = max_p + 1
+        q = _INDEXER_PREFILL_FULL_SCORE_BUDGET // (4 * key_len)
+        q = (q // 16) * 16
+        return max(16, min(64, q))
+
+    def _prefill_topk_indices(self, q_chunk, w_chunk, p_rows, blocks, max_p,
+                              block_size, k_cache, k_scale):
+        """Selected logical key positions [Q, <=topk] for one query chunk."""
+        key_len = max_p + 1
+        if key_len > _INDEXER_PREFILL_FULL_SCORE_THRESHOLD:
+            scores = indexer_prefill_scores(
+                q_chunk, w_chunk, k_cache, k_scale, blocks, p_rows,
+                0, key_len, block_size)
+            k_take = min(self.topk, key_len)
+            return torch.topk(
+                scores, k=k_take, dim=-1, largest=True, sorted=False).indices
+        run_val = None
+        run_idx = None
+        for key_start in range(0, key_len, _INDEXER_PREFILL_KEY_TILE):
+            tile_len = min(_INDEXER_PREFILL_KEY_TILE, key_len - key_start)
+            scores = indexer_prefill_scores(
+                q_chunk, w_chunk, k_cache, k_scale, blocks, p_rows,
+                key_start, tile_len, block_size)
+            k_take = min(self.topk, tile_len)
+            tile_val, tile_idx = torch.topk(
+                scores, k=k_take, dim=-1, largest=True, sorted=False)
+            tile_idx = tile_idx + key_start
+            if run_val is None:
+                run_val, run_idx = tile_val, tile_idx
+            else:
+                all_val = torch.cat((run_val, tile_val), dim=1)
+                all_idx = torch.cat((run_idx, tile_idx), dim=1)
+                keep = min(self.topk, all_val.shape[1])
+                run_val, sel = torch.topk(
+                    all_val, k=keep, dim=-1, largest=True, sorted=False)
+                run_idx = all_idx.gather(1, sel)
+        return run_idx
+
     def _forward_prefill(self, hidden_normed, block_table, token_positions,
                          token_reqs, slot_mapping, k_proj=None):
         T = hidden_normed.shape[0]
@@ -1066,37 +1120,20 @@ class NemoChonkIndexer(nn.Module):
                     num_blocks = (max_p_seq + 1 + block_size - 1) // block_size
                     blocks = block_table[r, :num_blocks].to(torch.long).contiguous()
                     exp_start = cheap_end
-                    for off in range(0, end_idx - exp_start, _INDEXER_PREFILL_Q_CHUNK):
+                    if max_p_seq + 1 > _INDEXER_PREFILL_FULL_SCORE_THRESHOLD:
+                        q_chunk_size = self._prefill_q_chunk_size(max_p_seq)
+                    else:
+                        q_chunk_size = _INDEXER_PREFILL_Q_CHUNK
+                    for off in range(0, end_idx - exp_start, q_chunk_size):
                         lo = exp_start + off
-                        hi = min(lo + _INDEXER_PREFILL_Q_CHUNK, end_idx)
-                        Q = hi - lo
+                        hi = min(lo + q_chunk_size, end_idx)
                         p_rows = token_positions[lo:hi]
                         max_p = int(pos_host[hi - 1])
                         q_chunk = q[lo:hi].contiguous()
                         w_chunk = w[lo:hi].contiguous()
-                        run_val = None
-                        run_idx = None
-                        for key_start in range(
-                                0, max_p + 1, _INDEXER_PREFILL_KEY_TILE):
-                            key_len = min(
-                                _INDEXER_PREFILL_KEY_TILE, max_p + 1 - key_start)
-                            scores = indexer_prefill_scores(
-                                q_chunk, w_chunk, k_cache, k_scale, blocks,
-                                p_rows, key_start, key_len, block_size)
-                            k_take = min(self.topk, key_len)
-                            tile_val, tile_idx = torch.topk(
-                                scores, k=k_take, dim=-1, largest=True, sorted=False)
-                            tile_idx = tile_idx + key_start
-                            if run_val is None:
-                                run_val, run_idx = tile_val, tile_idx
-                            else:
-                                all_val = torch.cat((run_val, tile_val), dim=1)
-                                all_idx = torch.cat((run_idx, tile_idx), dim=1)
-                                keep = min(self.topk, all_val.shape[1])
-                                run_val, sel = torch.topk(
-                                    all_val, k=keep, dim=-1,
-                                    largest=True, sorted=False)
-                                run_idx = all_idx.gather(1, sel)
+                        run_idx = self._prefill_topk_indices(
+                            q_chunk, w_chunk, p_rows, blocks, max_p,
+                            block_size, k_cache, k_scale)
                         finalize_prefill_selection(
                             run_idx, p_rows, blocks, selected[lo:hi],
                             counts[lo:hi], block_size)
@@ -1111,36 +1148,20 @@ class NemoChonkIndexer(nn.Module):
             max_p_seq = int(p_all.max().item())
             num_blocks = (max_p_seq + 1 + block_size - 1) // block_size
             blocks = block_table[r, :num_blocks].to(torch.long).contiguous()
-            for start in range(0, rows.numel(), _INDEXER_PREFILL_Q_CHUNK):
-                r_idx = rows[start:start + _INDEXER_PREFILL_Q_CHUNK]
+            if max_p_seq + 1 > _INDEXER_PREFILL_FULL_SCORE_THRESHOLD:
+                q_chunk_size = self._prefill_q_chunk_size(max_p_seq)
+            else:
+                q_chunk_size = _INDEXER_PREFILL_Q_CHUNK
+            for start in range(0, rows.numel(), q_chunk_size):
+                r_idx = rows[start:start + q_chunk_size]
                 Q = r_idx.numel()
                 p_rows = token_positions[r_idx]
                 max_p = int(p_rows.max().item())
                 q_chunk = q[r_idx].contiguous()
                 w_chunk = w[r_idx].contiguous()
-                run_val = None
-                run_idx = None
-                for key_start in range(
-                        0, max_p + 1, _INDEXER_PREFILL_KEY_TILE):
-                    key_len = min(
-                        _INDEXER_PREFILL_KEY_TILE, max_p + 1 - key_start)
-                    scores = indexer_prefill_scores(
-                        q_chunk, w_chunk, k_cache, k_scale, blocks,
-                        p_rows, key_start, key_len, block_size)
-                    k_take = min(self.topk, key_len)
-                    tile_val, tile_idx = torch.topk(
-                        scores, k=k_take, dim=-1, largest=True, sorted=False)
-                    tile_idx = tile_idx + key_start
-                    if run_val is None:
-                        run_val, run_idx = tile_val, tile_idx
-                    else:
-                        all_val = torch.cat((run_val, tile_val), dim=1)
-                        all_idx = torch.cat((run_idx, tile_idx), dim=1)
-                        keep = min(self.topk, all_val.shape[1])
-                        run_val, sel = torch.topk(
-                            all_val, k=keep, dim=-1,
-                            largest=True, sorted=False)
-                        run_idx = all_idx.gather(1, sel)
+                run_idx = self._prefill_topk_indices(
+                    q_chunk, w_chunk, p_rows, blocks, max_p,
+                    block_size, k_cache, k_scale)
                 # Keep the same selected layout as the dense path: valid
                 # logical positions first, then -1 padding, with the exact
                 # count of visible picked keys.
@@ -1772,6 +1793,7 @@ class NemoChonkMoE(nn.Module):
                            and ffn_input.shape[0] <= 64)
         main = (torch.cuda.current_stream()
                 if (use_shared_side or route_done is not None) else None)
+        shared_work = None
         if use_shared_side:
             stream, ready, done, _, _ = _aux_stream(ffn_input.device)
             ready.record(main)
@@ -1779,23 +1801,31 @@ class NemoChonkMoE(nn.Module):
                 stream.wait_event(ready)
                 shared = self.shared_experts(ffn_input)
             done.record(stream)
+        elif self.tp_size > 1:
+            # Large prefill batch: start the shared-expert all-reduce before
+            # the routed experts so its communication overlaps routed MoE
+            # compute (they are independent until the wide-residual write).
+            shared = self.shared_experts(ffn_input)
+            shared_work = dist.all_reduce(shared, async_op=True)
         if route_done is not None:
             main.wait_event(route_done)
         routed = self.experts(
             routed_in, topk_ids, topk_w,
             route_ready_event=route_done)          # fp32 latent
         routed = routed.to(torch.bfloat16) if routed.dtype != torch.bfloat16 else routed
-        routed = self.routed_expert_norm(routed)
-        routed = self.routed_expert_up_proj(routed)
         if use_shared_side:
             main.wait_event(done)
             # Keep collectives on the main stream: issuing them concurrently
             # from two CUDA streams on one NCCL communicator can deadlock ranks.
-            dist.all_reduce(shared)
+            # Start it before the routed norm/up-proj kernels so communication
+            # overlaps their compute.
+            shared_work = dist.all_reduce(shared, async_op=True)
+        routed = self.routed_expert_norm(routed)
+        routed = self.routed_expert_up_proj(routed)
+        if shared_work is not None:
+            shared_work.wait()
         else:
             shared = self.shared_experts(ffn_input)
-            if self.tp_size > 1:
-                dist.all_reduce(shared)
         # Return the two partial updates separately so the wide-residual write
         # adds them in fp32 (reference fused write kernel) instead of rounding
         # their sum to bf16 first.

@@ -14,11 +14,20 @@ except ImportError:      # CPU-only: fall back to the torch reference.
 
 # Block alignment granularity. Every hit expert is padded up to block_m rows.
 # Too coarse wastes compute on small batches; too fine fragments the prefill
-# GEMM's M dimension. Scale with the slot count; KAVOR_MOE_BLOCK_M overrides.
-def pick_block_m(num_slots: int) -> int:
+# GEMM's M dimension and makes an expert span multiple aligned blocks (its
+# weights are read once per block). When the expert count is known, choose the
+# smallest 16-row tile that holds the average routes per expert up to 32;
+# larger averages fall back to the slot-count schedule. KAVOR_MOE_BLOCK_M
+# overrides.
+def pick_block_m(num_slots: int, num_experts: int | None = None) -> int:
     override = os.environ.get("KAVOR_MOE_BLOCK_M")
     if override:
         return int(override)
+    if num_experts and num_experts > 0:
+        if num_slots <= 16 * num_experts:
+            return 16
+        if num_slots <= 32 * num_experts:
+            return 32
     if num_slots <= 16384:
         return 16
     if num_slots <= 65536:
@@ -64,7 +73,7 @@ def moe_align_block_size(
 
 def build_host_moe_alignment(host_ids, num_experts, device=None):
     """Deterministic CPU alignment so host can map routes to aligned rows."""
-    block_m = pick_block_m(host_ids.numel())
+    block_m = pick_block_m(host_ids.numel(), num_experts)
     sorted_ids, expert_ids, slot_rows = moe_align_block_size_torch(
         host_ids, num_experts, block_m)
     aligned = (sorted_ids, expert_ids, slot_rows)

@@ -368,18 +368,25 @@ class ModelRunner:
 
         prefill_peak = measure(self.warmup_model)
         decode_peak = measure(lambda: self.profile_decode(max_bs, 1))
+        combo_peaks = {}
         if self.enforce_eager:
             graph_pool = 0
         else:
-            graph_pool = sum(
-                measure(lambda b=bs, w=w: self.profile_decode(b, w))
-                for bs, w in self.graph_combos())
+            for bs, w in self.graph_combos():
+                combo_peaks[(bs, w)] = measure(
+                    lambda b=bs, w=w: self.profile_decode(b, w))
+            graph_pool = sum(combo_peaks.values())
         spec_extra = 0
         if self.spec is not None and not self.enforce_eager:
             # Only spec graphs are captured when speculative decoding is on
             # (capture_cudagraph is not called) unless the batch-size fallback
-            # also needs the ordinary decode graphs.
-            spec_extra = graph_pool * (1 if self.spec.max_spec_tokens <= 3 else 2)
+            # also needs the ordinary decode graphs. When MTP is limited to
+            # small batches, only those small-batch spec graphs are captured.
+            cap = self._spec_capture_bs_cap()
+            spec_pool = sum(
+                p for (b, _), p in combo_peaks.items() if b <= cap)
+            spec_extra = spec_pool * (
+                1 if self.spec.max_spec_tokens <= 3 else 2)
             if getattr(self, "spec_fallback", False):
                 reserve = graph_pool + spec_extra + max(prefill_peak, decode_peak)
             else:
@@ -693,12 +700,23 @@ class ModelRunner:
                 applied, self._expert_adapt_steps,
                 ", after prefill" if prefill else "")
 
+    def _spec_capture_bs_cap(self) -> int:
+        """Largest batch bucket that can still reach the speculative path."""
+        limit = int(
+            getattr(self.config, "speculative_max_batch_size", 0) or 0)
+        if limit <= 0:
+            return self.plan_bs
+        for bs in self.graph_batch_sizes():
+            if bs >= limit:
+                return min(self.plan_bs, bs)
+        return self.plan_bs
+
     @torch.inference_mode()
     def capture_spec_cudagraph(self, mtp_only: bool = False):
         """Capture verify + draft CUDA graphs for fixed-width speculative steps."""
         W = self.spec.max_spec_tokens + 1
         self.spec_verify_W = W
-        max_bs = self.plan_bs
+        max_bs = self._spec_capture_bs_cap()
         rows_max = max_bs * W
         text_config = self.config.text_config
         H = getattr(self.model, "spec_hidden_size", text_config.hidden_size)
@@ -747,7 +765,9 @@ class ModelRunner:
         self.spec_decode_context_lens = torch.ones(max_bs, dtype=torch.int32, device=dev)
         self.spec_decode_hidden_out = torch.zeros(max_bs, H, dtype=dtype, device=dev)
 
-        combos = self.graph_combos()
+        combos = [(bs, width) for bs, width in self.graph_combos()
+                  if bs <= max_bs]
+        spec_batch_sizes = sorted({bs for bs, _ in combos})
         widths = sorted({width for _, width in combos})
         self.spec_verify_bt = {
             width: torch.zeros(rows_max, width, dtype=torch.int32, device=dev)
@@ -762,8 +782,9 @@ class ModelRunner:
         self.spec_mtp_refresh_graphs = {}
         self.spec_mtp_decode_graphs = {}
         self.spec_verify_gdn_chunks = {}
-        self.spec_graph_widths_by_bs = {bs: [] for bs in self.graph_batch_sizes()}
-        self.spec_graph_bs = self.graph_batch_sizes()
+        self.spec_graph_widths_by_bs = {
+            bs: [] for bs in spec_batch_sizes}
+        self.spec_graph_bs = spec_batch_sizes
         self.spec_graph_pool = None
 
         combos.sort(key=lambda item: (item[1], item[0]), reverse=True)

@@ -110,7 +110,8 @@ def test_indexer_prefill_scores_matches_reference():
 
 
 @pytest.mark.parametrize("fp8", [False, True])
-def test_indexer_prefill_streamed_topk_matches_full_scores(fp8):
+@pytest.mark.parametrize("full_score", [False, True])
+def test_indexer_prefill_streamed_topk_matches_full_scores(fp8, full_score):
     import kavor.models.nemochonk as nc
 
     torch.manual_seed(1)
@@ -141,13 +142,16 @@ def test_indexer_prefill_streamed_topk_matches_full_scores(fp8):
 
     old_q = nc._INDEXER_PREFILL_Q_CHUNK
     old_k = nc._INDEXER_PREFILL_KEY_TILE
+    old_thr = nc._INDEXER_PREFILL_FULL_SCORE_THRESHOLD
     nc._INDEXER_PREFILL_Q_CHUNK, nc._INDEXER_PREFILL_KEY_TILE = 8, 16
+    nc._INDEXER_PREFILL_FULL_SCORE_THRESHOLD = 0 if full_score else 8192
     try:
         with torch.no_grad():
             sel, counts = model._forward_prefill(
                 hidden, bt, token_positions, token_reqs, slot_mapping, None)
     finally:
         nc._INDEXER_PREFILL_Q_CHUNK, nc._INDEXER_PREFILL_KEY_TILE = old_q, old_k
+        nc._INDEXER_PREFILL_FULL_SCORE_THRESHOLD = old_thr
 
     with torch.no_grad():
         q = model.wq_b(model.q_input_norm(hidden)).view(T, H, D)

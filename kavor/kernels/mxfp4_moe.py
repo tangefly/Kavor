@@ -489,7 +489,7 @@ def prepare_mxfp4_moe_plan(
     plan.route_path = False
     plan.ids_flat = None
     plan.partial = None
-    block_m = pick_block_m(num_slots)
+    block_m = pick_block_m(num_slots, E)
     if alignment is None:
         sorted_ids, expert_ids, slot_rows = moe_align_block_size(
             topk_ids, E, block_m)
@@ -523,12 +523,21 @@ def prepare_mxfp4_moe_plan(
         return BN, BK
 
     # Wider N tiles amortize activation loads; smaller BK on the larger
-    # block_m regime trims register pressure.  All choices are bit-identical
-    # to the reference accumulation order.
+    # block_m regime trims register pressure.  The up projection prefers a
+    # smaller K tile than the down projection on Ada (measured on the real
+    # NemoChonk shapes), which keeps its register-limited occupancy higher;
+    # at T>2048 the down projection also prefers BK=64.  All choices are
+    # bit-identical to the reference accumulation order.
     desired_bn = 128
-    desired_bk = 256 if block_m <= 16 else 64
-    plan.BN_u, plan.BK_u = pick_tiles(local_inter, latent, desired_bn, desired_bk)
-    plan.BN_d, plan.BK_d = pick_tiles(latent, local_inter, desired_bn, desired_bk)
+    if block_m <= 16:
+        bk_u, bk_d = 128, 256
+    elif block_m == 32:
+        bk_u = 64
+        bk_d = 128 if T <= 2048 else 64
+    else:
+        bk_u, bk_d = 64, 128
+    plan.BN_u, plan.BK_u = pick_tiles(local_inter, latent, desired_bn, bk_u)
+    plan.BN_d, plan.BK_d = pick_tiles(latent, local_inter, desired_bn, bk_d)
     return plan
 
 

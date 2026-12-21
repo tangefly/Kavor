@@ -51,6 +51,8 @@ def filtered_probabilities(
     top_ps: torch.Tensor,
     top_ks: torch.Tensor,
     min_ps: torch.Tensor,
+    *,
+    min_p_only: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return ``(local_probs, cutoff)`` for rows with temperature > 0.
 
@@ -60,7 +62,8 @@ def filtered_probabilities(
     """
     assert (temperatures > 0).all()
     cutoff = sampler._candidate_cutoff(
-        logits, temperatures, top_ps, top_ks, min_ps)
+        logits, temperatures, top_ps, top_ks, min_ps,
+        min_p_only=min_p_only)
     cutoff = cutoff.to(logits.dtype)
     scaled = logits.float() / temperatures.float().unsqueeze(-1)
     masked = scaled.masked_fill(logits < cutoff.unsqueeze(-1), float("-inf"))

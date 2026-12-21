@@ -472,6 +472,60 @@ if HAS_TRITON:
             mask=mask)
 
 
+if HAS_TRITON:
+    @triton.jit
+    def _small_m_bf16_linear_kernel(
+        x_ptr, w_ptr, out_ptr,
+        M, N, K,
+        stride_xm, stride_wn, stride_om,
+        BLOCK_K: tl.constexpr, MAX_M: tl.constexpr,
+    ):
+        """Tiny-M bf16 linear: one program per output column.
+
+        cuBLAS picks a poor tile for M in 2..8 on narrow projections (e.g. the
+        48-column GDP beta/decay readout), whereas a row-broadcast dot product
+        keeps the weight read to a single pass over K.
+        """
+        n = tl.program_id(0)
+        rows = tl.arange(0, MAX_M)
+        mask_m = rows < M
+        offs_k = tl.arange(0, BLOCK_K)
+        acc = tl.zeros((MAX_M,), dtype=tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            mk = (k0 + offs_k) < K
+            w = tl.load(
+                w_ptr + n * stride_wn + k0 + offs_k,
+                mask=mk, other=0.0).to(tl.float32)
+            x = tl.load(
+                x_ptr + rows[:, None] * stride_xm
+                + (k0 + offs_k)[None, :],
+                mask=mask_m[:, None] & mk[None, :], other=0.0).to(tl.float32)
+            acc += tl.sum(x * w[None, :], axis=1)
+        tl.store(
+            out_ptr + rows * stride_om + n, acc.to(tl.bfloat16),
+            mask=mask_m)
+
+
+def small_m_bf16_linear(
+    x: torch.Tensor, weight: torch.Tensor,
+) -> torch.Tensor:
+    """Compute ``x @ weight.T`` for tiny M without cuBLAS's slow tile choices."""
+    M, K = x.shape
+    N = weight.shape[0]
+    if not (HAS_TRITON and x.is_cuda and weight.is_cuda
+            and x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16
+            and x.is_contiguous() and weight.is_contiguous()
+            and 2 <= M <= 8 and K >= 64):
+        return torch.mm(x, weight.t())
+    out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
+    _small_m_bf16_linear_kernel[(N,)](
+        x, weight, out, M, N, K,
+        x.stride(0), weight.stride(0), out.stride(0),
+        BLOCK_K=512, MAX_M=triton.next_power_of_2(M),
+        num_warps=4)
+    return out
+
+
 def quantize_indexer_q_ue8m0(
     q: torch.Tensor, floor: float = 0.0,
 ) -> torch.Tensor:

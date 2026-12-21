@@ -209,6 +209,28 @@ class Sampler(nn.Module):
     # 过滤阈值计算
     # ------------------------------------------------------------------
 
+    def _min_p_only_cutoff(
+        self,
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        min_ps: torch.Tensor,
+    ) -> torch.Tensor:
+        """Cutoff when top-k is disabled and top-p is 1 (min-p only).
+
+        ``cutoff_from_sorted_candidates`` reduces to ``max(logit) + T*log(min_p)``
+        in this case, so scanning for the row max avoids full-vocab top-k.
+        """
+        max_raw = logits.float().amax(dim=-1)
+        if self.tp_size > 1:
+            dist.all_reduce(max_raw, op=dist.ReduceOp.MAX)
+        temp = temperatures.float()
+        min_p = min_ps.float().clamp(0.0, 1.0)
+        neg_inf = torch.full_like(min_p, float("-inf"))
+        log_min_p = torch.where(
+            min_p > 0, torch.log(min_p.clamp_min(1e-12)), neg_inf)
+        cutoff = max_raw + temp * log_min_p
+        return torch.where(temp > 0, cutoff, neg_inf)
+
     def _candidate_cutoff(
         self,
         logits: torch.Tensor,
@@ -216,8 +238,11 @@ class Sampler(nn.Module):
         top_ps: torch.Tensor,
         top_ks: torch.Tensor,
         min_ps: torch.Tensor,
+        min_p_only: bool = False,
     ) -> torch.Tensor:
         """Local shard logits -> raw logit cutoff per row (candidate path)."""
+        if min_p_only:
+            return self._min_p_only_cutoff(logits, temperatures, min_ps)
         rows, local_vocab = logits.shape
         k = min(self.CANDIDATE_TOPK, local_vocab)
         # topk returns (values, indices); we only need values for the threshold.
@@ -314,6 +339,7 @@ class Sampler(nn.Module):
         out: torch.Tensor | None = None,
         *,
         full_vocab: bool = False,
+        min_p_only: bool = False,
     ) -> torch.Tensor:
         assert temperatures.is_contiguous()
         if top_ps is None:
@@ -328,7 +354,12 @@ class Sampler(nn.Module):
             # 全词表路径:先在所有 rank 上得到完整 logits,再用单 rank kernel 采样。
             # 所有 rank 输入一致、seed 同步推进,因此得到相同的 token。
             full_logits = self.gather_full_logits(logits).contiguous()
-            cutoff = self._full_cutoff(full_logits, temperatures, top_ps, top_ks, min_ps)
+            if min_p_only:
+                cutoff = self._min_p_only_cutoff(
+                    full_logits, temperatures, min_ps)
+            else:
+                cutoff = self._full_cutoff(
+                    full_logits, temperatures, top_ps, top_ks, min_ps)
             cutoff = cutoff.to(full_logits.dtype).unsqueeze(1)
             full_logits = full_logits.masked_fill(full_logits < cutoff, float("-inf"))
             return self._sample_local(
@@ -340,7 +371,8 @@ class Sampler(nn.Module):
                       if self.total_vocab_size is not None else local_vocab)
         assert logits.is_contiguous()
         cutoff = self._candidate_cutoff(
-            logits, temperatures, top_ps, top_ks, min_ps)
+            logits, temperatures, top_ps, top_ks, min_ps,
+            min_p_only=min_p_only)
         cutoff = cutoff.to(logits.dtype).unsqueeze(1)
         filtered = logits.masked_fill(logits < cutoff, float("-inf"))
         return self._sample_local(
