@@ -135,6 +135,12 @@ class ModelRunner:
             self.spec_mtp_decode_graphs = None
             self.spec_repair_graphs = None
             self.spec_graph_pool = None
+        spec_limit = int(
+            getattr(config, "speculative_max_batch_size", 0) or 0)
+        self.spec_fallback = (
+            self.spec is not None and self.spec.enabled
+            and spec_limit > 0
+            and int(getattr(config, "max_num_seqs", 0)) > spec_limit)
         # Penalty state is tracked per sequence id on every rank when a request
         # asks for repetition/presence/frequency penalties. Those requests use
         # the eager path (penalties need host-side token history).
@@ -163,6 +169,10 @@ class ModelRunner:
         if not self.enforce_eager:
             if self.spec is not None:
                 self.capture_spec_cudagraph()
+                if self.spec_fallback:
+                    # Ordinary decode graphs used once a concurrent batch
+                    # exceeds speculative_max_batch_size.
+                    self.capture_cudagraph()
             else:
                 self.capture_cudagraph()
         elif (self.spec is not None and self.expert_offload
@@ -367,12 +377,13 @@ class ModelRunner:
         spec_extra = 0
         if self.spec is not None and not self.enforce_eager:
             # Only spec graphs are captured when speculative decoding is on
-            # (capture_cudagraph is not called).  The ordinary decode graph
-            # estimate is only used to conservatively size the speculative
-            # capture pool; do not reserve it a second time, otherwise long
-            # context KV capacity silently drops below max_model_len.
+            # (capture_cudagraph is not called) unless the batch-size fallback
+            # also needs the ordinary decode graphs.
             spec_extra = graph_pool * (1 if self.spec.max_spec_tokens <= 3 else 2)
-            reserve = spec_extra + max(prefill_peak, decode_peak)
+            if getattr(self, "spec_fallback", False):
+                reserve = graph_pool + spec_extra + max(prefill_peak, decode_peak)
+            else:
+                reserve = spec_extra + max(prefill_peak, decode_peak)
         else:
             reserve = graph_pool + max(prefill_peak, decode_peak)
         if self.enable_log:
@@ -582,8 +593,16 @@ class ModelRunner:
                     "received KV cache offload ops but offload is not configured")
             self.kv_offload.execute(kv_offload_ops)
         if self.spec is not None and self.spec.enabled:
-            return (self._spec_run_prefill(seqs) if is_prefill
-                    else self._spec_run_decode(seqs))
+            if is_prefill:
+                # Keep the MTP prefill pass even when the decode batch is
+                # disabled: it populates the draft KV cache so prompt blocks
+                # stay valid for prefix-cache reuse by later requests.
+                return self._spec_run_prefill(seqs)
+            if not any(seq.spec_disabled for seq in seqs):
+                return self._spec_run_decode(seqs)
+            # Concurrent fallback: decode on the ordinary CUDA graph path.
+            # Scheduler has already stopped hashing these blocks into the
+            # prefix cache because the MTP layer cache is not updated here.
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
         penalty_active = any(self._penalty_active(seq) for seq in seqs)
         full_vocab = any(self._needs_full_vocab_sampling(seq) for seq in seqs)

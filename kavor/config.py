@@ -126,6 +126,10 @@ class Config:
     speculative_method: str = "none"
     speculative_num_tokens: int = 0
     speculative_draft_logit_scale: float | None = None
+    # 并发 decode 批量上限:活跃序列数超过该值时,decode 回退到普通 CUDA Graph
+    # 路径(MTP verify 会把目标模型行数放大 K+1 倍,MoE 专家去重变差反而拖慢
+    # 并发吞吐);单请求/小批量保持投机解码。0 表示不自动关闭。
+    speculative_max_batch_size: int = 1
 
     # Qwen4 PLE 的 n-gram 大码表默认常驻 CPU;打开后不分配常驻表,查表时直接按行
     # 读取模型目录里的 safetensors 分片文件(需要模型目录在 SSD 上且服务期间不被改动)。
@@ -185,6 +189,8 @@ class Config:
         assert self.mm_cache_size_gb >= 0, "mm_cache_size_gb must be non-negative"
         if self.decode_steps_per_prefill < 0:
             raise ValueError("decode_steps_per_prefill must be non-negative")
+        if self.speculative_max_batch_size < 0:
+            raise ValueError("speculative_max_batch_size must be non-negative")
         if self.kv_offload_cpu_gb < 0:
             raise ValueError("kv_offload_cpu_gb must be non-negative")
         if self.kv_offload_disk_gb < 0:
@@ -373,6 +379,7 @@ class Config:
             f"speculative_method={self.speculative_method}, "
             f"speculative_num_tokens={self.speculative_num_tokens}, "
             f"speculative_draft_logit_scale={self.speculative_draft_logit_scale}, "
+            f"speculative_max_batch_size={self.speculative_max_batch_size}, "
             f"ngram_disk_offload={self.ngram_disk_offload}, "
             f"kv_offload_cpu_gb={self.kv_offload_cpu_gb}, "
             f"kv_offload_disk_gb={self.kv_offload_disk_gb}, "

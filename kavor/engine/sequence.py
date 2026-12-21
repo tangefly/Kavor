@@ -79,6 +79,11 @@ class Sequence:
         # Number of speculative draft tokens to verify in this decode step
         # (set by the scheduler; 0 disables speculation for the request/step).
         self.spec_num_tokens = 0
+        # Sticky per-request switch: once a batch exceeds
+        # speculative_max_batch_size the request decodes on the ordinary graph
+        # path until it finishes (its decode-only KV blocks are not added to
+        # prefix cache because the MTP layer cache was not updated for them).
+        self.spec_disabled = False
         self.is_prefill = True
         self.block_table = []   # 逻辑块到物理块的映射，逻辑号 i，物理号 self.block_table[i]
         self.state_block_ids: list[int] | None = None
@@ -161,7 +166,7 @@ class Sequence:
             self.state_block_ids, self.state_copy_src, self.seq_id,
             self.temperature, self.top_p, self.top_k, self.min_p,
             self.repetition_penalty, self.presence_penalty, self.frequency_penalty,
-            self.spec_num_tokens,
+            self.spec_num_tokens, self.spec_disabled,
         )
 
     def __setstate__(self, state):
@@ -170,7 +175,8 @@ class Sequence:
          self.state_block_ids, self.state_copy_src, self.seq_id,
          self.temperature, self.top_p, self.top_k, self.min_p,
          self.repetition_penalty, self.presence_penalty,
-         self.frequency_penalty, self.spec_num_tokens) = state
+         self.frequency_penalty, self.spec_num_tokens,
+         self.spec_disabled) = state
         self.is_prefill = isinstance(last_state, list)
         self.mm_inputs = mm_inputs
         self.stats = None       # 统计只在引擎侧收集,worker 副本不需要

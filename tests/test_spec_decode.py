@@ -24,10 +24,73 @@ def spec_config(make_config, **overrides):
 def test_sequence_spec_num_tokens_pickle_roundtrip(make_seq):
     seq = make_seq([1, 2, 3], max_tokens=8)
     seq.spec_num_tokens = 3
+    seq.spec_disabled = True
     seq.is_prefill = False
     seq.append_token(4)
     data = pickle.loads(pickle.dumps(seq))
     assert data.spec_num_tokens == 3
+    assert data.spec_disabled is True
+
+
+def test_scheduler_disables_spec_above_batch_limit_until_idle(
+        make_seq, make_config):
+    sched = Scheduler(spec_config(
+        make_config, speculative_max_batch_size=1))
+    seq_a = make_seq(list(range(4)), max_tokens=2)
+    seq_b = make_seq(list(range(4)), max_tokens=2)
+    sched.add(seq_a)
+    sched.add(seq_b)
+
+    batch, is_prefill = sched.schedule()
+    assert is_prefill and set(batch) == {seq_a, seq_b}
+    sched.postprocess(batch, [5, 5], True)
+    assert seq_a.status == SequenceStatus.RUNNING
+    assert seq_b.status == SequenceStatus.RUNNING
+
+    # Active count 2 > limit 1 -> both requests permanently leave MTP.
+    batch, is_prefill = sched.schedule()
+    assert not is_prefill and set(batch) == {seq_a, seq_b}
+    assert seq_a.spec_disabled and seq_b.spec_disabled
+    assert seq_a.spec_num_tokens == 0 and seq_b.spec_num_tokens == 0
+    sched.postprocess(batch, [6, 7], False)
+    assert sched.is_finished()
+
+    # Once fully idle, a new single request gets MTP again.
+    seq_c = make_seq(list(range(4)), max_tokens=8)
+    sched.add(seq_c)
+    batch, is_prefill = sched.schedule()
+    assert is_prefill and batch == [seq_c]
+    sched.postprocess(batch, [5], True)
+    batch, is_prefill = sched.schedule()
+    assert not is_prefill and batch == [seq_c]
+    assert not seq_c.spec_disabled
+    assert seq_c.spec_num_tokens == 3
+
+
+def test_disabled_decode_skips_prefix_cache_hashing(
+        make_seq, make_config, monkeypatch):
+    sched = Scheduler(spec_config(make_config))
+    seq = make_seq(list(range(4)), max_tokens=8)
+    sched.add(seq)
+    batch, _ = sched.schedule()
+    sched.postprocess(batch, [5], True)
+
+    calls = []
+    orig_hash = sched.block_manager.hash_blocks
+    monkeypatch.setattr(
+        sched.block_manager, "hash_blocks",
+        lambda s: (calls.append(s.seq_id), orig_hash(s))[1])
+    seq.spec_disabled = True
+    seq.is_prefill = False
+    seq.num_scheduled_tokens = 1
+    sched.postprocess([seq], [6], False)
+    assert calls == []
+    # Blocks produced while decoding normally are hashed.
+    seq.spec_disabled = False
+    seq.is_prefill = False
+    seq.num_scheduled_tokens = 1
+    sched.postprocess([seq], [7], False)
+    assert calls == [seq.seq_id]
 
 
 def test_scheduler_spec_decode_reserves_and_commits_multiple_tokens(

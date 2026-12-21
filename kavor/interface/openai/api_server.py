@@ -470,6 +470,8 @@ def run(args: argparse.Namespace):
         pcie_frac=getattr(args, "pcie_frac", None),
         offload_deterministic=getattr(args, "offload_deterministic", False),
         speculative_config=getattr(args, "speculative_config", None),
+        speculative_max_batch_size=getattr(
+            args, "speculative_max_batch_size", 1),
     )
     app = build_app(args, engine)
     uvicorn.run(app, host=args.host, port=args.port)

@@ -54,6 +54,10 @@ def add_server_args(parser: argparse.ArgumentParser):
              'method="mtp" 时使用 checkpoint 自带的 MTP 权重;'
              '省略 num_speculative_tokens 时使用模型默认深度')
     parser.add_argument(
+        "--speculative-max-batch-size", type=int, default=1,
+        help="活跃序列数超过该值时自动关闭 MTP,decode 走普通 CUDA Graph 路径;"
+             "默认 1(只在单请求时用 MTP),0 表示始终开启 MTP")
+    parser.add_argument(
         "--expert-offload", action="store_true",
         help="MoE 专家权重放到主机内存,GPU 只保留有限 expert cache slot。"
              "mode=direct 时 GPU 通过 UVA 直接读取 pinned host 专家并支持整模型 "

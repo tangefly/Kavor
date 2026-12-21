@@ -33,6 +33,8 @@ class Scheduler:
         self.speculative_method = getattr(config, "speculative_method", "none")
         self.speculative_num_tokens = int(
             getattr(config, "speculative_num_tokens", 0) or 0)
+        self.speculative_max_batch_size = int(
+            getattr(config, "speculative_max_batch_size", 0) or 0)
         self.kv_offload = None
         if self.disable_kv_cache:
             # 无 KV cache:没有页池,也就没有块管理;每步都要装下整条序列
@@ -138,6 +140,25 @@ class Scheduler:
             self._decode_steps_left = self.decode_steps_per_prefill
         return scheduled_seqs, True
 
+    def _maybe_disable_spec(self):
+        """Stick the whole active set to the ordinary path above the batch cap.
+
+        MTP verify processes K+1 target rows per sequence, multiplying MoE
+        expert traffic at concurrency; also, requests that share a batch with a
+        disabled request must switch too so the path stays uniform and MTP KV
+        state never becomes stale mid-batch. Sticky until all requests finish.
+        """
+        if self.speculative_method != "mtp":
+            return
+        active = list(self.running) + list(self.waiting)
+        if not active:
+            return
+        if (any(seq.spec_disabled for seq in active)
+                or (self.speculative_max_batch_size > 0
+                    and len(active) > self.speculative_max_batch_size)):
+            for seq in active:
+                seq.spec_disabled = True
+
     def _schedule_fallback(self, prefill_fn) -> tuple[list[Sequence], bool]:
         """Prefill first, then decode; retry prefill after a self-preempt."""
         batch = prefill_fn()
@@ -177,6 +198,7 @@ class Scheduler:
         return self._schedule_fallback(self._schedule_prefill_linear)
 
     def _schedule_prefill_linear(self) -> list[Sequence]:
+        self._maybe_disable_spec()
         scheduled_seqs: list[Sequence] = []
         num_batched_tokens = 0
 
@@ -243,6 +265,7 @@ class Scheduler:
         return self._schedule_fallback(self._schedule_prefill_full)
 
     def _schedule_prefill_full(self) -> list[Sequence]:
+        self._maybe_disable_spec()
         scheduled_seqs: list[Sequence] = []
         num_batched_tokens = 0
 
@@ -287,7 +310,8 @@ class Scheduler:
     def _spec_decode_tokens(self, seq: Sequence) -> int:
         """Speculative draft count for a decode step (0 disables)."""
         if (self.speculative_method != "mtp"
-                or self.speculative_num_tokens <= 0):
+                or self.speculative_num_tokens <= 0
+                or seq.spec_disabled):
             return 0
         if self._penalty_active(seq):
             return 0
@@ -309,6 +333,7 @@ class Scheduler:
                 or seq.frequency_penalty != 0.0)
 
     def _schedule_decode(self):
+        self._maybe_disable_spec()
         scheduled_seqs: list[Sequence] = []
         while self.running and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.running.popleft()
@@ -345,6 +370,10 @@ class Scheduler:
         # the batch; use the conservative common draft count.
         if self.speculative_method == "mtp":
             common = min(seq.spec_num_tokens for seq in scheduled_seqs)
+            if common == 0 and any(
+                    seq.spec_disabled for seq in scheduled_seqs):
+                for seq in scheduled_seqs:
+                    seq.spec_disabled = True
             for seq in scheduled_seqs:
                 seq.spec_num_tokens = common
         self.running.extendleft(reversed(scheduled_seqs))
@@ -366,7 +395,12 @@ class Scheduler:
             self.postprocess_spec_decode(seqs, token_ids)
             return
         for seq, token_id in zip(seqs, token_ids):
-            self.block_manager.hash_blocks(seq)
+            # Non-spec decode does not update the MTP layer's KV cache, so
+            # blocks produced in that mode must not enter prefix cache. Prefill
+            # still runs the MTP pass and remains cacheable.
+            disabled_decode = (not is_prefill) and seq.spec_disabled
+            if not disabled_decode:
+                self.block_manager.hash_blocks(seq)
             self.block_manager.release_state_copy(seq)    # 这一步 forward 前该发的 copy 已经发过
             seq.num_cached_tokens += seq.num_scheduled_tokens
             seq.num_scheduled_tokens = 0
@@ -377,7 +411,8 @@ class Scheduler:
             seq.append_token(token_id)
             finished = ((not seq.ignore_eos and token_id in self.eos_ids)
                         or seq.num_completion_tokens == seq.max_tokens)
-            if is_prefill or self.snapshot_decode_states:
+            if is_prefill or (self.snapshot_decode_states
+                              and not disabled_decode):
                 self.block_manager.cache_linear_state(seq, rotate=not finished)
             if finished:
                 seq.status = SequenceStatus.FINISHED
