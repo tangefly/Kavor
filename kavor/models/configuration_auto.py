@@ -52,6 +52,9 @@ class AutoConfig:
 
     @classmethod
     def from_pretrained(cls, model_dir: str, trust_remote_code: bool = True, **kwargs):
+        from .gguf_loader import is_gguf_path, load_gguf_config
+        if is_gguf_path(model_dir):
+            return load_gguf_config(model_dir)
         config_dict = read_model_config(model_dir)
         model_type = config_dict.get("model_type")
 
@@ -101,6 +104,9 @@ def read_model_config(model_dir: str) -> dict:
 
 def read_model_type(model_dir: str) -> str:
     """Read only model_type, without building a config object (for the parser registry)."""
+    from .gguf_loader import is_gguf_path, read_gguf_model_type
+    if is_gguf_path(model_dir):
+        return read_gguf_model_type(model_dir)
     return read_model_config(model_dir).get("model_type")
 
 

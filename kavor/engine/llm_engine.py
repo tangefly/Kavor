@@ -70,8 +70,24 @@ class LLMEngine:
         
         try:
             self.model_runner = ModelRunner(self.config, 0, self.events)
+            from kavor.models.gguf_loader import resolve_gguf_file
+            gguf_file = resolve_gguf_file(self.config.model)
             tekken_path = os.path.join(self.config.model, "tekken.json")
-            if os.path.isfile(tekken_path) and not os.path.isfile(
+            if gguf_file is not None:
+                # GGUF embeds the vocabulary/merges; transformers builds the fast tokenizer from it.
+                self.tokenizer = AutoTokenizer.from_pretrained(
+                    os.path.dirname(os.path.abspath(gguf_file)),
+                    gguf_file=os.path.basename(gguf_file),
+                    use_fast=True,
+                    trust_remote_code=self.config.trust_remote_code,
+                )
+                from kavor.models.gguf_loader import register_gguf_special_tokens
+                extra = register_gguf_special_tokens(self.tokenizer, gguf_file)
+                logger.info("GGUF tokenizer: registered %d extra special tokens%s",
+                            len(extra),
+                            f" ({', '.join(extra[:6])}{', ...' if len(extra) > 6 else ''})"
+                            if extra else "")
+            elif os.path.isfile(tekken_path) and not os.path.isfile(
                     os.path.join(self.config.model, "tokenizer_config.json")):
                 self.tokenizer = TekkenTokenizer(tekken_path)
             else:

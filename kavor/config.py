@@ -33,6 +33,11 @@ def free_port() -> int:
 def load_generation_config(model_dir: str) -> dict:
     """Read optional generation_config.json (model author's sampling defaults)."""
     path = os.path.join(model_dir, "generation_config.json")
+    if not os.path.isfile(path) and model_dir.lower().endswith(".gguf"):
+        # A .gguf file carries its weights/config/tokenizer; the optional
+        # generation_config.json sits next to it in the model directory.
+        path = os.path.join(
+            os.path.dirname(os.path.abspath(model_dir)), "generation_config.json")
     if not os.path.isfile(path):
         return {}
     try:
@@ -182,7 +187,8 @@ class Config:
     trust_remote_code: bool = True
 
     def __post_init__(self):
-        if not os.path.isdir(self.model):
+        if not os.path.isdir(self.model) and not (
+                os.path.isfile(self.model) and self.model.lower().endswith(".gguf")):
             raise RuntimeError(f"Model not found: {self.model}")
 
         assert self.kvcache_block_size % 256 == 0
@@ -268,9 +274,9 @@ class Config:
         self.hf_config = AutoConfig.from_pretrained(
             self.model, trust_remote_code=self.trust_remote_code)
 
-        if getattr(self.hf_config, "vision_config", None):
+        if getattr(self.hf_config, "text_config", None) is not None:
             self.text_config = self.hf_config.text_config
-            self.vision_config = self.hf_config.vision_config
+            self.vision_config = getattr(self.hf_config, "vision_config", None)
         else:
             self.text_config = self.hf_config
 

@@ -26,9 +26,13 @@ class AutoModelForCausalLM:
         **kwargs,
     ):
         model_class = cls.get_model_class(hfconfig)
-        hfconfig.quant_config = Fp8Config.from_config(
+        quant_config = Fp8Config.from_config(
             getattr(hfconfig, "quantization_config", None)
         )
+        if quant_config is None and getattr(hfconfig, "_gguf_file", None):
+            from kavor.layers.quant.gguf import GgufQuantConfig
+            quant_config = GgufQuantConfig.from_gguf(hfconfig._gguf_file)
+        hfconfig.quant_config = quant_config
         model = model_class(hfconfig)
         if "load_weight" in type(model).__dict__:
             model.load_weight(model, hfconfig.name_or_path, use_tqdm)
@@ -40,6 +44,9 @@ class AutoModelForCausalLM:
         from kavor.layers.quant.fp8 import enable_decode_fp8
         enable_decode_fp8(model)
         cls._prepare_quantized_layers(model)
+        finalize_model = getattr(quant_config, "finalize_model", None)
+        if finalize_model is not None:
+            finalize_model(model)
         return model
 
     @classmethod
@@ -185,12 +192,45 @@ class AutoModelForCausalLM:
         return cls._assign_weights(model, state_dict.items(), packed_modules_mapping)
 
     @classmethod
+    def _load_gguf(
+        cls: type["AutoModelForCausalLM"],
+        model: nn.Module,
+        file: str,
+        use_tqdm: bool,
+    ) -> None:
+        from .gguf_loader import iter_gguf_weights, native_lm_head_spec
+
+        # Decode-only INT8 copies would duplicate the bf16 part of a GGUF model.
+        model.disable_decode_fp8 = True
+        spec = native_lm_head_spec(file)
+        head = getattr(model, "lm_head", None)
+        if spec is not None and head is not None and hasattr(head, "weight"):
+            old = head.weight
+            weight = nn.Parameter(
+                torch.empty(spec["rows"], spec["row_bytes"],
+                            dtype=torch.uint8, device=old.device),
+                requires_grad=False,
+            )
+            head.weight = weight
+            head._gguf_q3k = spec
+        packed_modules_mapping = getattr(model, "packed_modules_mapping", {})
+        loaded, skipped = cls._assign_weights(
+            model, iter_gguf_weights(file, use_tqdm=use_tqdm), packed_modules_mapping)
+        cls._log_skipped(model, skipped)
+        cls._check_all_loaded(model, loaded)
+
+    @classmethod
     def load_weight(
         cls: type["AutoModelForCausalLM"],
         model: nn.Module,
         path: str,
         use_tqdm: bool,
     ):
+        from .gguf_loader import resolve_gguf_file
+        gguf_file = resolve_gguf_file(path)
+        if gguf_file is not None:
+            return cls._load_gguf(model, gguf_file, use_tqdm)
+
         packed_modules_mapping = getattr(model, "packed_modules_mapping", {})
 
         files = sorted(glob(os.path.join(path, "*.safetensors")))

@@ -307,8 +307,10 @@ def build_app(args: argparse.Namespace, engine: AsyncEngine) -> FastAPI:
         if not req.prompt:
             raise HTTPException(status_code=400, detail="prompt 不能为空")
         request_id = req.request_id or uuid.uuid4().hex
+        token_ids = app.state.engine.tokenizer.encode(req.prompt)
+        inputs = PromptInputs(token_ids=token_ids, prompt=req.prompt)
         queue = await app.state.engine.add_request(
-            request_id, req.prompt,
+            request_id, inputs,
             to_sampling_params(req, app.state.args, app.state.engine))
 
         if req.stream:

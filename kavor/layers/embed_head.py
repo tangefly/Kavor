@@ -65,6 +65,28 @@ class ParallelLMHead(VocabParallelEmbedding):
         if context.is_prefill:
             last_indices = context.cu_seqlens_q[1:] - 1
             x = x[last_indices].contiguous()
+        gguf_spec = getattr(self, "_gguf_q3k", None)
+        if gguf_spec is not None and x.is_cuda:
+            from kavor.kernels.gguf_native import (
+                gemv_dp4a,
+                gemv_dp4a_batched,
+                quant_q8,
+            )
+            orig_shape = x.shape[:-1]
+            k = x.shape[-1]
+            x2 = x.reshape(-1, k)
+            if x2.dtype != torch.bfloat16:
+                x2 = x2.to(torch.bfloat16)
+            if not x2.is_contiguous():
+                x2 = x2.contiguous()
+            xq, xs = quant_q8(x2)
+            m = x2.shape[0]
+            if m == 1:
+                y = gemv_dp4a(xq, xs, self.weight, gguf_spec["qtype_id"], None)
+            else:
+                y = gemv_dp4a_batched(
+                    xq, xs, self.weight, gguf_spec["qtype_id"], None, m)
+            return y.view(*orig_shape, self.weight.shape[0])
         fp8_weight = getattr(self, "_fp8_weight", None)
         if (fp8_weight is not None and x.is_cuda and x.shape[0] <= 64):
             from kavor.kernels.fp8.decode_gemm import decode_fp8_linear

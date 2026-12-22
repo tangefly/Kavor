@@ -1247,8 +1247,10 @@ class Qwen3_5Model(nn.Module):
         super().__init__()
         self.config = config
         language_model_only = bool(getattr(config, "language_model_only", False))
+        vision_config = getattr(config, "vision_config", None)
         self.visual = (
-            None if language_model_only else Qwen3_5VisionModel(config.vision_config))
+            None if (language_model_only or vision_config is None)
+            else Qwen3_5VisionModel(vision_config))
         self.language_model = Qwen3_5TextModel(
             config.text_config, quant_config, f"{prefix}.language_model")
         self.rope_deltas = None

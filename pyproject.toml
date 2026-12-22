@@ -38,6 +38,7 @@ kavor = [
     "csrc/quantization/marlin/*.md",
     "csrc/quantization/marlin/LICENSE.vllm",
     "csrc/quantization/marlin/NOTICE",
+    "csrc/gguf/*.cu",
 ]
 
 [tool.ruff]

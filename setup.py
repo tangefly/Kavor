@@ -38,6 +38,7 @@ BASE_REQUIREMENTS = [
     "numpy>=1.26,<3",
     "pillow>=10.0.1",
     "safetensors>=0.8.0",
+    "gguf>=0.19.0",
     "tqdm>=4.66",
     "pydantic>=2.6",
     "fastapi>=0.115",
