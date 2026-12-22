@@ -1,5 +1,6 @@
 import torch
 
+from kavor.hardware import get_device_spec
 from kavor.utils.logger import logger
 
 _gemm = None
@@ -22,11 +23,11 @@ def flashinfer_available() -> bool:
     _checked = True
     try:
         gemm = _load_gemm()
-        major = torch.cuda.get_device_capability()[0]
-        if major != 9:
+        hw = get_device_spec()
+        if not hw.supports_fp8 or hw.capability is None or hw.capability[0] != 9:
             logger.info(
-                "FlashInfer FP8 block GEMM requires SM90, current SM%d0; falling back to Triton",
-                major)
+                "FlashInfer FP8 block GEMM requires SM90, current %s; falling back to Triton",
+                "cpu" if hw.capability is None else f"SM{hw.capability[0]}{hw.capability[1]}")
             return False
         _gemm = gemm
         _available = True

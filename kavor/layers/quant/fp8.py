@@ -460,6 +460,97 @@ def enable_decode_fp8(model: nn.Module) -> None:
             module._decode_fp8_weight = q
             module._decode_fp8_scale = scale
             module.quant_method = DecodeInt8LinearMethod(method)
+        # Fuse each GDN block's already-quantized qkv+z projections into one
+        # INT8 GEMM, and optionally merge its two BF16 gate projections (a/b)
+        # into one BF16 linear.  Both keep the exact arithmetic path of the
+        # original per-projection calls (verified bitwise) while cutting
+        # launches and improving weight-streaming efficiency on Hopper.
+        disable_gdn_fuse = os.environ.get("KAVOR_DISABLE_FUSED_GDN", "") not in ("", "0")
+        for name, module in model.named_modules():
+            if disable_gdn_fuse:
+                break
+            if not all(hasattr(module, attr) for attr in (
+                    "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b")):
+                continue
+            if not all(hasattr(module, attr) for attr in (
+                    "conv_dim", "value_dim", "num_v_heads", "decode")):
+                continue
+            if only and not any(tok in name for tok in only.split(",")):
+                continue
+            if skip and any(tok in name for tok in skip.split(",")):
+                continue
+            qkv_z = [module.in_proj_qkv, module.in_proj_z]
+            a_b = [module.in_proj_a, module.in_proj_b]
+            if any(getattr(sub, "bias", None) is not None for sub in qkv_z + a_b):
+                continue
+            parts = []
+            ok = True
+            for sub in qkv_z:
+                w = getattr(sub, "_decode_fp8_weight", None)
+                sc = getattr(sub, "_decode_fp8_scale", None)
+                if w is None or sc is None:
+                    ok = False
+                    break
+                rows = int(sub.weight.shape[0])
+                parts.append((w, sc, rows))
+            if ok:
+                fused_w = torch.cat([p[0] for p in parts], dim=0).contiguous()
+                fused_s = torch.cat([p[1] for p in parts], dim=0).contiguous()
+                widths = tuple(p[2] for p in parts)
+                module._fused_decode_proj = (fused_w, fused_s, widths, widths)
+                for sub in qkv_z:
+                    if hasattr(sub, "_decode_fp8_weight"):
+                        delattr(sub, "_decode_fp8_weight")
+                    if hasattr(sub, "_decode_fp8_scale"):
+                        delattr(sub, "_decode_fp8_scale")
+            wa = getattr(module.in_proj_a, "weight", None)
+            wb = getattr(module.in_proj_b, "weight", None)
+            if (isinstance(wa, nn.Parameter) and isinstance(wb, nn.Parameter)
+                    and wa.dim() == 2 and wb.dim() == 2
+                    and wa.shape[1] == wb.shape[1]
+                    and wa.dtype == torch.bfloat16 and wb.dtype == torch.bfloat16):
+                module._fused_decode_ab = torch.cat([wa.detach(), wb.detach()],
+                                                    dim=0).contiguous()
+                module._fused_decode_ab_widths = (
+                    int(wa.shape[0]), int(wb.shape[0]))
+        # Fuse PLE key/value projections into one INT8 GEMM.
+        disable_ple_fuse = os.environ.get("KAVOR_DISABLE_PLE_FUSED", "") not in ("", "0")
+        for name, module in model.named_modules():
+            if disable_ple_fuse:
+                break
+            key_proj = getattr(module, "key_proj", None)
+            value_proj = getattr(module, "value_proj", None)
+            if key_proj is None or value_proj is None:
+                continue
+            if not (hasattr(module, "norm_key") and hasattr(module, "norm_query")
+                    and hasattr(module, "hc_count")):
+                continue
+            if only and not any(tok in name for tok in only.split(",")):
+                continue
+            if skip and any(tok in name for tok in skip.split(",")):
+                continue
+            if (getattr(key_proj, "bias", None) is not None
+                    or getattr(value_proj, "bias", None) is not None):
+                continue
+            parts = []
+            ok = True
+            for sub in (key_proj, value_proj):
+                w = getattr(sub, "_decode_fp8_weight", None)
+                sc = getattr(sub, "_decode_fp8_scale", None)
+                if w is None or sc is None:
+                    ok = False
+                    break
+                parts.append((w, sc, int(sub.weight.shape[0])))
+            if ok:
+                fused_w = torch.cat([p[0] for p in parts], dim=0).contiguous()
+                fused_s = torch.cat([p[1] for p in parts], dim=0).contiguous()
+                widths = tuple(p[2] for p in parts)
+                module._fused_decode_kv = (fused_w, fused_s, widths)
+                for sub in (key_proj, value_proj):
+                    if hasattr(sub, "_decode_fp8_weight"):
+                        delattr(sub, "_decode_fp8_weight")
+                    if hasattr(sub, "_decode_fp8_scale"):
+                        delattr(sub, "_decode_fp8_scale")
         # HC (hyper-connection) fused decode path reads raw replicated weights;
         # attach per-row INT8 copies for the small-batch fused kernels.
         def _quantize_rows(w):

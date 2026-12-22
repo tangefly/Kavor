@@ -15,6 +15,8 @@ the checkpoint's MXFP8 weight + dynamic MXFP8 activation reference.
 import torch
 import torch.nn.functional as F
 
+from kavor.kernels.device_configs import mxfp8_tile_config
+
 try:
     import triton
     import triton.language as tl
@@ -129,28 +131,8 @@ if HAS_TRITON:
 
 
 def _pick_mxfp8_tile(M: int, N: int, K: int):
-    """Tile heuristic tuned on Ada (SM89) for both decode and prefill shapes."""
-    if M <= 16:
-        if N <= 512:
-            bn, bk, warps, stages = 16, 128, 4, 3
-        elif N <= 2048:
-            bn, bk, warps, stages = 64, 128, 4, 3
-        else:
-            bn, bk, warps, stages = 64, 256, 4, 3
-        bm = 16
-    elif M <= 64:
-        bm, bn, bk, warps, stages = 32, 64, 128, 4, 3
-    elif M < 1024:
-        bm, bn, bk, warps, stages = 64, 64, 128, 4, 2
-    else:
-        bm = 64
-        bn = 128 if N >= 4096 or N <= 2560 else 64
-        bk, warps, stages = 128, 4, 2
-    while bn > 16 and N % bn:
-        bn //= 2
-    while bk > 32 and (K % bk or bk > K):
-        bk //= 2
-    return bm, bn, bk, warps, stages
+    """Tile heuristic selected by the active device profile (Ada/Hopper/...)."""
+    return mxfp8_tile_config(M, N, K)
 
 
 def _clamped_relu2_torch(x: torch.Tensor, clamp: float) -> torch.Tensor:

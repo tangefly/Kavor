@@ -6,6 +6,7 @@ from pathlib import Path
 
 import torch
 
+from kavor.hardware import get_device_spec
 from kavor.utils.logger import logger
 
 CSRC = Path(__file__).resolve().parents[2] / "csrc" / "quantization" / "marlin"
@@ -48,8 +49,10 @@ def _sources() -> list[str]:
 
 
 def _device_cc() -> tuple[int, int]:
-    major, minor = torch.cuda.get_device_capability()
-    return major, minor
+    cc = get_device_spec().capability
+    if cc is None:
+        raise RuntimeError("Marlin 需要 CUDA 设备")
+    return cc
 
 
 def _arch_flags() -> list[str]:

@@ -12,6 +12,7 @@ checkpoint 的专家是**按专家分散的 2D fp8 权重**
 (TP 切中间维),由 ``resolve_stacked_weight`` 接管这些 key。
 """
 
+import os
 import re
 
 import torch
@@ -20,10 +21,19 @@ import torch.nn.functional as F
 from torch import nn
 
 from kavor.kernels.activation import sigmoid_mul_add
-from kavor.kernels.moe import moe_topk_router
+from kavor.kernels.decode_gemv import (
+    moe_router_and_shared_gate,
+    router_shared_gate_supported,
+)
+from kavor.kernels.moe import (
+    moe_direct_fused_shared_eligible,
+    moe_forward_triton_direct_fused_shared,
+    moe_topk_router,
+)
 from kavor.layers.embed_head import ParallelLMHead, VocabParallelEmbedding
 from kavor.layers.linear import ReplicatedLinear
 from kavor.layers.quant.base import UnquantizedMoeMethod
+from kavor.utils.context import get_context
 from kavor.models.qwen3_5 import (
     Qwen3_5Attention,
     Qwen3_5ForCausalLM,
@@ -272,38 +282,93 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         self.tp_size = dist.get_world_size()
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self.tp_size == 1 or not hidden_states.is_cuda:
-            topk_weights, topk_ids = self.gate(hidden_states)
-            out = self.experts(hidden_states, topk_ids, topk_weights)
-            shared = self.shared_expert(hidden_states)
-            gate = self.shared_expert_gate(hidden_states)
-            # One fused pass for `out + shared * sigmoid(gate)`.
-            return sigmoid_mul_add(out, shared, gate)
+        ctx = get_context()
+        use_fused_gate = (
+            hidden_states.is_cuda and hidden_states.shape[0] <= 16
+            and not ctx.is_prefill
+            and router_shared_gate_supported(
+                hidden_states, self.gate.weight, self.shared_expert_gate.weight))
+        overlap = (
+            hidden_states.is_cuda
+            and (self.tp_size > 1
+                 or os.environ.get("KAVOR_ENABLE_MOE_OVERLAP", "") not in ("", "0"))
+            and os.environ.get("KAVOR_DISABLE_MOE_OVERLAP", "") in ("", "0"))
 
-        # The shared expert only depends on the input, so run it on a side
-        # stream while the routed experts execute on the main stream; merge its
-        # partial sum into the routed one and reduce once.
-        stream, ready, done = _aux_stream(hidden_states.device)
-        main = torch.cuda.current_stream()
-        ready.record(main)
-        with torch.cuda.stream(stream):
-            stream.wait_event(ready)
-            shared = self.shared_expert(hidden_states)
-            done.record(stream)
-
-        # The gate is replicated across ranks, so it can be folded into each
-        # rank's partial sum before the all_reduce. The wait event is passed
-        # into the experts call so it is inserted between the down GEMM and the
-        # unpermute pass: the shared expert keeps overlapping the routed GEMMs,
-        # while the fused unpermute pass adds `shared * sigmoid(gate)` itself.
-        gate = self.shared_expert_gate(hidden_states)
-        topk_weights, topk_ids = self.gate(hidden_states)
-        out = self.experts(
-            hidden_states, topk_ids, topk_weights, reduce_results=False,
-            shared=shared, shared_gate=gate, wait_event=done)
-        dist.all_reduce(out)
+        if overlap:
+            # The shared expert only depends on the input, so run it on a side
+            # stream while the routed experts execute on the main stream.  The
+            # wait event is inserted before the unpermute kernel, which also
+            # folds `shared * sigmoid(gate)` into its store.
+            stream, ready, done = _aux_stream(hidden_states.device)
+            main = torch.cuda.current_stream()
+            ready.record(main)
+            with torch.cuda.stream(stream):
+                stream.wait_event(ready)
+                shared = self.shared_expert(hidden_states)
+                done.record(stream)
+            if use_fused_gate:
+                logits, gate = moe_router_and_shared_gate(
+                    hidden_states, self.gate.weight,
+                    self.shared_expert_gate.weight)
+                topk_weights, topk_ids = moe_topk_router(
+                    logits, self.gate.top_k)
+            else:
+                gate = self.shared_expert_gate(hidden_states)
+                topk_weights, topk_ids = self.gate(hidden_states)
+            out = self.experts(
+                hidden_states, topk_ids, topk_weights, reduce_results=False,
+                shared=shared, shared_gate=gate, wait_event=done)
+        else:
+            # Single-stream TP=1: avoid CUDA-graph cross-stream event nodes
+            # (they add replay gaps that outweigh the shared-expert overlap).
+            if use_fused_gate:
+                logits, gate = moe_router_and_shared_gate(
+                    hidden_states, self.gate.weight,
+                    self.shared_expert_gate.weight)
+                topk_weights, topk_ids = moe_topk_router(
+                    logits, self.gate.top_k)
+            else:
+                gate = self.shared_expert_gate(hidden_states)
+                topk_weights, topk_ids = self.gate(hidden_states)
+            fused_shared = False
+            if (use_fused_gate and hidden_states.is_cuda
+                    and getattr(self.experts, "expert_store", None) is None):
+                exp = self.experts
+                e_gu = getattr(exp, "gate_up_proj", None)
+                e_gu_s = getattr(exp, "gate_up_scale_inv", None)
+                e_dn = getattr(exp, "down_proj", None)
+                e_dn_s = getattr(exp, "down_scale_inv", None)
+                s_gu_mod = getattr(self.shared_expert, "gate_up_proj", None)
+                s_dn_mod = getattr(self.shared_expert, "down_proj", None)
+                s_gu = getattr(s_gu_mod, "_decode_fp8_weight", None)
+                s_gu_s = getattr(s_gu_mod, "_decode_fp8_scale", None)
+                s_dn = getattr(s_dn_mod, "_decode_fp8_weight", None)
+                s_dn_s = getattr(s_dn_mod, "_decode_fp8_scale", None)
+                if (e_gu is not None and e_gu_s is not None
+                        and e_dn is not None and e_dn_s is not None
+                        and moe_direct_fused_shared_eligible(
+                            hidden_states, topk_ids, topk_weights,
+                            e_gu, e_gu_s, e_dn, e_dn_s,
+                            s_gu, s_gu_s, s_dn, s_dn_s, gate)):
+                    out = moe_forward_triton_direct_fused_shared(
+                        hidden_states, topk_ids, topk_weights,
+                        e_gu, e_gu_s, e_dn, e_dn_s,
+                        s_gu, s_gu_s, s_dn, s_dn_s, gate)
+                    fused_shared = True
+            if not fused_shared:
+                shared = self.shared_expert(hidden_states)
+                if hidden_states.is_cuda:
+                    out = self.experts(
+                        hidden_states, topk_ids, topk_weights,
+                        reduce_results=False, shared=shared, shared_gate=gate)
+                else:
+                    out = self.experts(
+                        hidden_states, topk_ids, topk_weights,
+                        reduce_results=False)
+                    out = sigmoid_mul_add(out, shared, gate)
+        if self.tp_size > 1:
+            dist.all_reduce(out)
         return out
-
 
 class Qwen3_5MoeDecoderLayer(nn.Module):
     """和 dense 版唯一的差别:mlp 换成稀疏 MoE(每层都是 MoE,没有 dense 层)。"""

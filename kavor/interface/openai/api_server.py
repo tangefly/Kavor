@@ -445,7 +445,7 @@ def run(args: argparse.Namespace):
         enforce_eager=args.enforce_eager,
         trust_remote_code=args.trust_remote_code,
         snapshot_decode_states=getattr(args, "snapshot_decode_states", False),
-        ngram_disk_offload=getattr(args, "ngram_disk_offload", False),
+        ngram_disk_offload=getattr(args, "ngram_disk_offload", True),
         kv_offload_cpu_gb=getattr(args, "kv_offload_cpu_gb", 0.0),
         kv_offload_disk_gb=getattr(args, "kv_offload_disk_gb", 0.0),
         kv_offload_disk_dir=getattr(args, "kv_offload_disk_dir", None),

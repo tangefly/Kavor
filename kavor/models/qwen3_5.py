@@ -1,4 +1,5 @@
 import itertools
+import os
 from collections.abc import Callable
 
 import torch
@@ -17,14 +18,22 @@ from transformers.vision_utils import (
 )
 
 from kavor.kernels.activation import SiluAndMul
+from kavor.kernels.capture_ops import capture_gdn, capture_gdn_supported
+from kavor.kernels.decode_gemv import bf16_gemv_linear, bf16_gemv_supported
+from kavor.kernels.device_configs import decode_gemm_config
+from kavor.kernels.fp8.decode_gemm import decode_fp8_linear_tail
 from kavor.kernels.attention.causal_conv1d import (
     causal_conv1d_update_inplace,
     varlen_causal_conv1d,
     varlen_causal_conv1d_qkv_l2norm,
+    varlen_causal_conv1d_qkv_l2norm_pool,
     varlen_conv_state_update,
 )
 from kavor.kernels.attention.flash_attention_kvcache import Attention
-from kavor.kernels.attention.gated_delta_rule import fused_recurrent_gdn_decode
+from kavor.kernels.attention.gated_delta_rule import (
+    fused_recurrent_gdn_decode,
+    fused_recurrent_gdn_verify,
+)
 from kavor.kernels.layernorm import (
     RMSNorm,
     RMSNormGated,
@@ -310,9 +319,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         batch_size: int,
         seq_len: int,
     ) -> torch.Tensor:
-        """gated RMSNorm + out_proj: [B, T, num_v_heads, head_v_dim] -> [B, T, hidden]"""
-        core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
-        z = z.reshape(-1, self.head_v_dim)
+        """gated RMSNorm + out_proj: [B, T, num_v_heads, head_v_dim] -> [B, T, hidden].
+
+        Keeps the 3D [tokens, heads, head_dim] shape so a strided slice of the
+        fused qkv/z projection can be consumed without a contiguous copy.
+        """
+        core_attn_out = core_attn_out.reshape(
+            batch_size * seq_len, self.num_v_heads, self.head_v_dim)
+        z = z.reshape(batch_size * seq_len, self.num_v_heads, self.head_v_dim)
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
         return self.out_proj(core_attn_out)
@@ -341,17 +355,36 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         num_seqs = cu_q_t.numel() - 1
         total_tokens = hidden_states.shape[0]
 
-        # 1) 全 batch 一次投影
-        mixed_qkv = self.in_proj_qkv(hidden_states)                # [T, conv_dim] 卷积前的值
-        z = self.in_proj_z(hidden_states)                          # [T, value_dim]
-        beta = self.in_proj_b(hidden_states).sigmoid()             # [T, HV]
-        a = self.in_proj_a(hidden_states)                          # raw gate (fused in FLA)
+        # 1) 全 batch 一次投影。verify 步(is_prefill=False 但走 varlen prefill 路径)
+        # 同样走融合 INT8 投影,避免 4 个独立小 GEMV;真实 prefill 保持原 BF16 路径。
+        decode_style = (not context.is_prefill
+                        and hasattr(self, "_fused_decode_proj"))
+        b_raw = None
+        if decode_style:
+            mixed_qkv, z, a, b_raw = self._decode_projections(hidden_states)
+            beta = None
+        else:
+            mixed_qkv = self.in_proj_qkv(hidden_states)            # [T, conv_dim] 卷积前的值
+            z = self.in_proj_z(hidden_states)                      # [T, value_dim]
+            beta = self.in_proj_b(hidden_states).sigmoid()         # [T, HV]
+            a = self.in_proj_a(hidden_states)                      # raw gate (fused in FLA)
         store = getattr(context, "gdp_capture_store", None)
         capture_slot = getattr(self, "_capture_slot", None)
         if (context.verify_tokens and store is not None
                 and capture_slot is not None):
             # 验证步延迟写状态:保留恢复接受前缀所需的原始投影。
-            store.capture_gdn(capture_slot, mixed_qkv, a, beta)
+            if (decode_style and b_raw is not None
+                    and capture_gdn_supported(
+                        mixed_qkv, a, b_raw, self.conv_dim,
+                        self.num_v_heads, store)):
+                beta = capture_gdn(
+                    store, capture_slot, mixed_qkv, a, b_raw)
+            else:
+                if beta is None:
+                    beta = b_raw.sigmoid()
+                store.capture_gdn(capture_slot, mixed_qkv, a, beta)
+        elif beta is None:
+            beta = b_raw.sigmoid()
 
         # 2) conv:前缀序列的状态从池里取,fresh 序列补零;一个 kernel 卷完整个 batch。
         #    `has_prefix` 由调度侧在主机上算好:避免 per-layer `.any()` / `.max()`
@@ -361,15 +394,38 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         else:
             prefix_probe = (cu_k_t[1:] - cu_k_t[:-1]) > (cu_q_t[1:] - cu_q_t[:-1])
             has_prefix = bool(prefix_probe.any().item())
-        conv_states = mixed_qkv.new_zeros(num_seqs, self.conv_dim, kernel_size)
-        if has_prefix and slots_t is not None:
-            prefix = (cu_k_t[1:] - cu_k_t[:-1]) > (cu_q_t[1:] - cu_q_t[:-1])
-            gathered_conv = self.conv_pool[slots_t]
-            conv_states = torch.where(prefix[:, None, None], gathered_conv, conv_states)
         max_len = int(context.max_seqlen_q)
         if max_len <= 0:
             max_len = int((cu_q_t[1:] - cu_q_t[:-1]).max())
-        if self.conv1d.weight.dtype == torch.bfloat16 and self.key_dim % 128 == 0:
+        conv_fused_ok = (
+            self.conv1d.weight.dtype == torch.bfloat16
+            and self.key_dim % 128 == 0)
+        verify_pool_conv = (
+            context.verify_tokens and not context.is_prefill
+            and context.defer_linear_state
+            and has_prefix and slots_t is not None and conv_fused_ok
+            and self.conv_pool.stride(1) == kernel_size
+            and self.conv_pool.stride(2) == 1)
+        if verify_pool_conv:
+            # Verify windows always carry a prefix: read the conv state
+            # directly from the page pool instead of gather/where/zero-fill.
+            q_flat, k_flat, v_flat = varlen_causal_conv1d_qkv_l2norm_pool(
+                mixed_qkv, cu_q_t, self.conv_pool, slots_t,
+                self.conv1d.weight.view(self.conv_dim, self.conv_kernel_size),
+                self.conv1d.bias, self.activation,
+                self.key_dim, self.key_dim, self.value_dim,
+                eps=1e-6, max_len=max_len)
+            conv_states = None
+        else:
+            conv_states = mixed_qkv.new_zeros(num_seqs, self.conv_dim, kernel_size)
+            if has_prefix and slots_t is not None:
+                prefix = (cu_k_t[1:] - cu_k_t[:-1]) > (cu_q_t[1:] - cu_q_t[:-1])
+                gathered_conv = self.conv_pool[slots_t]
+                conv_states = torch.where(
+                    prefix[:, None, None], gathered_conv, conv_states)
+        if verify_pool_conv:
+            pass
+        elif conv_fused_ok:
             # Fused conv + split + contiguous + L2-norm of q/k heads in one kernel.
             q_flat, k_flat, v_flat = varlen_causal_conv1d_qkv_l2norm(
                 mixed_qkv, cu_q_t, conv_states,
@@ -393,6 +449,43 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             varlen_conv_state_update(
                 mixed_qkv, cu_q_t, conv_states, slots_t.contiguous(),
                 self.conv_pool)
+
+        # 3.5) Verify 步:每序列 W 个 token 用单 kernel recurrent 递推,替代
+        # FLA chunk 的 5 个 kernel;状态只读(accepted prefix 由 repair 写回)。
+        use_verify_recurrent = (
+            context.verify_tokens and not context.is_prefill
+            and context.defer_linear_state
+            and slots_t is not None and has_prefix
+            and self.conv1d.weight.dtype == torch.bfloat16
+            and self.key_dim % 128 == 0
+            and os.environ.get("KAVOR_DISABLE_GDN_VERIFY_RECURRENT", "") in ("", "0")
+        )
+        if use_verify_recurrent:
+            if context.cu_seqlens_q_host is not None:
+                qhost = context.cu_seqlens_q_host
+                lengths = [qhost[i + 1] - qhost[i] for i in range(len(qhost) - 1)]
+            else:
+                lengths = (cu_q_t[1:] - cu_q_t[:-1]).tolist()
+            use_verify_recurrent = (
+                bool(lengths) and max_len > 0
+                and all(length == max_len for length in lengths)
+                and total_tokens == num_seqs * max_len)
+        if use_verify_recurrent:
+            core_attn_out = fused_recurrent_gdn_verify(
+                q_flat.view(total_tokens, self.num_k_heads, self.head_k_dim),
+                k_flat.view(total_tokens, self.num_k_heads, self.head_k_dim),
+                v_flat.view(total_tokens, self.num_v_heads, self.head_v_dim),
+                a, beta,
+                self.recurrent_pool, slots_t,
+                self.A_log, self.dt_bias,
+                batch_size=num_seqs, sequence_width=max_len,
+                scale=self.head_k_dim ** -0.5,
+                use_qk_l2norm_in_kernel=False,
+            )
+            return self._finalize(
+                core_attn_out,
+                z.reshape(1, total_tokens, self.num_v_heads, self.head_v_dim),
+                1, total_tokens)[0]
 
         # 4) varlen chunk:初始状态只给有前缀的行,其余从零开始(同旧逻辑)
         initial_state = None
@@ -430,7 +523,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self.recurrent_pool[slots_t] = last_state
 
         return self._finalize(
-            core_attn_out, z.view(1, total_tokens, -1, self.head_v_dim), 1, total_tokens)[0]
+            core_attn_out, z.reshape(1, total_tokens, self.num_v_heads, self.head_v_dim),
+            1, total_tokens)[0]
 
     def _tail_conv_states(self, mixed_qkv, cu_t, old_states):
         """每序列的新 conv 状态:本段尾部 kernel_size 个输入 token;段长不足 kernel_size
@@ -509,9 +603,60 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         return torch.cat(outputs, dim=0)
 
+    def _decode_projections(self, hidden_states: torch.Tensor):
+        """qkv/z/a/b projections, using the fused decode INT8 weight when available."""
+        fused = getattr(self, "_fused_decode_proj", None)
+        ctx = get_context()
+        if (fused is not None and hidden_states.is_cuda
+                and hidden_states.shape[0] <= 64 and not ctx.is_prefill):
+            import torch.nn.functional as F
+            from kavor.kernels.fp8.decode_gemm import decode_fp8_linear
+            fused_w, fused_s, padded_widths, widths = fused
+            fused_ab = getattr(self, "_fused_decode_ab", None)
+            ab = None
+            use_tail = (
+                fused_ab is not None and hidden_states.shape[0] <= 16
+                and os.environ.get("KAVOR_DISABLE_GDN_AB_GEMV", "") in ("", "0")
+                and fused_ab.dtype == torch.bfloat16 and fused_ab.is_contiguous())
+            if use_tail:
+                cfg = decode_gemm_config(1, fused_w.shape[0], fused_w.shape[1])
+                use_tail = (fused_w.shape[0] % cfg.block_n == 0
+                            and fused_ab.shape[0] % cfg.block_n == 0)
+            if use_tail:
+                # One launch: qkv+z INT8 tiles + a/b bf16 tail tiles.
+                out, ab = decode_fp8_linear_tail(
+                    hidden_states, fused_w, fused_s, fused_ab)
+            else:
+                out = decode_fp8_linear(hidden_states, fused_w, fused_s)
+            chunks = out.split(padded_widths, dim=-1)
+            qkv, z = tuple(
+                chunk if chunk.shape[-1] == width else chunk.narrow(-1, 0, width)
+                for chunk, width in zip(chunks, widths))
+            if ab is not None:
+                aw, bw = self._fused_decode_ab_widths
+                a, b = ab.split((aw, bw), dim=-1)
+            elif fused_ab is not None:
+                if (os.environ.get("KAVOR_DISABLE_GDN_AB_GEMV", "") in ("", "0")
+                        and bf16_gemv_supported(hidden_states, fused_ab)):
+                    ab = bf16_gemv_linear(hidden_states, fused_ab)
+                else:
+                    ab = F.linear(hidden_states, fused_ab)
+                aw, bw = self._fused_decode_ab_widths
+                a, b = ab.split((aw, bw), dim=-1)
+            else:
+                a = self.in_proj_a(hidden_states)
+                b = self.in_proj_b(hidden_states)
+            return qkv, z, a, b
+        return (
+            self.in_proj_qkv(hidden_states),
+            self.in_proj_z(hidden_states),
+            self.in_proj_a(hidden_states),
+            self.in_proj_b(hidden_states),
+        )
+
     def decode(self, hidden_states: torch.Tensor) -> torch.Tensor:
         slot_ids = self.get_linear_slot_ids()                      # [B] 本组的状态块 id
-        mixed_qkv = self.in_proj_qkv(hidden_states)                # [B, conv_dim]
+        mixed_qkv, z, a, b = self._decode_projections(hidden_states)
         # 单 kernel:conv(+silu) + conv 状态按 slot 原地前移,替代
         # gather + cat + copy_ + conv1d + silu + scatter 六步
         mixed_qkv = causal_conv1d_update_inplace(
@@ -524,9 +669,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
 
         query, key_states, value = self._split_qkv(mixed_qkv.unsqueeze(1))
-        z = self.in_proj_z(hidden_states).reshape(-1, 1, self.num_v_heads, self.head_v_dim)
-        a = self.in_proj_a(hidden_states).view(-1, 1, self.num_v_heads)
-        b = self.in_proj_b(hidden_states).view(-1, 1, self.num_v_heads)
+        z = z.view(-1, self.num_v_heads, self.head_v_dim)
+        a = a.view(-1, 1, self.num_v_heads)
+        b = b.view(-1, 1, self.num_v_heads)
 
         # GDN 单步:状态池原地更新 + gate(a/b 的 softplus/sigmoid)核内计算
         core_attn_out = fused_recurrent_gdn_decode(

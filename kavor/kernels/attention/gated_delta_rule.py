@@ -5,6 +5,8 @@ import triton.language as tl
 import triton.language.extra.libdevice as tldevice
 from transformers.utils import is_torchdynamo_exporting
 
+from kavor.kernels.device_configs import gdn_decode_config
+
 
 # NOTE: The FLA package computes `x / torch.sqrt((x * x).sum(dim=dim, keepdim=True) + eps)` instead, so if we align
 # with the GatedRMSNorm, maybe we can make that change as well.
@@ -194,10 +196,9 @@ def fused_recurrent_gdn_decode(
         scale = K ** -0.5
 
     o = torch.empty(B, 1, HV, V, dtype=v.dtype, device=v.device)
-    # BV=32/2 warps 是 H100 上扫出来的最优(H=32,K=V=128):状态读写是纯带宽场景,
-    # fla 默认的 BV=8 会切出过多小块,大 batch 下慢 ~10%。
+    cfg = gdn_decode_config()
     BK = triton.next_power_of_2(K)
-    BV = min(32, triton.next_power_of_2(V))
+    BV = min(cfg.block_v, triton.next_power_of_2(V))
     NV = triton.cdiv(V, BV)
     fused_recurrent_gdn_decode_kernel[(NV * B * HV,)](
         q, k, v, g, beta, o,
@@ -211,9 +212,76 @@ def fused_recurrent_gdn_decode(
         H=H, HV=HV, K=K, V=V, BK=BK, BV=BV,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         USE_GATE_IN_KERNEL=use_gate_in_kernel,
-        num_warps=2, num_stages=3,
+        num_warps=cfg.num_warps, num_stages=cfg.num_stages,
     )
     return o
+
+@triton.jit(do_not_specialize=['T'])
+def fused_recurrent_gdn_verify_kernel(
+    q, k, v, a, beta, o,
+    A_log, dt_bias, h0, state_indices,
+    scale, T,
+    stride_q_t, stride_k_t, stride_v_t, stride_o_t,
+    stride_a_t, stride_beta_t,
+    stride_h_slot, stride_idx_b,
+    H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
+    BK: tl.constexpr, BV: tl.constexpr, W: tl.constexpr,
+    NORMALIZE: tl.constexpr,
+):
+    """Multi-token verify form of the GDN recurrence (read-only state).
+
+    Each program owns one (sequence, v-head, v-tile) state tile and walks the
+    uniform verify window of ``W`` rows in registers/state.  The verify graph
+    must not commit the state pool (the accepted prefix is replayed by the
+    repair graph), so the final state is intentionally not written.  Arithmetic
+    matches the single-token decode recurrence (g from raw a, pre-sigmoid beta
+    supplied by the caller, optional in-kernel q/k L2 norm).
+    """
+    pid = tl.program_id(0).to(tl.int64)
+    NV = tl.cdiv(V, BV)
+    i_v, i_nh = pid % NV, pid // NV
+    i_n, i_hv = i_nh // HV, i_nh % HV
+    i_h = i_hv // (HV // H)
+
+    o_k = tl.arange(0, BK)
+    o_v = i_v * BV + tl.arange(0, BV)
+    mask_k = o_k < K
+    mask_v = o_v < V
+    mask_h = mask_k[:, None] & mask_v[None, :]
+
+    slot = tl.load(state_indices + i_n * stride_idx_b).to(tl.int64)
+    p_h = (h0 + slot * stride_h_slot + i_hv * K * V
+           + o_k[:, None] * V + o_v[None, :])
+    b_h = tl.load(p_h, mask=mask_h, other=0).to(tl.float32)
+    A_val = tl.load(A_log + i_hv).to(tl.float32)
+    dt_val = tl.load(dt_bias + i_hv).to(tl.float32)
+
+    base_row = i_n.to(tl.int64) * W
+    for t in tl.range(0, W):
+        row = base_row + t
+        p_q = q + row * stride_q_t + i_h * K + o_k
+        p_k = k + row * stride_k_t + i_h * K + o_k
+        p_v = v + row * stride_v_t + i_hv * V + o_v
+        p_o = o + row * stride_o_t + i_hv * V + o_v
+        b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
+        b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
+        b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
+        if NORMALIZE:
+            b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6)
+            b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
+        b_q = b_q * scale
+        b_a = tl.load(a + row * stride_a_t + i_hv).to(tl.float32)
+        b_beta = tl.load(beta + row * stride_beta_t + i_hv).to(tl.float32)
+        sp_x = b_a + dt_val
+        sp = tl.where(sp_x <= 20.0, tldevice.log1p(tl.exp(sp_x)), sp_x)
+        b_g = -tl.exp(A_val) * sp
+
+        b_h *= tl.exp(b_g)
+        b_v2 = b_beta * (b_v - tl.sum(b_h * b_k[:, None], 0))
+        b_h += b_k[:, None] * b_v2
+        b_o = tl.sum(b_h * b_q[:, None], 0)
+        tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
+
 
 @triton.jit(do_not_specialize=['T', 'W'])
 def gdn_state_repair_kernel(
@@ -336,6 +404,55 @@ def gdn_state_repair_kernel(
     tl.store(p_h, b_h.to(p_h.dtype.element_ty), mask=m_h)
 
 
+def fused_recurrent_gdn_verify(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    a: torch.Tensor,
+    beta: torch.Tensor,
+    state_pool: torch.Tensor,
+    state_indices: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    *,
+    batch_size: int,
+    sequence_width: int,
+    scale: float | None = None,
+    use_qk_l2norm_in_kernel: bool = False,
+) -> torch.Tensor:
+    """Uniform-width verify recurrence over ``batch_size * sequence_width`` rows."""
+    T = q.shape[0]
+    if T != batch_size * sequence_width:
+        raise ValueError(
+            f"verify rows {T} != batch_size({batch_size}) * width({sequence_width})")
+    HV, V = v.shape[-2], v.shape[-1]
+    H, K = q.shape[-2], q.shape[-1]
+    if HV % H:
+        raise ValueError(f"HV ({HV}) must be divisible by H ({H})")
+    if state_pool.dtype != torch.float32:
+        raise ValueError(f"state_pool must be fp32, got {state_pool.dtype}")
+    if scale is None:
+        scale = K ** -0.5
+    o = torch.empty(T, HV, V, dtype=q.dtype, device=q.device)
+    cfg = gdn_decode_config()
+    BK = triton.next_power_of_2(K)
+    BV = min(cfg.block_v, triton.next_power_of_2(V))
+    NV = triton.cdiv(V, BV)
+    W = int(sequence_width)
+    fused_recurrent_gdn_verify_kernel[(NV * batch_size * HV,)](
+        q, k, v, a, beta, o,
+        A_log, dt_bias, state_pool, state_indices,
+        scale, T,
+        q.stride(0), k.stride(0), v.stride(0), o.stride(0),
+        a.stride(0), beta.stride(0),
+        state_pool.stride(0), state_indices.stride(0),
+        H=H, HV=HV, K=K, V=V, BK=BK, BV=BV, W=W,
+        NORMALIZE=use_qk_l2norm_in_kernel,
+        num_warps=cfg.num_warps, num_stages=cfg.num_stages,
+    )
+    return o
+
+
 def gdn_state_repair(
     mixed_rows: torch.Tensor,
     a_rows: torch.Tensor,
@@ -369,8 +486,9 @@ def gdn_state_repair(
         head_k_dim * head_v_dim, head_v_dim, 1)
     slots = slots.contiguous()
     counts = accept_counts.contiguous()
+    cfg = gdn_decode_config()
     BK = triton.next_power_of_2(head_k_dim)
-    BV = min(32, triton.next_power_of_2(head_v_dim))
+    BV = min(cfg.repair_block_v, triton.next_power_of_2(head_v_dim))
     NV = triton.cdiv(head_v_dim, BV)
     grid = (B * num_v_heads * NV,)
     gdn_state_repair_kernel[grid](
@@ -383,7 +501,7 @@ def gdn_state_repair(
         KEY_DIM=key_dim, HV=num_v_heads, HK=num_k_heads,
         HK_DIM=head_k_dim, HV_DIM=head_v_dim,
         BK=BK, BV=BV, NV=NV,
-        num_warps=2, num_stages=2,
+        num_warps=cfg.repair_warps, num_stages=cfg.repair_stages,
     )
 
 

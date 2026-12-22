@@ -131,9 +131,10 @@ class Config:
     # 并发吞吐);单请求/小批量保持投机解码。0 表示不自动关闭。
     speculative_max_batch_size: int = 1
 
-    # Qwen4 PLE 的 n-gram 大码表默认常驻 CPU;打开后不分配常驻表,查表时直接按行
-    # 读取模型目录里的 safetensors 分片文件(需要模型目录在 SSD 上且服务期间不被改动)。
-    ngram_disk_offload: bool = False
+    # Qwen4 PLE 的 n-gram 大码表默认放磁盘(不分配常驻表,查表时直接按行读取
+    # 模型目录里的 safetensors 分片;需要模型目录在 SSD 上且服务期间不被改动)。
+    # 设为 False/CLI --ngram-cpu-memory 可让码表常驻 CPU 内存换取更快查表。
+    ngram_disk_offload: bool = True
 
     # MoE 专家 offload(P0/P1):路由专家权重先落到 host store,GPU 只保留有限
     # slot 缓存,miss 时从 host 拷回 GPU 计算(swap-only)。开启后强制 eager;
@@ -285,11 +286,13 @@ class Config:
         max_position_embeddings = self.text_config.max_position_embeddings
         self.max_model_len = min(self.max_model_len, max_position_embeddings)
 
-        if self.ngram_disk_offload and not getattr(self.text_config, "ple_layer_ids", None):
-            raise ValueError(
-                "--ngram-disk-offload 只支持带 n-gram/PLE 词表的模型(例如 Qwen4)")
-        # 模型侧从 text_config 读取这个运行时开关
-        self.text_config.ngram_disk_offload = self.ngram_disk_offload
+        # n-gram/PLE 词表只存在于 Qwen4 这类带 ple_layer_ids 的模型;其它模型
+        # 没有这张表,直接忽略放置开关(保持默认磁盘不影响非 PLE 模型)。
+        if getattr(self.text_config, "ple_layer_ids", None):
+            self.text_config.ngram_disk_offload = self.ngram_disk_offload
+        else:
+            self.ngram_disk_offload = False
+            self.text_config.ngram_disk_offload = False
 
         self._resolve_speculative_config()
         # Model constructors read these runtime switches from their text config.

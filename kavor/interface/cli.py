@@ -132,10 +132,14 @@ def add_server_args(parser: argparse.ArgumentParser):
         help="严格确定性模式:要求 expert-offload-mode=swap(不使用 CPU 浮点计算);"
              "direct 模式本身也保持 GPU 数值路径")
     parser.add_argument(
-        "--ngram-disk-offload", action="store_true",
-        help="Qwen4 的 n-gram 大词表不常驻内存,查表时直接从模型目录的 safetensors "
-             "分片按行读取(走 SSD/page cache)。适合内存较小的机器;需要 safetensors "
+        "--ngram-disk-offload", dest="ngram_disk_offload", action="store_true",
+        default=True,
+        help="(默认) Qwen4 的 n-gram 大词表不常驻内存,查表时直接从模型目录的 "
+             "safetensors 分片按行读取(走 SSD/page cache);需要 safetensors "
              "格式的 checkpoint,且服务期间模型目录保持可读、文件不要改动")
+    parser.add_argument(
+        "--ngram-cpu-memory", dest="ngram_disk_offload", action="store_false",
+        help="Qwen4 的 n-gram 大词表常驻 CPU 内存(查表更快,但占用约 19 GiB 内存)")
     parser.add_argument(
         "--kv-offload-cpu-gb", type=float, default=0.0,
         help="KV cache host offload: CPU 内存预算(GiB,所有 TP rank 合计;0=关闭)。"

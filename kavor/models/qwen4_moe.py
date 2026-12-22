@@ -41,11 +41,25 @@ from kavor.kernels.hyperconnection import (
     hc_fused_mix_int8,
     hc_fused_supported,
     hc_inject,
+    hc_inject_and_norm,
+    hc_inject_norm_supported,
     hc_inject_weights_dense,
     hc_mix_mean,
     hc_silu_div,
 )
+from kavor.kernels.decode_gemv import bf16_gemv_linear, bf16_gemv_supported
+from kavor.kernels.device_configs import decode_gemm_config
+from kavor.kernels.fp8.decode_gemm import decode_fp8_linear_tail
 from kavor.kernels.layernorm import RMSNormGated, rmsnorm_gemma_grouped
+from kavor.kernels.ple_conv import (
+    ple_norm_gate,
+    ple_norm_gate_supported,
+    ple_short_conv_decode,
+    ple_short_conv_decode_supported,
+    ple_short_conv_window,
+    ple_short_conv_window_supported,
+    ple_token_ring_advance,
+)
 from kavor.kernels.rotary_embedding import apply_mrope_partial_norm
 from kavor.models.configuration_auto import KavorConfig, register_config, resolve_dtype
 from kavor.models.qwen3_5 import (
@@ -803,6 +817,10 @@ class Qwen4MoeTextPLELayer(nn.Module):
         """图内推进 token ring:下一步的 host 前处理要读它(decode 不再走 token_history)。"""
         if slot_ids is None or input_ids is None:
             return
+        if (os.environ.get("KAVOR_DISABLE_PLE_FUSED", "") in ("", "0")
+                and ple_token_ring_advance(
+                    self.recurrent_pool, slot_ids, input_ids)):
+            return
         prev = self.recurrent_pool[slot_ids]                        # (T, context_len)
         self.recurrent_pool[slot_ids] = torch.cat(
             (prev[:, 1:], input_ids.reshape(-1, 1).to(prev.dtype)), dim=1)
@@ -973,20 +991,54 @@ class Qwen4MoeTextPLELayer(nn.Module):
         else:
             embeddings = self.ple_embedding(self.token_history(input_ids, slot_ids))
 
-        key_normed = self.norm_key(self.key_proj(embeddings)).unflatten(-1, (self.hc_count, self.hidden_size))
-        value = self.value_proj(embeddings)
-        query_normed = self.norm_query(hidden_states).unflatten(-1, (self.hc_count, self.hidden_size))
-        gate = (key_normed * query_normed).sum(dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
-        gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
-        gated_value = (torch.sigmoid(gate) * value.unsqueeze(-2)).flatten(-2)
+        fused_ok = os.environ.get("KAVOR_DISABLE_PLE_FUSED", "") in ("", "0")
+        fused_kv = getattr(self, "_fused_decode_kv", None)
+        gated_value = None
+        if (fused_ok and fused_kv is not None and embeddings.is_cuda
+                and embeddings.shape[0] <= 64 and not context.is_prefill):
+            from kavor.kernels.fp8.decode_gemm import decode_fp8_linear
+            fw, fs, widths = fused_kv
+            kv = decode_fp8_linear(embeddings, fw, fs)
+            key_raw, value = kv.split(widths, dim=-1)
+            if ple_norm_gate_supported(
+                    key_raw, hidden_states, value, self.norm_key.weight,
+                    self.norm_query.weight, self.hc_count, self.hidden_size):
+                gated_value = ple_norm_gate(
+                    key_raw, hidden_states, value, self.norm_key.weight,
+                    self.norm_query.weight, self.hc_count, self.hidden_size,
+                    self.norm_query.eps)
+        if gated_value is None:
+            key_normed = self.norm_key(self.key_proj(embeddings)).unflatten(
+                -1, (self.hc_count, self.hidden_size))
+            value = self.value_proj(embeddings)
+            query_normed = self.norm_query(hidden_states).unflatten(
+                -1, (self.hc_count, self.hidden_size))
+            gate = (key_normed * query_normed).sum(
+                dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
+            gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+            gated_value = (torch.sigmoid(gate) * value.unsqueeze(-2)).flatten(-2)
 
         normed = self.norm_conv(gated_value)
         if is_verify or (not context.is_prefill and group > 1):
             store = getattr(context, "gdp_capture_store", None)
             if is_verify and store is not None and self._capture_slot is not None:
                 store.capture_ple(self._capture_slot, normed, input_ids)
+            if (fused_ok and slot_ids is not None
+                    and ple_short_conv_window_supported(
+                        normed, gated_value, self.conv1d.weight, self.conv_pool,
+                        slot_ids, group, context.defer_linear_state)):
+                return ple_short_conv_window(
+                    gated_value, normed, self.conv1d.weight, self.conv_pool,
+                    slot_ids, group, defer=context.defer_linear_state)
             return gated_value + self._short_conv_window(
                 normed, slot_ids, group, defer=context.defer_linear_state)
+        if (fused_ok and slot_ids is not None and not context.is_prefill
+                and ple_short_conv_decode_supported(
+                    normed, gated_value, self.conv1d.weight, self.conv_pool,
+                    slot_ids)):
+            return ple_short_conv_decode(
+                gated_value, normed, self.conv1d.weight, self.conv_pool,
+                slot_ids)
         return gated_value + self.short_conv(normed, slot_ids)
 
 
@@ -1072,13 +1124,21 @@ class Qwen4MoeTextQSAIndexer(nn.Module):
         return self.rope(group_positions, normed)
 
     def forward(self, hidden_states: torch.Tensor,
-                position_ids: torch.Tensor | None = None) -> torch.Tensor | None:
+                position_ids: torch.Tensor | None = None,
+                qk: torch.Tensor | None = None) -> torch.Tensor | None:
         """返回 ``[T, selection_width + 1]`` 的 token 选择(末列是有效数)。"""
         num_tokens = hidden_states.shape[0]
         if num_tokens == 0 or position_ids is None:
             return None
 
-        qk = self.index_qk_proj(hidden_states)
+        if qk is None:
+            if (os.environ.get("KAVOR_DISABLE_QSA_IDX_GEMV", "") in ("", "0")
+                    and bf16_gemv_supported(
+                        hidden_states, self.index_qk_proj.weight)):
+                qk = bf16_gemv_linear(
+                    hidden_states, self.index_qk_proj.weight)
+            else:
+                qk = self.index_qk_proj(hidden_states)
         q, raw_keys = qk.split(
             (self.index_n_heads * self.index_head_dim,
              self.index_kv_heads * self.index_head_dim), dim=-1)
@@ -1213,7 +1273,25 @@ class Qwen4MoeTextAttention(nn.Module):
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
-        qkv = self.qkv_proj(hidden_states)
+        context = get_context()
+        qk = None
+        q_w = getattr(self.qkv_proj, "_decode_fp8_weight", None)
+        q_s = getattr(self.qkv_proj, "_decode_fp8_scale", None)
+        idx_w = self.indexer.index_qk_proj.weight
+        if (q_w is not None and q_s is not None
+                and hidden_states.is_cuda and hidden_states.shape[0] <= 16
+                and not context.is_prefill
+                and os.environ.get("KAVOR_DISABLE_QSA_IDX_GEMV", "") in ("", "0")
+                and idx_w.dtype == torch.bfloat16 and idx_w.is_contiguous()):
+            cfg = decode_gemm_config(1, q_w.shape[0], q_w.shape[1])
+            if (q_w.shape[0] % cfg.block_n == 0
+                    and idx_w.shape[0] % cfg.block_n == 0):
+                qkv, qk = decode_fp8_linear_tail(
+                    hidden_states, q_w, q_s, idx_w)
+            else:
+                qkv = self.qkv_proj(hidden_states)
+        else:
+            qkv = self.qkv_proj(hidden_states)
         query_gate, key_states, value_states = qkv.split(
             [2 * self.q_size, self.kv_size, self.kv_size], dim=-1)
         query_states, gate = query_gate.view(
@@ -1237,7 +1315,6 @@ class Qwen4MoeTextAttention(nn.Module):
             key_states = self.k_norm(key_states)
             self.rotary_emb(position_ids, query_states, key_states)
 
-        context = get_context()
         use_cache = (self.k_cache[0].numel() > 0
                      and context.block_tables is not None
                      and context.slot_mapping is not None
@@ -1246,7 +1323,7 @@ class Qwen4MoeTextAttention(nn.Module):
         if use_cache:
             store_kvcache(key_states, value_states,
                           self.k_cache[0], self.v_cache[0], context.slot_mapping)
-            selected = self.indexer(hidden_states, position_ids)
+            selected = self.indexer(hidden_states, position_ids, qk=qk)
 
         if selected is not None:
             attn_output = self._qsa_attend(query_states, gate, selected)
@@ -1289,8 +1366,10 @@ class Qwen4MoeTextGatedResidual(nn.Module):
                              quant_config=quant_config, prefix=f"{prefix}.block_inject_weight")
             if use_combine else None)
 
-    def forward(self, hyper_input: torch.Tensor):
-        hyper_normed = self.hc_norm(hyper_input)
+    def forward(self, hyper_input: torch.Tensor,
+                pre_normed: torch.Tensor | None = None):
+        hyper_normed = (self.hc_norm(hyper_input) if pre_normed is None
+                        else pre_normed)
         w_inj = (None if self.block_inject_weight is None
                  else self.block_inject_weight.weight)
         if hc_fused_supported(
@@ -1369,31 +1448,67 @@ class Qwen4MoeTextDecoderLayer(nn.Module):
             config, quant_config=quant_config, prefix=f"{prefix}.attn_hyper_connection")
         self.mlp_hyper_connection = Qwen4MoeTextGatedResidual(
             config, quant_config=quant_config, prefix=f"{prefix}.mlp_hyper_connection")
+        # Look-ahead norm of the next sublayer (set by Qwen4MoeTextModel) so
+        # hc_inject can fuse with the next grouped RMSNorm on decode steps.
+        self._next_hc_norm = None
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         position_ids: torch.LongTensor | None = None,
         ple_input_ids: torch.LongTensor | None = None,
+        pre_normed: torch.Tensor | None = None,
+        return_normed: bool = False,
     ) -> torch.Tensor:
+        ctx = get_context()
         if self.ple is not None:
             hidden_states = hidden_states + self.ple(hidden_states, ple_input_ids)
+            pre_normed = None
+        use_fused = (
+            hidden_states.is_cuda and not ctx.is_prefill
+            and hidden_states.shape[0] <= 64
+            and os.environ.get("KAVOR_DISABLE_HC_INJECT_NORM", "") in ("", "0")
+        )
 
         # Token Mixer
-        mixed, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
+        mixed, hyper_input, injection_weights = self.attn_hyper_connection(
+            hidden_states, pre_normed=pre_normed if use_fused else None)
         if self.block_type == "linear_attention":
             block_out = self.linear_attn(mixed)
         else:
             block_out = self.self_attn(mixed, position_ids=position_ids)
-        # 注回按 (T, hc, hidden) → (T, hc*hidden) 融合成一次读写
-        hidden_states = hc_inject(
-            block_out, injection_weights, hyper_input, self.hc_count, self.hidden_size)
+        mlp_norm = self.mlp_hyper_connection.hc_norm
+        if (use_fused and injection_weights is not None
+                and hc_inject_norm_supported(
+                    block_out, injection_weights, hyper_input,
+                    mlp_norm.weight, self.hc_count, self.hidden_size)):
+            hidden_states, normed = hc_inject_and_norm(
+                block_out, injection_weights, hyper_input,
+                self.hc_count, self.hidden_size, mlp_norm.weight, mlp_norm.eps)
+            mixed, hyper_input, injection_weights = self.mlp_hyper_connection(
+                hidden_states, pre_normed=normed)
+        else:
+            hidden_states = hc_inject(
+                block_out, injection_weights, hyper_input,
+                self.hc_count, self.hidden_size)
+            mixed, hyper_input, injection_weights = self.mlp_hyper_connection(
+                hidden_states)
 
         # Fully Connected(MoE)
-        mixed, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
         block_out = self.mlp(mixed)
-        return hc_inject(
+        next_norm = self._next_hc_norm
+        if (use_fused and return_normed and next_norm is not None
+                and injection_weights is not None
+                and hc_inject_norm_supported(
+                    block_out, injection_weights, hyper_input,
+                    next_norm[0], self.hc_count, self.hidden_size)):
+            hidden_states, normed = hc_inject_and_norm(
+                block_out, injection_weights, hyper_input,
+                self.hc_count, self.hidden_size, next_norm[0], next_norm[1])
+            return hidden_states, normed
+        hidden_states = hc_inject(
             block_out, injection_weights, hyper_input, self.hc_count, self.hidden_size)
+        return (hidden_states, None) if return_normed else hidden_states
 
 
 class Qwen4MoeTextModel(nn.Module):
@@ -1425,6 +1540,18 @@ class Qwen4MoeTextModel(nn.Module):
         # 开启时 forward 返回 hc_count * hidden_size 维隐藏状态,compute_logits 再收拢。
         self.return_multi_stream = (
             getattr(config, "speculative_method", "none") == "mtp")
+        # Fuse each layer's final hc_inject with the next sublayer's grouped
+        # RMSNorm; PLE layers mutate the residual stream before their norm, so
+        # the look-ahead link is skipped across them.
+        for idx, layer in enumerate(self.layers):
+            if idx + 1 < len(self.layers):
+                nxt = self.layers[idx + 1]
+                if nxt.ple is None:
+                    hc_norm = nxt.attn_hyper_connection.hc_norm
+                    layer._next_hc_norm = (hc_norm.weight, hc_norm.eps)
+            elif not self.return_multi_stream:
+                hc_norm = self.hyper_connection_mixer.hc_norm
+                layer._next_hc_norm = (hc_norm.weight, hc_norm.eps)
         # 上层 Qwen3_5Model.forward 只把 inputs_embeds 传下来,PLE 需要原始 token ids,
         # 这里留一个"待用 id"的槽(Qwen4MoeModel.forward 填,本层消费一次)。
         self.pending_input_ids: torch.LongTensor | None = None
@@ -1450,16 +1577,39 @@ class Qwen4MoeTextModel(nn.Module):
         # Kavor 侧没有 batch 维:(T, H) -> (T, hc_count * H)。
         # 注意不能写 repeat(1, 1, hc),那会在前面补一维变成 (1, T, hc*H)。
         hidden_states = inputs_embeds.repeat(1, self.hc_count)
-        for decoder_layer in self.layers:
-            hidden_states = decoder_layer(
-                hidden_states,
-                position_ids=position_ids,
-                ple_input_ids=input_ids,
-            )
+        ctx = get_context()
+        use_fused = (
+            not ctx.is_prefill
+            and os.environ.get("KAVOR_DISABLE_HC_INJECT_NORM", "") in ("", "0")
+        )
+        pre_normed = None
+        num_layers = len(self.layers)
+        for idx, decoder_layer in enumerate(self.layers):
+            if decoder_layer.ple is not None:
+                pre_normed = None
+            want_normed = use_fused and (
+                (idx < num_layers - 1 and self.layers[idx + 1].ple is None)
+                or (idx == num_layers - 1 and not self.return_multi_stream))
+            if want_normed:
+                hidden_states, pre_normed = decoder_layer(
+                    hidden_states,
+                    position_ids=position_ids,
+                    ple_input_ids=input_ids,
+                    pre_normed=pre_normed,
+                    return_normed=True,
+                )
+            else:
+                hidden_states = decoder_layer(
+                    hidden_states,
+                    position_ids=position_ids,
+                    ple_input_ids=input_ids,
+                    pre_normed=pre_normed if use_fused else None,
+                )
+                pre_normed = None
 
         if self.return_multi_stream:
             return hidden_states
-        return self.hyper_connection_mixer(hidden_states)
+        return self.hyper_connection_mixer(hidden_states, pre_normed=pre_normed)
 
 
 class Qwen4CaptureStore:

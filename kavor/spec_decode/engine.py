@@ -222,7 +222,9 @@ class SpeculativeEngine:
         draft_scale = self.draft_logit_scale
         step_rows = [feedback[seq.seq_id] for _, seq, _ in active]
         hidden_cat = torch.stack(step_rows, dim=0).contiguous()
-        logits = self.adapter.mtp_logits(hidden_cat)
+        logits_fn = getattr(self.runner, "_spec_mtp_logits", None)
+        logits = (logits_fn(hidden_cat) if logits_fn is not None
+                  else self.adapter.mtp_logits(hidden_cat))
         if draft_scale != 1.0:
             logits = logits / draft_scale
         v_local = logits.shape[1]
@@ -236,7 +238,7 @@ class SpeculativeEngine:
                 if rows_logits is None:
                     rows_logits = []
                     draft_logits[sid] = rows_logits
-                rows_logits.append(logits[row])
+                rows_logits.append(logits[row].clone())
 
         max_k = max(k for _, _, k in active)
         # Recursive draft steps j=1..K-1.
@@ -263,7 +265,8 @@ class SpeculativeEngine:
                     s_seqs, h_cat, tok_cat, positions,
                     [p + 1 for p in positions],
                     layer_idx=min(j, len(self.model.mtp.layers) - 1))
-                logits_j = self.adapter.mtp_logits(out_h)
+                logits_j = (logits_fn(out_h) if logits_fn is not None
+                            else self.adapter.mtp_logits(out_h))
                 if draft_scale != 1.0:
                     logits_j = logits_j / draft_scale
                 tokens_j = self._sample_draft_rows(
@@ -279,7 +282,7 @@ class SpeculativeEngine:
                         if rows_logits is None:
                             rows_logits = []
                             draft_logits[sid] = rows_logits
-                        rows_logits.append(logits_j[row])
+                        rows_logits.append(logits_j[row].clone())
         finally:
             if state_backup is not None and restore_fn is not None:
                 restore_fn(state_backup)

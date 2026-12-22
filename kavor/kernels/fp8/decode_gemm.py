@@ -17,6 +17,8 @@ import torch
 import triton
 import triton.language as tl
 
+from kavor.kernels.device_configs import decode_gemm_config
+
 
 @triton.jit
 def _w8a16_decode_gemm_kernel(
@@ -37,13 +39,23 @@ def _w8a16_decode_gemm_kernel(
     n_block = (pid_n * BLOCK_N) // 128
     s_row = s_ptr + n_block * stride_sn
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    # Weight scales are 128x128 blocks.  Keep BLOCK_K >= 128 for wide
+    # memory loads, but consume one 128-wide block (and its scale) at a time
+    # so BLOCK_K=256 does not reuse the first block's scale for the second.
+    SUB: tl.constexpr = 128
+    NSUB: tl.constexpr = BLOCK_K // SUB
     for k0 in range(0, K, BLOCK_K):
-        x = tl.load(x_ptrs, mask=m_mask, other=0.0)
-        w = tl.load(w_ptrs).to(tl.bfloat16)
-        scale = tl.load(s_row + (k0 // BLOCK_K)).to(tl.float32)
-        acc += tl.dot(x, w) * scale
-        x_ptrs += BLOCK_K
-        w_ptrs += BLOCK_K
+        for j in tl.static_range(NSUB):
+            kk = k0 + j * SUB
+            x = tl.load(
+                x_ptr + offs_m[:, None].to(tl.int64) * stride_xm
+                + (kk + tl.arange(0, SUB))[None, :],
+                mask=m_mask, other=0.0)
+            w = tl.load(
+                w_ptr + (kk + tl.arange(0, SUB))[:, None]
+                + offs_n[None, :].to(tl.int64) * stride_wn).to(tl.bfloat16)
+            scale = tl.load(s_row + (kk // SUB)).to(tl.float32)
+            acc += tl.dot(x, w) * scale
     y_ptrs = y_ptr + offs_m[:, None] * N + offs_n[None, :]
     if OUT_FP32:
         tl.store(y_ptrs, acc, mask=m_mask)
@@ -68,15 +80,8 @@ def decode_fp8_linear(
     n = weight.shape[0]
     assert weight.dtype == torch.int8 and weight.is_contiguous()
     assert weight.shape[1] == k and scale.shape == (n // 128, k // 128)
-    if m <= 16:
-        block_m = 16
-        block_n = 64 if n >= 8192 else 32
-    elif m <= 32:
-        block_m = 16
-        block_n = 64
-    else:
-        block_m = 32
-        block_n = 64
+    cfg = decode_gemm_config(m, n, k)
+    block_m, block_n = cfg.block_m, cfg.block_n
     out_fp32 = out_dtype is torch.float32
     out = torch.empty((m, n), dtype=(torch.float32 if out_fp32 else torch.bfloat16),
                       device=x.device)
@@ -85,12 +90,117 @@ def decode_fp8_linear(
         x2, weight, scale, out,
         m, n, k,
         x2.stride(0), weight.stride(0), scale.stride(0),
-        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=128,
+        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=cfg.block_k,
         OUT_FP32=out_fp32,
-        num_warps=4, num_stages=3)
+        num_warps=cfg.num_warps, num_stages=cfg.num_stages)
     if bias is not None:
         out = out + bias
     return out.view(*orig_shape, n)
+
+
+@triton.jit
+def _w8a16_decode_gemm_tail_kernel(
+    x_ptr, w_ptr, s_ptr, y_ptr,
+    tail_w_ptr, tail_y_ptr, tail_n,
+    M, N, K,
+    stride_xm, stride_wn, stride_sn,
+    stride_tw, stride_tym,
+    MAIN_TILES: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """INT8 block-weight GEMM plus a BF16 tail projection in one launch.
+
+    Decode layers often have a large quantized projection and a small bf16
+    projection consuming the same activation (GDN qkv+z + a/b, QSA qkv +
+    indexer).  Appending the bf16 rows as extra grid columns keeps the two
+    projections concurrent and removes a serialized launch.  The tail uses
+    128-wide sequential tensor-core dots, matching cuBLAS/GEMM accumulation.
+    """
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    m_mask = offs_m[:, None] < M
+    if pid_n >= MAIN_TILES:
+        tpid = pid_n - MAIN_TILES
+        offs_tn = tpid * BLOCK_N + tl.arange(0, BLOCK_N)
+        tn_mask = offs_tn < tail_n
+        acc_t = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        SUB: tl.constexpr = 128
+        offs_ks = tl.arange(0, SUB)
+        for kk in range(0, K, SUB):
+            rk = kk + offs_ks
+            xt = tl.load(
+                x_ptr + offs_m[:, None].to(tl.int64) * stride_xm + rk[None, :],
+                mask=m_mask, other=0.0)
+            wt = tl.load(
+                tail_w_ptr + offs_tn[:, None].to(tl.int64) * stride_tw + rk[None, :],
+                mask=tn_mask[:, None], other=0.0)
+            acc_t += tl.dot(xt, tl.trans(wt))
+        yt_ptrs = (tail_y_ptr
+                   + offs_m[:, None].to(tl.int64) * stride_tym + offs_tn[None, :])
+        tl.store(yt_ptrs, acc_t.to(tail_y_ptr.dtype.element_ty),
+                 mask=m_mask & tn_mask[None, :])
+        return
+
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_block = (pid_n * BLOCK_N) // 128
+    s_row = s_ptr + n_block.to(tl.int64) * stride_sn
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    SUB: tl.constexpr = 128
+    NSUB: tl.constexpr = BLOCK_K // SUB
+    for k0 in range(0, K, BLOCK_K):
+        for j in tl.static_range(NSUB):
+            kk = k0 + j * SUB
+            rk = kk + tl.arange(0, SUB)
+            x = tl.load(
+                x_ptr + offs_m[:, None].to(tl.int64) * stride_xm + rk[None, :],
+                mask=m_mask, other=0.0)
+            w = tl.load(
+                w_ptr + rk[:, None] + offs_n[None, :].to(tl.int64) * stride_wn
+            ).to(tl.bfloat16)
+            acc += tl.dot(x, w) * tl.load(s_row + (kk // SUB)).to(tl.float32)
+    y_ptrs = y_ptr + offs_m[:, None].to(tl.int64) * N + offs_n[None, :]
+    tl.store(y_ptrs, acc.to(tl.bfloat16), mask=m_mask)
+
+
+def decode_fp8_linear_tail(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    tail_weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused ``decode_fp8_linear`` + bf16 tail projection (M <= 64)."""
+    assert bias is None
+    orig_shape = x.shape[:-1]
+    k = x.shape[-1]
+    x2 = x.reshape(-1, k)
+    if not x2.is_contiguous():
+        x2 = x2.contiguous()
+    m = x2.shape[0]
+    n = weight.shape[0]
+    tail_n = tail_weight.shape[0]
+    assert weight.dtype == torch.int8 and weight.is_contiguous()
+    assert weight.shape[1] == k and scale.shape == (n // 128, k // 128)
+    assert (tail_weight.dtype == torch.bfloat16 and tail_weight.is_contiguous()
+            and tail_weight.dim() == 2 and tail_weight.shape[1] == k)
+    cfg = decode_gemm_config(m, n, k)
+    block_m, block_n = cfg.block_m, cfg.block_n
+    assert n % block_n == 0 and tail_n % block_n == 0, (n, tail_n, block_n)
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+    out_tail = torch.empty((m, tail_n), dtype=torch.bfloat16, device=x.device)
+    main_tiles = n // block_n
+    grid = (triton.cdiv(m, block_m), main_tiles + tail_n // block_n)
+    _w8a16_decode_gemm_tail_kernel[grid](
+        x2, weight, scale, out,
+        tail_weight, out_tail, tail_n,
+        m, n, k,
+        x2.stride(0), weight.stride(0), scale.stride(0),
+        tail_weight.stride(0), out_tail.stride(0),
+        MAIN_TILES=main_tiles,
+        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=cfg.block_k,
+        num_warps=cfg.num_warps, num_stages=cfg.num_stages)
+    return out.view(*orig_shape, n), out_tail.view(*orig_shape, tail_n)
 
 
 @triton.jit

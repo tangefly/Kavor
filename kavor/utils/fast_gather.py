@@ -34,6 +34,18 @@ int64_t kavor_ple_pread(uint8_t *dst,
                         int64_t row_bytes,
                         int32_t nthreads) {
     int64_t error = -1;
+    if (nthreads <= 1) {
+        // Decode lookups read only a handful of short rows; avoid waking the
+        // OpenMP thread team (which burns CPU/spins under host contention).
+        for (int64_t i = 0; i < n; ++i) {
+            int32_t fd = fds[shard[i]];
+            int64_t off = file_bases[shard[i]] + local[i] * (int64_t)row_bytes;
+            ssize_t got = pread(fd, dst + i * (int64_t)row_bytes,
+                                (size_t)row_bytes, off);
+            if (got != (ssize_t)row_bytes && error < 0) error = i;
+        }
+        return error;
+    }
     #ifdef _OPENMP
     #pragma omp parallel for num_threads(nthreads) schedule(static)
     #endif
@@ -136,8 +148,10 @@ def read_rows(
         # without oversubscribing the cores (decode lookups run on rank 0 only;
         # 1024 cold rows: 16 threads 8 ms -> 64 threads 2.4 ms).
         cpus = os.cpu_count() or 16
-        if n <= 256:
-            nthreads = min(32, max(1, n))
+        if n <= 64:
+            nthreads = 1
+        elif n <= 256:
+            nthreads = min(16, max(2, n // 16))
         elif n <= 4096:
             nthreads = min(64, max(16, cpus * 4))
         else:

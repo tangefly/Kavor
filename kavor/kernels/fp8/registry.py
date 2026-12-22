@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import torch
 
 import kavor.kernels.fp8.flashinfer as fp8_flashinfer
+from kavor.hardware import get_device_spec
 from kavor.kernels.fp8.marlin import MarlinKernel
 from kavor.kernels.fp8.triton_w8a8 import w8a8_block_fp8_linear
 from kavor.kernels.fp8.triton_w8a16 import fp8_blockwise_linear
@@ -111,9 +112,11 @@ class TritonW8A8Kernel(Fp8Kernel):
     def is_available(cls, cfg):
         if not torch.cuda.is_available():
             return False, "需要 CUDA"
-        cc = torch.cuda.get_device_capability()
-        if cc[0] * 10 + cc[1] < 89:
-            return False, f"triton_w8a8 需要 SM89+,当前 SM{cc[0]}{cc[1]}"
+        hw = get_device_spec()
+        if not hw.supports_fp8:
+            reason = "cpu" if hw.capability is None else (
+                f"SM{hw.capability[0]}{hw.capability[1]}")
+            return False, f"triton_w8a8 需要 SM89+,当前 {reason}"
         return True, ""
 
     @classmethod

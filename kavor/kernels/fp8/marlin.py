@@ -9,6 +9,7 @@ import os
 
 import torch
 
+from kavor.hardware import get_device_spec
 from kavor.kernels.fp8 import marlin_build, marlin_prepare
 from kavor.utils.logger import logger
 
@@ -33,11 +34,11 @@ def _should_use_atomic_add(m: int, n: int, k: int, dtype: torch.dtype) -> bool:
         return False
     if os.environ.get("KAVOR_MARLIN_USE_ATOMIC_ADD", "") in ("", "0"):
         return False
-    cc = torch.cuda.get_device_capability()
-    if cc[0] < 9 and dtype == torch.bfloat16:
+    hw = get_device_spec()
+    if hw.capability is not None and hw.capability[0] < 9 and dtype == torch.bfloat16:
         global _warned_atomic
         if not _warned_atomic:
-            logger.warning("SM%d0 不支持 bf16 atomicAdd,Marlin 关闭 atomic reduce", cc[0])
+            logger.warning("SM%d0 不支持 bf16 atomicAdd,Marlin 关闭 atomic reduce", hw.capability[0])
             _warned_atomic = True
         return False
     return True
@@ -53,10 +54,10 @@ class MarlinKernel:
 
     @classmethod
     def is_available(cls, cfg) -> tuple[bool, str]:
-        if not torch.cuda.is_available():
+        hw = get_device_spec()
+        if not hw.is_cuda:
             return False, "需要 CUDA"
-        cc = torch.cuda.get_device_capability()
-        cc_int = cc[0] * 10 + cc[1]
+        cc_int = hw.cc_number
         if not 80 <= cc_int <= 90:
             return False, f"Marlin 仅支持 SM80/86/89/90,当前 SM{cc_int}"
         ok, reason = marlin_build.marlin_available()

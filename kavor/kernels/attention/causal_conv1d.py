@@ -93,7 +93,7 @@ def causal_conv1d_update_inplace(
     assert x.stride(-1) == 1
     has_bias = bias is not None
     if bias is None:
-        bias = x.new_zeros(1)
+        bias = x  # HAS_BIAS=False: pointer is never read
     o = torch.empty((B, C), dtype=x.dtype, device=x.device)
     BC = 128
     _causal_conv1d_update_kernel[(B, triton.cdiv(C, BC))](
@@ -190,7 +190,7 @@ def varlen_causal_conv1d(
     assert x.stride(-1) == 1
     has_bias = bias is not None
     if bias is None:
-        bias = x.new_zeros(1)
+        bias = x  # HAS_BIAS=False: pointer is never read
     y = torch.empty((total, C), dtype=x.dtype, device=x.device)
     if max_len is None:
         max_len = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
@@ -269,7 +269,7 @@ def varlen_conv_state_update(
 def _varlen_conv_qkv_l2norm_kernel(
     x_ptr, q_ptr, k_ptr, v_ptr,
     s_ptr, cu_ptr, w_ptr, b_ptr,
-    stride_s_n,
+    stride_s_n, stride_x_t,
     q_dim, k_dim, v_dim, eps,
     C: tl.constexpr, BC: tl.constexpr, BT: tl.constexpr, K: tl.constexpr,
     HAS_BIAS: tl.constexpr, ACT: tl.constexpr,
@@ -298,7 +298,7 @@ def _varlen_conv_qkv_l2norm_kernel(
         a = (t0 - (K - 1) + j + t).to(tl.int64)
         from_x = a >= start
         xv = tl.load(
-            x_ptr + a[:, None] * C + c[None, :],
+            x_ptr + a[:, None] * stride_x_t + c[None, :],
             mask=(from_x & mask_t)[:, None] & mask_c[None, :], other=0.0).to(tl.float32)
         sc = a - start + (K - 1)
         sv = tl.load(
@@ -335,6 +335,118 @@ def _varlen_conv_qkv_l2norm_kernel(
                  mask=mask_t[:, None] & mask_c[None, :])
 
 
+@triton.jit
+def _varlen_conv_qkv_l2norm_pool_kernel(
+    x_ptr, q_ptr, k_ptr, v_ptr,
+    pool_ptr, slots_ptr, cu_ptr, w_ptr, b_ptr,
+    stride_pool_slot, stride_slots, stride_x_t,
+    q_dim, k_dim, v_dim, eps,
+    C: tl.constexpr, BC: tl.constexpr, BT: tl.constexpr, K: tl.constexpr,
+    HAS_BIAS: tl.constexpr, ACT: tl.constexpr,
+):
+    """Pool-backed variant of the qkv conv: reads the prefix state directly
+    from the state page for ``slots[i_n]`` (no gather/where materialization)."""
+    i_n = tl.program_id(0)
+    i_c = tl.program_id(1)
+    i_t = tl.program_id(2)
+    start = tl.load(cu_ptr + i_n)
+    end = tl.load(cu_ptr + i_n + 1)
+    t0 = start + i_t * BT
+    if t0 >= end:
+        return
+    slot = tl.load(slots_ptr + i_n.to(tl.int64) * stride_slots).to(tl.int64)
+    c = i_c * BC + tl.arange(0, BC)
+    mask_c = c < C
+    t = tl.arange(0, BT)
+    mask_t = t0 + t < end
+    acc = tl.zeros([BT, BC], dtype=tl.float32)
+    if HAS_BIAS:
+        acc += tl.load(b_ptr + c, mask=mask_c, other=0.0).to(tl.float32)[None, :]
+    for j in tl.static_range(K):
+        a = (t0 - (K - 1) + j + t).to(tl.int64)
+        from_x = a >= start
+        xv = tl.load(
+            x_ptr + a[:, None] * stride_x_t + c[None, :],
+            mask=(from_x & mask_t)[:, None] & mask_c[None, :], other=0.0).to(tl.float32)
+        sc = a - start + (K - 1)
+        sv = tl.load(
+            pool_ptr + slot * stride_pool_slot
+            + c[None, :] * (K - 1) + sc[:, None],
+            mask=((~from_x) & (sc >= 0) & (sc < K - 1))[:, None] & mask_c[None, :],
+            other=0.0).to(tl.float32)
+        v = tl.where(from_x[:, None], xv, sv)
+        wj = tl.load(w_ptr + c * K + j, mask=mask_c, other=0.0).to(tl.float32)
+        acc += v * wj[None, :]
+    if ACT:
+        acc = acc.to(q_ptr.dtype.element_ty).to(tl.float32)
+        acc = acc * tl.sigmoid(acc)
+    x_bf = acc.to(q_ptr.dtype.element_ty).to(tl.float32)
+    c0 = i_c * BC
+    if c0 < q_dim:
+        rstd = 1.0 / tl.sqrt(tl.sum(x_bf * x_bf, axis=1) + eps)
+        y = (x_bf * rstd[:, None]).to(q_ptr.dtype.element_ty)
+        ta = (t0 + t).to(tl.int64)
+        tl.store(q_ptr + ta[:, None] * q_dim + c[None, :], y,
+                 mask=mask_t[:, None] & mask_c[None, :])
+    elif c0 < q_dim + k_dim:
+        rstd = 1.0 / tl.sqrt(tl.sum(x_bf * x_bf, axis=1) + eps)
+        y = (x_bf * rstd[:, None]).to(k_ptr.dtype.element_ty)
+        cc = c - q_dim
+        ta = (t0 + t).to(tl.int64)
+        tl.store(k_ptr + ta[:, None] * k_dim + cc[None, :], y,
+                 mask=mask_t[:, None] & mask_c[None, :])
+    else:
+        y = x_bf.to(v_ptr.dtype.element_ty)
+        cc = c - q_dim - k_dim
+        ta = (t0 + t).to(tl.int64)
+        tl.store(v_ptr + ta[:, None] * v_dim + cc[None, :], y,
+                 mask=mask_t[:, None] & mask_c[None, :])
+
+
+def varlen_causal_conv1d_qkv_l2norm_pool(
+    x: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    conv_pool: torch.Tensor,
+    slots: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    activation: str | None,
+    q_dim: int,
+    k_dim: int,
+    v_dim: int,
+    eps: float = 1e-6,
+    max_len: int | None = None,
+):
+    """varlen conv qkv + L2 norm, reading prefix states from a page pool."""
+    total, C = x.shape
+    assert C == q_dim + k_dim + v_dim
+    assert q_dim % 128 == 0 and k_dim % 128 == 0 and v_dim % 128 == 0
+    N = cu_seqlens.numel() - 1
+    K = weight.shape[-1]
+    assert conv_pool.dtype == x.dtype and conv_pool.stride(1) == K - 1
+    assert conv_pool.stride(2) == 1
+    assert slots.shape[0] == N
+    has_bias = bias is not None
+    if bias is None:
+        bias = x  # HAS_BIAS=False: pointer is never read
+    q_out = torch.empty((total, q_dim), dtype=x.dtype, device=x.device)
+    k_out = torch.empty((total, k_dim), dtype=x.dtype, device=x.device)
+    v_out = torch.empty((total, v_dim), dtype=x.dtype, device=x.device)
+    if max_len is None:
+        max_len = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
+    BC, BT = 128, 16
+    _varlen_conv_qkv_l2norm_pool_kernel[
+        (N, triton.cdiv(C, BC), triton.cdiv(max_len, BT))](
+        x, q_out, k_out, v_out,
+        conv_pool, slots, cu_seqlens, weight, bias,
+        conv_pool.stride(0), slots.stride(0), x.stride(0),
+        q_dim, k_dim, v_dim, eps,
+        C=C, BC=BC, BT=BT, K=K,
+        HAS_BIAS=has_bias, ACT=activation is not None,
+        num_warps=4, num_stages=2)
+    return q_out, k_out, v_out
+
+
 def varlen_causal_conv1d_qkv_l2norm(
     x: torch.Tensor,
     cu_seqlens: torch.Tensor,
@@ -356,7 +468,7 @@ def varlen_causal_conv1d_qkv_l2norm(
     assert states.shape == (N, C, K - 1) and states.is_contiguous()
     has_bias = bias is not None
     if bias is None:
-        bias = x.new_zeros(1)
+        bias = x  # HAS_BIAS=False: pointer is never read
     q_out = torch.empty((total, q_dim), dtype=x.dtype, device=x.device)
     k_out = torch.empty((total, k_dim), dtype=x.dtype, device=x.device)
     v_out = torch.empty((total, v_dim), dtype=x.dtype, device=x.device)
@@ -367,7 +479,7 @@ def varlen_causal_conv1d_qkv_l2norm(
         (N, triton.cdiv(C, BC), triton.cdiv(max_len, BT))
     ](
         x, q_out, k_out, v_out, states, cu_seqlens, weight, bias,
-        states.stride(0),
+        states.stride(0), x.stride(0),
         q_dim, k_dim, v_dim, eps,
         C=C, BC=BC, BT=BT, K=K,
         HAS_BIAS=has_bias, ACT=activation is not None,

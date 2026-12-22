@@ -4,6 +4,8 @@ from time import perf_counter
 import torch
 import torch.nn.functional as F
 
+from kavor.kernels.device_configs import moe_triton_config
+
 try:
     import triton
     import triton.language as tl
@@ -178,7 +180,7 @@ def moe_topk_router(logits: torch.Tensor, top_k: int) -> tuple[torch.Tensor, tor
         logits, ids, weights, num_experts,
         TOP_K=top_k, BLOCK_E=max(triton.next_power_of_2(num_experts), 16),
         BLOCK_K=max(triton.next_power_of_2(top_k), 1),
-        num_warps=4)
+        num_warps=1)
     return weights, ids
 
 
@@ -348,20 +350,38 @@ def moe_gate_up_kernel(
     acc_g = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     acc_u = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     # Use range (not unrolling) so Triton software-pipelines the K loop.
-    for k0 in range(0, hidden_size, BLOCK_K):
-        x_tile = tl.load(x_ptrs, mask=valid[:, None], other=0.0)
-        wg = tl.load(wg_ptrs).to(tl.bfloat16)
-        wu = tl.load(wu_ptrs).to(tl.bfloat16)
-        if HAS_SCALE:
-            kb_idx = k0 // BLOCK_K
-            acc_g += tl.dot(x_tile, wg) * tl.load(s_gate + kb_idx).to(tl.float32)
-            acc_u += tl.dot(x_tile, wu) * tl.load(s_up + kb_idx).to(tl.float32)
-        else:
+    if HAS_SCALE:
+        SUB: tl.constexpr = 128
+        NSUB: tl.constexpr = BLOCK_K // SUB
+        offs_ks = tl.arange(0, SUB)
+        for k0 in range(0, hidden_size, BLOCK_K):
+            for j in tl.static_range(NSUB):
+                kk = k0 + j * SUB
+                x_tile = tl.load(
+                    x_ptr + tok[:, None] * hidden_size
+                    + (kk + offs_ks)[None, :],
+                    mask=valid[:, None], other=0.0)
+                wg = tl.load(
+                    gate_w + offs_n[:, None].to(tl.int64) * hidden_size
+                    + (kk + offs_ks)[None, :]).to(tl.bfloat16)
+                wu = tl.load(
+                    up_w + offs_n[:, None].to(tl.int64) * hidden_size
+                    + (kk + offs_ks)[None, :]).to(tl.bfloat16)
+                kb_idx = kk // SUB
+                acc_g += tl.dot(x_tile, tl.trans(wg)) * tl.load(
+                    s_gate + kb_idx).to(tl.float32)
+                acc_u += tl.dot(x_tile, tl.trans(wu)) * tl.load(
+                    s_up + kb_idx).to(tl.float32)
+    else:
+        for k0 in range(0, hidden_size, BLOCK_K):
+            x_tile = tl.load(x_ptrs, mask=valid[:, None], other=0.0)
+            wg = tl.load(wg_ptrs).to(tl.bfloat16)
+            wu = tl.load(wu_ptrs).to(tl.bfloat16)
             acc_g += tl.dot(x_tile, wg)
             acc_u += tl.dot(x_tile, wu)
-        x_ptrs += BLOCK_K
-        wg_ptrs += BLOCK_K
-        wu_ptrs += BLOCK_K
+            x_ptrs += BLOCK_K
+            wg_ptrs += BLOCK_K
+            wu_ptrs += BLOCK_K
 
     y = acc_g * tl.sigmoid(acc_g) * acc_u       # silu(gate) * up
     out_ptrs = out_ptr + rows[:, None] * local_inter + offs_n[None, :]
@@ -426,18 +446,199 @@ def moe_down_kernel(
         s_base = s_ptr + (e_off * (hidden_size // 128) + n_blk) * (local_inter // 128)
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k0 in range(0, local_inter, BLOCK_K):
-        x_tile = tl.load(x2_ptrs, mask=valid[:, None], other=0.0)
-        w = tl.load(w_ptrs).to(tl.bfloat16)
-        if HAS_SCALE:
-            acc += tl.dot(x_tile, w) * tl.load(s_base + k0 // BLOCK_K).to(tl.float32)
-        else:
+    if HAS_SCALE:
+        SUB: tl.constexpr = 128
+        NSUB: tl.constexpr = BLOCK_K // SUB
+        offs_ks = tl.arange(0, SUB)
+        for k0 in range(0, local_inter, BLOCK_K):
+            for j in tl.static_range(NSUB):
+                kk = k0 + j * SUB
+                x_tile = tl.load(
+                    x2_ptr + rows[:, None] * local_inter
+                    + (kk + offs_ks)[None, :],
+                    mask=valid[:, None], other=0.0)
+                w = tl.load(
+                    w_base + offs_n[:, None].to(tl.int64) * local_inter
+                    + (kk + offs_ks)[None, :]).to(tl.bfloat16)
+                acc += tl.dot(x_tile, tl.trans(w)) * tl.load(
+                    s_base + kk // SUB).to(tl.float32)
+    else:
+        for k0 in range(0, local_inter, BLOCK_K):
+            x_tile = tl.load(x2_ptrs, mask=valid[:, None], other=0.0)
+            w = tl.load(w_ptrs).to(tl.bfloat16)
             acc += tl.dot(x_tile, w)
-        x2_ptrs += BLOCK_K
-        w_ptrs += BLOCK_K
+            x2_ptrs += BLOCK_K
+            w_ptrs += BLOCK_K
 
     out_ptrs = out_ptr + rows[:, None] * hidden_size + offs_n[None, :]
     tl.store(out_ptrs, acc.to(out_ptr.dtype.element_ty), mask=valid[:, None])
+
+
+@triton.jit
+def moe_direct_gate_up_kernel(
+    x_ptr, ids_ptr, w_ptr, s_ptr, out_ptr,
+    shared_w_ptr, shared_s_ptr, shared_out_ptr,
+    hidden_size, local_inter, inter_blocks, num_tokens,
+    TOP_K: tl.constexpr,
+    BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    HAS_SHARED: tl.constexpr,
+):
+    """Route-per-slot gate/up GEMM + silu(gate)*up without route alignment.
+
+    Small decode batches give each routed expert its own token; sorting and
+    block-aligning eight slots costs five metadata kernels per layer.  This
+    kernel uses the same 128-wide block-scale tensor-core dot order as the
+    grouped path, keeping outputs bitwise identical while skipping alignment.
+    With ``HAS_SHARED`` an extra program row (index ``routes``) computes the
+    dense shared-expert gate/up + SiLU on the same grid, so the shared expert
+    overlaps the routed experts in one launch instead of serializing before
+    them.
+    """
+    route = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    num_routes = num_tokens * TOP_K
+    if HAS_SHARED and route == num_routes:
+        offs_t = tl.arange(0, 16)
+        tm = offs_t < num_tokens
+        on = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        nm = on < local_inter
+        kb = hidden_size // 128
+        n_block = (pid_n * BLOCK_N) // 128
+        s_gate = shared_s_ptr + n_block * kb
+        s_up = shared_s_ptr + (local_inter // 128 + n_block) * kb
+        gate_w = shared_w_ptr + on.to(tl.int64) * hidden_size
+        up_w = gate_w + local_inter * hidden_size
+        acc_g = tl.zeros((16, BLOCK_N), tl.float32)
+        acc_u = tl.zeros((16, BLOCK_N), tl.float32)
+        for kk in range(0, hidden_size, 128):
+            rk = kk + tl.arange(0, 128)
+            xv = tl.load(
+                x_ptr + offs_t[:, None].to(tl.int64) * hidden_size
+                + rk[None, :], mask=tm[:, None], other=0.0)
+            wg = tl.load(
+                gate_w[None, :] + rk[:, None],
+                mask=nm[None, :], other=0.0).to(tl.bfloat16)
+            wu = tl.load(
+                up_w[None, :] + rk[:, None],
+                mask=nm[None, :], other=0.0).to(tl.bfloat16)
+            sg = tl.load(s_gate + kk // 128).to(tl.float32)
+            su = tl.load(s_up + kk // 128).to(tl.float32)
+            acc_g += tl.dot(xv, wg) * sg
+            acc_u += tl.dot(xv, wu) * su
+        g = acc_g.to(tl.bfloat16).to(tl.float32)
+        u = acc_u.to(tl.bfloat16).to(tl.float32)
+        y = (g * tl.sigmoid(g) * u).to(tl.bfloat16)
+        tl.store(
+            shared_out_ptr + offs_t[:, None].to(tl.int64) * local_inter
+            + on[None, :], y, mask=tm[:, None] & nm[None, :])
+        return
+    tok = route // TOP_K
+    expert = tl.load(ids_ptr + route).to(tl.int64)
+    om = tl.arange(0, 16)
+    on = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, 128)
+    gate_w = w_ptr + expert * (2 * local_inter) * hidden_size
+    up_w = gate_w + local_inter * hidden_size
+    kb = hidden_size // 128
+    n_start = pid_n * BLOCK_N
+    s_gate = s_ptr + (expert * inter_blocks + n_start // 128) * kb
+    s_up = s_ptr + (expert * inter_blocks + (local_inter + n_start) // 128) * kb
+    acc_g = tl.zeros((16, BLOCK_N), tl.float32)
+    acc_u = tl.zeros((16, BLOCK_N), tl.float32)
+    x_row = x_ptr + tok.to(tl.int64) * hidden_size
+    NSUB: tl.constexpr = BLOCK_K // 128
+    for k0 in range(0, hidden_size, BLOCK_K):
+        for j in tl.static_range(NSUB):
+            kk = k0 + j * 128
+            rk = kk + offs_k
+            xv = tl.load(x_row + rk)
+            xt = tl.broadcast_to(xv[None, :], (16, 128))
+            wg = tl.load(
+                gate_w + on[:, None].to(tl.int64) * hidden_size
+                + rk[None, :]).to(tl.bfloat16)
+            wu = tl.load(
+                up_w + on[:, None].to(tl.int64) * hidden_size
+                + rk[None, :]).to(tl.bfloat16)
+            s_g = tl.load(s_gate + kk // 128).to(tl.float32)
+            s_u = tl.load(s_up + kk // 128).to(tl.float32)
+            acc_g += tl.dot(xt, tl.trans(wg)) * s_g
+            acc_u += tl.dot(xt, tl.trans(wu)) * s_u
+    y = acc_g * tl.sigmoid(acc_g) * acc_u
+    out_ptrs = (out_ptr + route.to(tl.int64) * local_inter
+                + on[None, :] + om[:, None] * 0)
+    tl.store(out_ptrs, y.to(out_ptr.dtype.element_ty),
+             mask=(om[:, None] == 0))
+
+
+@triton.jit
+def moe_direct_down_kernel(
+    x2_ptr, ids_ptr, w_ptr, s_ptr, out_ptr,
+    shared_x_ptr, shared_w_ptr, shared_s_ptr, shared_out_ptr,
+    hidden_size, local_inter, num_tokens,
+    TOP_K: tl.constexpr,
+    BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    HAS_SHARED: tl.constexpr,
+):
+    """Transposed tensor-core down GEMV for one routed expert slot.
+
+    Output rows are the MMA M dimension (all useful), while the token is
+    padded to one 8-wide N column; this halves the padded MMA work versus the
+    standard orientation and keeps weights coalesced along K.  With
+    ``HAS_SHARED`` the extra program row computes the dense shared-expert down
+    projection from the shared gate/up program's activation in the same grid.
+    """
+    route = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    num_routes = num_tokens * TOP_K
+    if HAS_SHARED and route == num_routes:
+        offs_t = tl.arange(0, 16)
+        tm = offs_t < num_tokens
+        on = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        nm = on < hidden_size
+        n_block = (pid_n * BLOCK_N) // 128
+        s_base = shared_s_ptr + n_block * (local_inter // 128)
+        acc_s = tl.zeros((16, BLOCK_N), tl.float32)
+        for kk in range(0, local_inter, 128):
+            rk = kk + tl.arange(0, 128)
+            xs = tl.load(
+                shared_x_ptr + offs_t[:, None].to(tl.int64) * local_inter
+                + rk[None, :], mask=tm[:, None], other=0.0)
+            ws = tl.load(
+                shared_w_ptr + on[None, :].to(tl.int64) * local_inter
+                + rk[:, None], mask=nm[None, :], other=0.0).to(tl.bfloat16)
+            sc = tl.load(s_base + kk // 128).to(tl.float32)
+            acc_s += tl.dot(xs, ws) * sc
+        tl.store(
+            shared_out_ptr + offs_t[:, None].to(tl.int64) * hidden_size
+            + on[None, :], acc_s.to(tl.bfloat16),
+            mask=tm[:, None] & nm[None, :])
+        return
+    expert = tl.load(ids_ptr + route).to(tl.int64)
+    on = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    cols = tl.arange(0, 8)
+    offs_k = tl.arange(0, 128)
+    w_base = w_ptr + expert * hidden_size * local_inter
+    n_blk = (pid_n * BLOCK_N) // 128
+    s_base = s_ptr + (
+        expert * (hidden_size // 128) + n_blk) * (local_inter // 128)
+    acc = tl.zeros((BLOCK_N, 8), tl.float32)
+    x2_row = x2_ptr + route.to(tl.int64) * local_inter
+    NSUB: tl.constexpr = BLOCK_K // 128
+    for k0 in range(0, local_inter, BLOCK_K):
+        for j in tl.static_range(NSUB):
+            kk = k0 + j * 128
+            rk = kk + offs_k
+            xv = tl.load(x2_row + rk)
+            xm = tl.where(cols[None, :] == 0, xv[:, None], 0.0)
+            w = tl.load(
+                w_base + on[:, None].to(tl.int64) * local_inter
+                + rk[None, :]).to(tl.bfloat16)
+            acc += tl.dot(w, xm) * tl.load(
+                s_base + kk // 128).to(tl.float32)
+    out_ptrs = (out_ptr + route.to(tl.int64) * hidden_size
+                + on[:, None] + cols[None, :] * 0)
+    tl.store(out_ptrs, acc.to(out_ptr.dtype.element_ty),
+             mask=(cols[None, :] == 0))
 
 
 @triton.jit
@@ -472,6 +673,33 @@ def moe_unpermute_sum_kernel(
         s = tl.load(shared_ptr + t * hidden_size + offs).to(tl.float32)
         acc += s * tl.sigmoid(g)
     tl.store(out_ptr + t * hidden_size + offs,
+             acc.to(out_ptr.dtype.element_ty))
+
+
+@triton.jit
+def moe_direct_unpermute_sum_kernel(
+    rows_ptr, w_ptr, out_ptr,
+    shared_ptr, gate_ptr,
+    hidden_size, TOP_K: tl.constexpr, BLOCK_N: tl.constexpr,
+    HAS_SHARED: tl.constexpr,
+):
+    """Weighted sum of a token's top_k direct-route rows (plus shared expert)."""
+    t = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    acc = tl.zeros((BLOCK_N,), tl.float32)
+    for k in tl.static_range(TOP_K):
+        row = t * TOP_K + k
+        w = tl.load(w_ptr + row).to(tl.float32)
+        v = tl.load(rows_ptr + row.to(tl.int64) * hidden_size + offs).to(tl.float32)
+        acc += w * v
+    if HAS_SHARED:
+        # Match `routed bf16 -> sigmoid_mul_add` rounding.
+        acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32)
+        g = tl.load(gate_ptr + t).to(tl.float32)
+        s = tl.load(shared_ptr + t.to(tl.int64) * hidden_size + offs).to(tl.float32)
+        acc += s * tl.sigmoid(g)
+    tl.store(out_ptr + t.to(tl.int64) * hidden_size + offs,
              acc.to(out_ptr.dtype.element_ty))
 
 
@@ -515,7 +743,7 @@ def pick_block_sizes(local_inter: int, hidden_size: int, has_scale: bool) -> tup
         assert local_inter % 128 == 0 and hidden_size % 128 == 0, (
             f"fp8 block scale requires local_inter/hidden to be multiples of "
             f"128, got {local_inter}/{hidden_size}")
-        return 128, 128
+        return 16, 128
     block_n = 128 if hidden_size % 128 == 0 else 64 if hidden_size % 64 == 0 else 32
     block_k = 64 if local_inter % 64 == 0 else 32
     assert hidden_size % block_n == 0 and local_inter % block_k == 0
@@ -537,7 +765,8 @@ class TritonMoePlan:
         "has_scale", "top_k", "block_m", "num_blocks", "sorted_ids",
         "expert_ids", "slot_rows", "gate_block_n", "gate_block_k",
         "down_block_n", "down_block_k", "num_warps", "inter_blocks", "act",
-        "slot_out",
+        "slot_out", "gate_num_warps", "gate_num_stages",
+        "down_num_warps", "down_num_stages",
     )
 
 
@@ -569,10 +798,10 @@ def prepare_moe_triton_plan(
     else:
         sorted_ids, expert_ids, slot_rows = alignment
     num_blocks = expert_ids.numel()
-    gate_block_n, gate_block_k = pick_gate_up_block_sizes(
-        local_inter, hidden_size, has_scale)
-    down_block_n, down_block_k = pick_block_sizes(
-        local_inter, hidden_size, has_scale)
+    cfg = moe_triton_config(
+        num_tokens, hidden_size, local_inter, has_scale, block_m)
+    gate_block_n, gate_block_k = cfg.gate_block_n, cfg.gate_block_k
+    down_block_n, down_block_k = cfg.down_block_n, cfg.down_block_k
     # gate/up 只开 4 warps:实测 16k prefill(BLOCK_M=64)改 8 warps 反而慢 ~5%
     # (N 方向只有 32 宽,多出来的 warp 吃不满 tile)。down 的 N 是 128,宽 tile 用 8。
     num_warps = 4 if block_m <= 16 else 8
@@ -595,6 +824,10 @@ def prepare_moe_triton_plan(
     plan.down_block_n = down_block_n
     plan.down_block_k = down_block_k
     plan.num_warps = num_warps
+    plan.gate_num_warps = cfg.gate_warps
+    plan.gate_num_stages = cfg.gate_stages
+    plan.down_num_warps = cfg.down_warps
+    plan.down_num_stages = cfg.down_stages
     plan.inter_blocks = two_inter // 128
     # Offload waves fill every live expert block exactly once across waves.
     plan.act = torch.empty(
@@ -627,9 +860,8 @@ def launch_moe_triton_wave(
         BLOCK_M=plan.block_m, BLOCK_N=plan.gate_block_n, BLOCK_K=plan.gate_block_k,
         HAS_SCALE=has_scale,
         HAS_SLOT_MAP=has_slot_map,
-        num_warps=4,
-        num_stages=pick_gate_up_num_stages(
-            plan.gate_block_n, plan.gate_block_k, plan.block_m),
+        num_warps=plan.gate_num_warps,
+        num_stages=plan.gate_num_stages,
     )
     moe_down_kernel[(plan.num_blocks, plan.hidden_size // plan.down_block_n)](
         plan.act, plan.sorted_ids, plan.expert_ids, slot_arg, down_proj,
@@ -639,8 +871,8 @@ def launch_moe_triton_wave(
         BLOCK_M=plan.block_m, BLOCK_N=plan.down_block_n, BLOCK_K=plan.down_block_k,
         HAS_SCALE=has_scale,
         HAS_SLOT_MAP=has_slot_map,
-        num_warps=plan.num_warps,
-        num_stages=pick_num_stages(plan.down_block_k, plan.down_block_n),
+        num_warps=plan.down_num_warps,
+        num_stages=plan.down_num_stages,
     )
 
 
@@ -671,6 +903,255 @@ def finish_moe_triton_plan(
     return out
 
 
+_MOE_DIRECT_GATE_BLOCK_N = 32
+_MOE_DIRECT_GATE_BLOCK_K = 256
+_MOE_DIRECT_DOWN_BLOCK_N = 32
+_MOE_DIRECT_DOWN_BLOCK_K = 128
+
+
+def _moe_direct_enabled() -> bool:
+    return os.environ.get("KAVOR_MOE_DIRECT", "1") not in ("", "0")
+
+
+def _moe_direct_max_routes() -> int:
+    raw = os.environ.get("KAVOR_MOE_DIRECT_MAX_ROUTES")
+    if raw not in (None, ""):
+        try:
+            return int(raw)
+        except ValueError:
+            return 0
+    return 64
+
+
+def _moe_direct_config(num_tokens: int, local_inter: int):
+    """(gate_bn, gate_bk, gate_warps, gate_stages, down_bn, down_bk,
+    down_warps, down_stages) for the direct per-route kernels."""
+    if num_tokens >= 6 and local_inter % 64 == 0:
+        gate_bn, gate_warps, gate_stages = 64, 8, 2
+    else:
+        gate_bn, gate_warps, gate_stages = 32, 4, 2
+    down_bn, down_bk, down_warps, down_stages = 32, 128, 2, 2
+    return (gate_bn, _MOE_DIRECT_GATE_BLOCK_K, gate_warps, gate_stages,
+            down_bn, down_bk, down_warps, down_stages)
+
+
+def _moe_direct_eligible(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    gate_up_proj: torch.Tensor,
+    gate_up_scale: torch.Tensor | None,
+    down_proj: torch.Tensor,
+    down_scale: torch.Tensor | None,
+    expert_slot_map: torch.Tensor | None,
+) -> bool:
+    if (not HAS_TRITON or expert_slot_map is not None
+            or not _moe_direct_enabled()):
+        return False
+    if (not x.is_cuda or x.dtype != torch.bfloat16 or x.dim() != 2
+            or not x.is_contiguous()):
+        return False
+    if gate_up_scale is None or down_scale is None:
+        return False
+    if (not topk_ids.is_cuda or not topk_ids.is_contiguous()
+            or not topk_weights.is_contiguous()):
+        return False
+    if topk_ids.dim() != 2 or topk_weights.shape != topk_ids.shape:
+        return False
+    if topk_ids.dtype not in (torch.int32, torch.int64):
+        return False
+    if (gate_up_proj.dim() != 3 or gate_up_proj.shape[1] % 2
+            or not gate_up_proj.is_contiguous() or not down_proj.is_contiguous()
+            or not gate_up_scale.is_contiguous() or not down_scale.is_contiguous()):
+        return False
+    hidden = x.shape[1]
+    two_inter = gate_up_proj.shape[1]
+    local_inter = two_inter // 2
+    if (hidden % _MOE_DIRECT_GATE_BLOCK_K or local_inter % 128
+            or hidden % _MOE_DIRECT_DOWN_BLOCK_N
+            or local_inter % _MOE_DIRECT_GATE_BLOCK_N
+            or down_proj.shape != (gate_up_proj.shape[0], hidden, local_inter)):
+        return False
+    routes = x.shape[0] * topk_ids.shape[1]
+    return 0 < routes <= _moe_direct_max_routes()
+
+
+def moe_forward_triton_direct(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    gate_up_proj: torch.Tensor,
+    gate_up_scale: torch.Tensor,
+    down_proj: torch.Tensor,
+    down_scale: torch.Tensor,
+    shared: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+    wait_event: torch.cuda.Event | None = None,
+) -> torch.Tensor:
+    """Route-per-slot MoE for small decode batches (no block alignment)."""
+    num_tokens, hidden = x.shape
+    top_k = topk_ids.shape[1]
+    routes = num_tokens * top_k
+    local_inter = gate_up_proj.shape[1] // 2
+    ids = topk_ids.reshape(-1)
+    (gate_bn, gate_bk, gate_warps, gate_stages,
+     down_bn, down_bk, down_warps, down_stages) = _moe_direct_config(
+        num_tokens, local_inter)
+    act = torch.empty((routes, local_inter), dtype=x.dtype, device=x.device)
+    moe_direct_gate_up_kernel[
+        (routes, local_inter // gate_bn)](
+        x, ids, gate_up_proj, gate_up_scale, act,
+        x, x, x,
+        hidden, local_inter, gate_up_proj.shape[1] // 128, num_tokens,
+        TOP_K=top_k, BLOCK_N=gate_bn, BLOCK_K=gate_bk,
+        HAS_SHARED=False,
+        num_warps=gate_warps, num_stages=gate_stages)
+    route_out = torch.empty((routes, hidden), dtype=x.dtype, device=x.device)
+    moe_direct_down_kernel[
+        (routes, hidden // down_bn)](
+        act, ids, down_proj, down_scale, route_out,
+        act, x, x, x,
+        hidden, local_inter, num_tokens, TOP_K=top_k,
+        BLOCK_N=down_bn, BLOCK_K=down_bk,
+        HAS_SHARED=False,
+        num_warps=down_warps, num_stages=down_stages)
+    out = torch.empty((num_tokens, hidden), dtype=x.dtype, device=x.device)
+    block_n = pick_unpermute_block_n(hidden)
+    has_shared = shared is not None
+    if wait_event is not None:
+        torch.cuda.current_stream().wait_event(wait_event)
+    moe_direct_unpermute_sum_kernel[
+        (num_tokens, hidden // block_n)](
+        route_out, topk_weights.reshape(-1), out,
+        shared if has_shared else x,
+        shared_gate if has_shared else x,
+        hidden, TOP_K=top_k, BLOCK_N=block_n,
+        HAS_SHARED=has_shared, num_warps=4)
+    return out
+
+
+def moe_direct_fused_shared_eligible(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    gate_up_proj: torch.Tensor,
+    gate_up_scale: torch.Tensor | None,
+    down_proj: torch.Tensor,
+    down_scale: torch.Tensor | None,
+    shared_gate_up_w: torch.Tensor | None,
+    shared_gate_up_s: torch.Tensor | None,
+    shared_down_w: torch.Tensor | None,
+    shared_down_s: torch.Tensor | None,
+    shared_gate: torch.Tensor | None,
+    expert_slot_map: torch.Tensor | None = None,
+) -> bool:
+    """Preconditions for folding the dense shared expert into the direct MoE."""
+    if os.environ.get("KAVOR_DISABLE_MOE_SHARED_FUSE", "") not in ("", "0"):
+        return False
+    if not _moe_direct_eligible(
+            x, topk_ids, topk_weights, gate_up_proj, gate_up_scale,
+            down_proj, down_scale, expert_slot_map):
+        return False
+    num_tokens, hidden = x.shape
+    if num_tokens > 16:
+        return False
+    local_inter = gate_up_proj.shape[1] // 2
+    if (shared_gate_up_w is None or shared_gate_up_s is None
+            or shared_down_w is None or shared_down_s is None
+            or shared_gate is None):
+        return False
+    if (shared_gate_up_w.dtype != torch.int8
+            or not shared_gate_up_w.is_cuda
+            or not shared_gate_up_w.is_contiguous()
+            or shared_gate_up_w.dim() != 2
+            or shared_gate_up_w.shape != (2 * local_inter, hidden)):
+        return False
+    if (shared_gate_up_s.dtype != torch.float32
+            or not shared_gate_up_s.is_cuda
+            or not shared_gate_up_s.is_contiguous()
+            or shared_gate_up_s.shape
+            != (2 * local_inter // 128, hidden // 128)):
+        return False
+    if (shared_down_w.dtype != torch.int8
+            or not shared_down_w.is_cuda
+            or not shared_down_w.is_contiguous()
+            or shared_down_w.dim() != 2
+            or shared_down_w.shape != (hidden, local_inter)):
+        return False
+    if (shared_down_s.dtype != torch.float32
+            or not shared_down_s.is_cuda
+            or not shared_down_s.is_contiguous()
+            or shared_down_s.shape != (hidden // 128, local_inter // 128)):
+        return False
+    if (shared_gate.dtype != x.dtype or shared_gate.shape != (num_tokens, 1)
+            or not shared_gate.is_contiguous() or not shared_gate.is_cuda):
+        return False
+    (gate_bn, _, _, _, down_bn, _, _, _) = _moe_direct_config(
+        num_tokens, local_inter)
+    if (128 % gate_bn or 128 % down_bn
+            or local_inter % gate_bn or local_inter % 128
+            or hidden % down_bn or hidden % 128):
+        return False
+    return True
+
+
+def moe_forward_triton_direct_fused_shared(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    gate_up_proj: torch.Tensor,
+    gate_up_scale: torch.Tensor,
+    down_proj: torch.Tensor,
+    down_scale: torch.Tensor,
+    shared_gate_up_w: torch.Tensor,
+    shared_gate_up_s: torch.Tensor,
+    shared_down_w: torch.Tensor,
+    shared_down_s: torch.Tensor,
+    shared_gate: torch.Tensor,
+) -> torch.Tensor:
+    """Direct routed MoE with shared gate/up+SiLU and down folded into the
+    routed grids (one gate/up launch and one down launch total)."""
+    num_tokens, hidden = x.shape
+    top_k = topk_ids.shape[1]
+    routes = num_tokens * top_k
+    local_inter = gate_up_proj.shape[1] // 2
+    ids = topk_ids.reshape(-1)
+    (gate_bn, gate_bk, gate_warps, gate_stages,
+     down_bn, down_bk, down_warps, down_stages) = _moe_direct_config(
+        num_tokens, local_inter)
+    act = torch.empty((routes, local_inter), dtype=x.dtype, device=x.device)
+    shared_act = torch.empty((num_tokens, local_inter), dtype=x.dtype,
+                             device=x.device)
+    moe_direct_gate_up_kernel[
+        (routes + 1, local_inter // gate_bn)](
+        x, ids, gate_up_proj, gate_up_scale, act,
+        shared_gate_up_w, shared_gate_up_s, shared_act,
+        hidden, local_inter, gate_up_proj.shape[1] // 128, num_tokens,
+        TOP_K=top_k, BLOCK_N=gate_bn, BLOCK_K=gate_bk,
+        HAS_SHARED=True,
+        num_warps=gate_warps, num_stages=gate_stages)
+    route_out = torch.empty((routes, hidden), dtype=x.dtype, device=x.device)
+    shared_out = torch.empty((num_tokens, hidden), dtype=x.dtype,
+                             device=x.device)
+    moe_direct_down_kernel[
+        (routes + 1, hidden // down_bn)](
+        act, ids, down_proj, down_scale, route_out,
+        shared_act, shared_down_w, shared_down_s, shared_out,
+        hidden, local_inter, num_tokens, TOP_K=top_k,
+        BLOCK_N=down_bn, BLOCK_K=down_bk,
+        HAS_SHARED=True,
+        num_warps=down_warps, num_stages=down_stages)
+    out = torch.empty((num_tokens, hidden), dtype=x.dtype, device=x.device)
+    block_n = pick_unpermute_block_n(hidden)
+    moe_direct_unpermute_sum_kernel[
+        (num_tokens, hidden // block_n)](
+        route_out, topk_weights.reshape(-1), out,
+        shared_out, shared_gate,
+        hidden, TOP_K=top_k, BLOCK_N=block_n,
+        HAS_SHARED=True, num_warps=4)
+    return out
+
+
 def moe_forward_triton(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -686,6 +1167,12 @@ def moe_forward_triton(
     num_experts: int | None = None,
 ) -> torch.Tensor:
     """Triton implementation of fused_moe (same contract, returns bf16)."""
+    if _moe_direct_eligible(
+            x, topk_ids, topk_weights, gate_up_proj, gate_up_scale,
+            down_proj, down_scale, expert_slot_map):
+        return moe_forward_triton_direct(
+            x, topk_ids, topk_weights, gate_up_proj, gate_up_scale,
+            down_proj, down_scale, shared, shared_gate, wait_event)
     plan = prepare_moe_triton_plan(
         x, topk_ids, gate_up_proj, gate_up_scale, down_proj, down_scale,
         num_experts=num_experts)

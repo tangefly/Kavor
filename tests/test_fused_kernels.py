@@ -595,3 +595,156 @@ def test_gdn_decode_gate_in_kernel_matches_precomputed():
                                        g=g, beta=beta)
     torch.testing.assert_close(o_gate, o_ref, rtol=2e-2, atol=2e-2)
     _assert_ulp_close(s_gate, storage)
+
+
+@pytest.mark.parametrize("strided", [False, True])
+def test_varlen_conv_qkv_l2norm_supports_strided_input(strided):
+    """Fused GDN projection output is a column slice; conv kernel must honor row stride."""
+    from kavor.kernels.attention.causal_conv1d import varlen_causal_conv1d_qkv_l2norm
+
+    torch.manual_seed(12)
+    lens = [2, 5]
+    total, C, K = sum(lens), 384, 4
+    cu = torch.tensor([0, 2, total], dtype=torch.int32, device=DEV)
+    states = torch.randn(len(lens), C, K - 1, dtype=torch.bfloat16, device=DEV) * 0.3
+    weight = torch.randn(C, K, dtype=torch.bfloat16, device=DEV) * 0.1
+    xc = torch.randn(total, C, dtype=torch.bfloat16, device=DEV)
+    if strided:
+        buf = torch.empty(total, C + 128, dtype=torch.bfloat16, device=DEV)
+        x = buf[:, 64:64 + C]
+        x.copy_(xc)
+    else:
+        x = xc
+    q, k, v = varlen_causal_conv1d_qkv_l2norm(
+        x, cu, states, weight, None, "silu", 128, 128, 128, max_len=max(lens))
+    qc, kc, vc = varlen_causal_conv1d_qkv_l2norm(
+        xc, cu, states, weight, None, "silu", 128, 128, 128, max_len=max(lens))
+    assert torch.equal(q, qc) and torch.equal(k, kc) and torch.equal(v, vc)
+
+
+def test_rmsnorm_gated_3d_strided_gate_matches_flat():
+    """GDN finalize consumes a strided 3D slice of the fused projection output."""
+    torch.manual_seed(13)
+    B, H, D = 3, 32, 128
+    norm = RMSNormGated(D, eps=EPS, activation="sigmoid").to(DEV)
+    with torch.no_grad():
+        norm.weight.normal_(1.0, 0.1)
+    x = torch.randn(B, H, D, dtype=torch.bfloat16, device=DEV)
+    buf = torch.randn(B, H * D + 512, dtype=torch.bfloat16, device=DEV)
+    gate = buf[:, 128:128 + H * D].view(B, H, D)
+    got = norm(x, gate)
+    flat_x = x.reshape(-1, D)
+    flat_gate = gate.reshape(-1, D)
+    ref = norm(flat_x, flat_gate).reshape(B, H, D)
+    assert torch.equal(got, ref)
+
+
+def test_capture_gdn_matches_torch_copies_and_sigmoid():
+    from kavor.kernels.capture_ops import capture_gdn, capture_gdn_supported
+
+    class Store:
+        pass
+
+    T, conv_dim, hv = 3, 512, 8
+    store = Store()
+    store.gdn_mixed = torch.empty((2, 4, conv_dim), dtype=torch.bfloat16, device=DEV)
+    store.gdn_a = torch.empty((2, 4, hv), dtype=torch.bfloat16, device=DEV)
+    store.gdn_beta = torch.empty((2, 4, hv), dtype=torch.bfloat16, device=DEV)
+    torch.manual_seed(7)
+    buf = torch.randn(T, conv_dim + 64, dtype=torch.bfloat16, device=DEV)
+    mixed = buf[:, :conv_dim]
+    a = torch.randn(T, hv, dtype=torch.bfloat16, device=DEV)
+    b = torch.randn(T, hv, dtype=torch.bfloat16, device=DEV)
+    assert capture_gdn_supported(mixed, a, b, conv_dim, hv, store)
+    beta = capture_gdn(store, 1, mixed, a, b)
+    assert torch.equal(store.gdn_mixed[1, :T], mixed)
+    assert torch.equal(store.gdn_a[1, :T], a)
+    assert torch.equal(beta, b.sigmoid())
+    assert torch.equal(store.gdn_beta[1, :T], b.sigmoid())
+
+
+def test_ple_short_conv_decode_and_window_match_reference():
+    from kavor.kernels.ple_conv import (
+        ple_short_conv_decode,
+        ple_short_conv_window,
+    )
+
+    torch.manual_seed(8)
+    C, B, slots = 256, 2, 5
+    weight = (torch.randn(C, 1, 4, device=DEV) * 0.1).to(torch.bfloat16)
+    pool0 = torch.randn(slots, C, 9, device=DEV, dtype=torch.bfloat16) * 0.3
+    slot_ids = torch.tensor([1, 3], dtype=torch.int64, device=DEV)
+    x = torch.randn(B, C, device=DEV, dtype=torch.bfloat16)
+    gate = torch.randn(B, C, device=DEV, dtype=torch.bfloat16)
+
+    def ref_conv(x_row, gate_row, state):
+        # Mirror the kernel's tap order: state columns 0, 3, 6, then x.
+        acc = state[:, 0].float() * weight[:, 0, 0].float()
+        acc = acc + state[:, 3].float() * weight[:, 0, 1].float()
+        acc = acc + state[:, 6].float() * weight[:, 0, 2].float()
+        acc = acc + x_row.float() * weight[:, 0, 3].float()
+        y = (acc * torch.sigmoid(acc)).to(torch.bfloat16)
+        return (gate_row.float() + y.float()).to(torch.bfloat16), torch.cat(
+            (state[:, 1:], x_row.unsqueeze(-1)), dim=1)
+
+    pool = pool0.clone()
+    out = ple_short_conv_decode(gate, x, weight, pool, slot_ids)
+    for row, slot in enumerate(slot_ids.tolist()):
+        ref, new_state = ref_conv(x[row], gate[row], pool0[slot])
+        assert torch.equal(out[row], ref)
+        assert torch.equal(pool[slot], new_state)
+
+    # Window path: two tokens per sequence, no state commit when defer=True.
+    W = 2
+    xw = torch.randn(B * W, C, device=DEV, dtype=torch.bfloat16)
+    gw = torch.randn(B * W, C, device=DEV, dtype=torch.bfloat16)
+    pool_w = pool0.clone()
+    out_w = ple_short_conv_window(gw, xw, weight, pool_w, slot_ids, W, defer=True)
+    assert torch.equal(pool_w, pool0)
+    for row, slot in enumerate(slot_ids.tolist()):
+        state = pool0[slot]
+        for t in range(W):
+            acc = state[:, 0].float() * weight[:, 0, 0].float()
+            acc = acc + state[:, 3].float() * weight[:, 0, 1].float()
+            acc = acc + state[:, 6].float() * weight[:, 0, 2].float()
+            xr = xw[row * W + t]
+            acc = acc + xr.float() * weight[:, 0, 3].float()
+            y = (acc * torch.sigmoid(acc)).to(torch.bfloat16)
+            ref = (gw[row * W + t].float() + y.float()).to(torch.bfloat16)
+            assert torch.equal(out_w[row * W + t], ref)
+            state = torch.cat((state[:, 1:], xr.unsqueeze(-1)), dim=1)
+
+
+def test_direct_moe_fused_shared_matches_separate_paths():
+    from kavor.kernels.activation import silu_and_mul
+    from kavor.kernels.fp8.decode_gemm import decode_fp8_linear
+    from kavor.kernels.moe import (
+        moe_direct_fused_shared_eligible,
+        moe_forward_triton_direct,
+        moe_forward_triton_direct_fused_shared,
+    )
+
+    torch.manual_seed(9)
+    T, E, H, I, K = 3, 16, 256, 128, 8
+    gw = (torch.randn(E, 2 * I, H, device=DEV) * 0.05).to(torch.float8_e4m3fn)
+    gs = torch.rand(E, 2 * I // 128, H // 128, device=DEV, dtype=torch.float32) * 0.05 + 0.01
+    dw = (torch.randn(E, H, I, device=DEV) * 0.05).to(torch.float8_e4m3fn)
+    ds = torch.rand(E, H // 128, I // 128, device=DEV, dtype=torch.float32) * 0.05 + 0.01
+    sw_gu = torch.randint(-127, 127, (2 * I, H), device=DEV, dtype=torch.int8)
+    ss_gu = torch.rand(2 * I // 128, H // 128, device=DEV, dtype=torch.float32) * 0.05 + 0.01
+    sw_dn = torch.randint(-127, 127, (H, I), device=DEV, dtype=torch.int8)
+    ss_dn = torch.rand(H // 128, I // 128, device=DEV, dtype=torch.float32) * 0.05 + 0.01
+    x = torch.randn(T, H, device=DEV, dtype=torch.bfloat16)
+    ids = torch.stack([torch.randperm(E, device=DEV)[:K] for _ in range(T)]).to(torch.int32)
+    weights = torch.softmax(torch.randn(T, K, device=DEV), dim=-1).to(torch.bfloat16)
+    gate = torch.randn(T, 1, device=DEV, dtype=torch.bfloat16)
+    assert moe_direct_fused_shared_eligible(
+        x, ids, weights, gw, gs, dw, ds, sw_gu, ss_gu, sw_dn, ss_dn, gate)
+    shared = decode_fp8_linear(x, sw_gu, ss_gu)
+    shared = decode_fp8_linear(silu_and_mul(shared), sw_dn, ss_dn)
+    ref = moe_forward_triton_direct(
+        x, ids, weights, gw, gs, dw, ds, shared=shared, shared_gate=gate)
+    got = moe_forward_triton_direct_fused_shared(
+        x, ids, weights, gw, gs, dw, ds,
+        sw_gu, ss_gu, sw_dn, ss_dn, gate)
+    assert torch.equal(got, ref)

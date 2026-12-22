@@ -134,6 +134,7 @@ class ModelRunner:
             self.spec_mtp_refresh_graphs = None
             self.spec_mtp_decode_graphs = None
             self.spec_repair_graphs = None
+            self.spec_mtp_logits_graphs = None
             self.spec_graph_pool = None
         spec_limit = int(
             getattr(config, "speculative_max_batch_size", 0) or 0)
@@ -181,7 +182,10 @@ class ModelRunner:
             # MTP draft head has GPU-resident weights and can still run from
             # captured graphs (P3 partial graph support for eager offload).
             self.capture_spec_cudagraph(mtp_only=True)
-        torch.set_default_device("cpu")
+        # Clearing (None), rather than switching to "cpu", removes PyTorch's
+        # DeviceContext torch_function wrapper; keeping a cpu DeviceContext
+        # adds ~2us to every torch API call (50ms+ on a prefill step).
+        torch.set_default_device(None)
         torch.set_default_dtype(default_dtype)
 
         if self.world_size > 1:
@@ -217,6 +221,7 @@ class ModelRunner:
             self.spec_mtp_refresh_graphs = None
             self.spec_mtp_decode_graphs = None
             self.spec_repair_graphs = None
+            self.spec_mtp_logits_graphs = None
             self.spec_graph_pool = None
         if self.enable_log and getattr(self, "expert_offload", False):
             # Heat/host staging tensors were created inside inference_mode
@@ -903,6 +908,35 @@ class ModelRunner:
             self.spec_graph_widths_by_bs[bs].append(width)
         for vals in self.spec_graph_widths_by_bs.values():
             vals.sort()
+        # MTP logits graphs (collapse + shared lm_head): proposal calls this
+        # twice per step outside any long graph, so Python/Triton launch gaps
+        # would otherwise sit on the critical path.
+        self.spec_mtp_logits_graphs = {}
+        self.spec_logits_hidden = None
+        self.spec_logits_out = None
+        logits_fn = getattr(self.spec.adapter, "mtp_logits", None)
+        if logits_fn is not None:
+            self.spec_logits_hidden = torch.zeros(
+                max_bs, H, dtype=dtype, device=dev)
+            probe = logits_fn(self.spec_logits_hidden[:1])
+            self.spec_logits_out = torch.empty(
+                (max_bs, probe.shape[-1]), dtype=probe.dtype, device=dev)
+            del probe
+            torch.cuda.synchronize()
+            reset_context()
+            for bs_log in spec_batch_sizes:
+                h_in = self.spec_logits_hidden[:bs_log]
+                _ = logits_fn(h_in)
+                torch.cuda.synchronize()
+                reset_context()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, self.spec_graph_pool):
+                    self.spec_logits_out[:bs_log].copy_(logits_fn(h_in))
+                if self.spec_graph_pool is None:
+                    self.spec_graph_pool = graph.pool()
+                self.spec_mtp_logits_graphs[bs_log] = graph
+                torch.cuda.synchronize()
+                reset_context()
         # Repair graphs (independent of block-table width): state kernels read
         # the captured projection buffers and per-batch acceptance metadata.
         self.spec_repair_graphs = {}
@@ -976,7 +1010,12 @@ class ModelRunner:
         positions = torch.zeros(max_bs, dtype=torch.int64)
         slot_mapping = torch.zeros(max_bs, dtype=torch.int32)
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
-        outputs = torch.zeros(max_bs, text_config.hidden_size)
+        # With MTP enabled, Qwen4's forward returns the pre-mixer multi-stream
+        # hidden (hc_count * hidden_size) and compute_logits collapses it, so
+        # size the buffer from spec_hidden_size instead of text hidden_size.
+        output_hidden_size = getattr(
+            self.model, "spec_hidden_size", text_config.hidden_size)
+        outputs = torch.zeros(max_bs, output_hidden_size)
         temperatures = torch.ones(max_bs, dtype=torch.float32)
         top_ps = torch.ones(max_bs, dtype=torch.float32)
         top_ks = torch.zeros(max_bs, dtype=torch.int64)
@@ -1503,6 +1542,21 @@ class ModelRunner:
             reset_context()
 
     @torch.inference_mode()
+    def _spec_mtp_logits(self, hidden_states):
+        """Draft logits via the captured collapse + lm_head graph when possible."""
+        graphs = getattr(self, "spec_mtp_logits_graphs", None)
+        if (graphs and hidden_states.is_cuda
+                and self.spec_logits_hidden is not None
+                and hidden_states.shape[-1] == self.spec_logits_hidden.shape[-1]):
+            rows = hidden_states.shape[0]
+            bucket = next((b for b in sorted(graphs) if b >= rows), None)
+            if bucket is not None:
+                self.spec_logits_hidden[:rows].copy_(
+                    hidden_states.to(torch.bfloat16).contiguous())
+                graphs[bucket].replay()
+                return self.spec_logits_out[:rows]
+        return self.spec.adapter.mtp_logits(hidden_states)
+
     def _spec_mtp_refresh(self, seqs, hidden_list, input_list, starts,
                           sequence_width: int, layer_idx: int = 0):
         """Refresh MTP KV for accepted context windows using decode rows.
