@@ -194,7 +194,9 @@ def varlen_causal_conv1d(
     y = torch.empty((total, C), dtype=x.dtype, device=x.device)
     if max_len is None:
         max_len = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
-    BC, BT = 128, 16
+    # BT=8 measured ~1.55x faster than BT=16 on NemoChonk's 16896-channel,
+    # 3584-token prefill shape (the 16-row tile halves persistent occupancy).
+    BC, BT = 128, 8
     _varlen_causal_conv1d_kernel[(N, triton.cdiv(C, BC), triton.cdiv(max_len, BT))](
         x, y, states, cu_seqlens, weight, bias,
         states.stride(0), x.stride(0), y.stride(0),
@@ -205,6 +207,115 @@ def varlen_causal_conv1d(
         num_warps=4, num_stages=2,
     )
     return y
+
+@triton.jit
+def _varlen_causal_conv1d_pool_kernel(
+    x_ptr, y_ptr, pool_ptr, slots_ptr, cu_q_ptr, cu_k_ptr, w_ptr, b_ptr,
+    stride_pool_slot, stride_slots, stride_x_t, stride_y_t,
+    C,
+    BC: tl.constexpr, BT: tl.constexpr, K: tl.constexpr,
+    HAS_BIAS: tl.constexpr, ACT: tl.constexpr, ROUND_ACT: tl.constexpr,
+):
+    """Pool-backed varlen causal conv for decode verification.
+
+    Reads the prefix state directly from the linear-state page for each
+    sequence's slot (no gather/where/zero-fill materialization) and can write
+    directly into the verify capture buffer.
+    """
+    i_n = tl.program_id(0)
+    i_c = tl.program_id(1)
+    i_t = tl.program_id(2)
+    start = tl.load(cu_q_ptr + i_n)
+    end = tl.load(cu_q_ptr + i_n + 1)
+    t0 = start + i_t * BT
+    if t0 >= end:
+        return
+    q_len = end - start
+    k_len = (tl.load(cu_k_ptr + i_n + 1).to(tl.int64)
+             - tl.load(cu_k_ptr + i_n).to(tl.int64))
+    has_prefix = k_len > q_len
+    slot = tl.where(
+        has_prefix, tl.load(slots_ptr + i_n.to(tl.int64) * stride_slots), 0
+    ).to(tl.int64)
+    c = i_c * BC + tl.arange(0, BC)
+    mask_c = c < C
+    t = tl.arange(0, BT)
+    mask_t = t0 + t < end
+    acc = tl.zeros([BT, BC], dtype=tl.float32)
+    if HAS_BIAS:
+        acc += tl.load(b_ptr + c, mask=mask_c, other=0.0).to(tl.float32)[None, :]
+    for j in tl.static_range(K):
+        a = (t0 - (K - 1) + j + t).to(tl.int64)
+        from_x = a >= start
+        xv = tl.load(
+            x_ptr + a[:, None] * stride_x_t + c[None, :],
+            mask=(from_x & mask_t)[:, None] & mask_c[None, :], other=0.0,
+        ).to(tl.float32)
+        sc = a - start + (K - 1)
+        sv = tl.load(
+            pool_ptr + slot * stride_pool_slot
+            + c[None, :] * (K - 1) + sc[:, None],
+            mask=(has_prefix & (~from_x) & (sc >= 0) & (sc < K - 1))[:, None]
+                 & mask_c[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        v = tl.where(from_x[:, None], xv, sv)
+        wj = tl.load(w_ptr + c * K + j, mask=mask_c, other=0.0).to(tl.float32)
+        acc += v * wj[None, :]
+    if ACT:
+        if ROUND_ACT:
+            acc = acc.to(y_ptr.dtype.element_ty).to(tl.float32)
+        acc = acc / (1.0 + tl.exp(-acc))
+    ta = (t0 + t).to(tl.int64)
+    tl.store(y_ptr + ta[:, None] * stride_y_t + c[None, :],
+             acc.to(y_ptr.dtype.element_ty),
+             mask=mask_t[:, None] & mask_c[None, :])
+
+
+def varlen_causal_conv1d_pool(
+    x: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    conv_pool: torch.Tensor,
+    slots: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    activation: str | None = "silu",
+    max_len: int | None = None,
+    round_before_act: bool = True,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Verify-path varlen conv reading prefix state from the state pool."""
+    total, C = x.shape
+    N = cu_seqlens_q.numel() - 1
+    K = weight.shape[-1]
+    assert conv_pool.dtype == x.dtype and conv_pool.stride(1) == K - 1
+    assert conv_pool.stride(2) == 1
+    assert slots.shape[0] == N
+    has_bias = bias is not None
+    if bias is None:
+        bias = x
+    if out is None:
+        y = torch.empty((total, C), dtype=x.dtype, device=x.device)
+    else:
+        assert out.shape == (total, C) and out.dtype == x.dtype
+        assert out.stride(-1) == 1
+        y = out
+    if max_len is None:
+        max_len = int((cu_seqlens_q[1:] - cu_seqlens_q[:-1]).max().item())
+    BC = 128
+    BT = 4 if max_len <= 4 else 8
+    _varlen_causal_conv1d_pool_kernel[
+        (N, triton.cdiv(C, BC), triton.cdiv(max_len, BT))](
+        x, y, conv_pool, slots, cu_seqlens_q, cu_seqlens_k, weight, bias,
+        conv_pool.stride(0), slots.stride(0), x.stride(0), y.stride(0),
+        C, BC=BC, BT=BT, K=K,
+        HAS_BIAS=has_bias,
+        ACT=activation is not None,
+        ROUND_ACT=round_before_act,
+        num_warps=4, num_stages=2)
+    return y
+
 
 @triton.jit
 def _varlen_conv_state_update_kernel(
@@ -548,9 +659,71 @@ def conv_state_repair(
                     vals = torch.cat((old, mixed_rows[s * W:s * W + n, c]), 0)
                 state_pool[slot, c, :L] = vals
         return
+    assert mixed_rows.stride(-1) == 1 and mixed_rows.shape[1] == C
     BC = 128
     _conv_state_repair_kernel[(B, triton.cdiv(C, BC))](
-        mixed_rows.contiguous(), state_pool, slots, accept_counts,
+        mixed_rows, state_pool, slots, accept_counts,
         mixed_rows.stride(0), state_pool.stride(0), slots.stride(0),
         W,
         C=C, L=L, BC=BC, num_warps=4)
+
+
+@triton.jit
+def _conv_state_repair_multi_kernel(
+    mixed_ptr, pool_ptrs_ptr, slots_ptr, groups_ptr, counts_ptr,
+    mixed_layer_stride, mixed_row_stride,
+    stride_state_slot, stride_slot0, stride_slot1,
+    W,
+    C: tl.constexpr, L: tl.constexpr, BC: tl.constexpr,
+    BLOCKS_C: tl.constexpr,
+):
+    """Multi-layer conv state repair (one launch for all GDP layers)."""
+    s = tl.program_id(0).to(tl.int64)
+    pid = tl.program_id(1)
+    layer = pid // BLOCKS_C
+    i_c = pid - layer * BLOCKS_C
+    c = i_c * BC + tl.arange(0, BC)
+    mask = c < C
+    n = tl.load(counts_ptr + s).to(tl.int32)
+    group = tl.load(groups_ptr + layer).to(tl.int64)
+    slot = tl.load(slots_ptr + s * stride_slot0 + group * stride_slot1).to(tl.int64)
+    base = tl.load(pool_ptrs_ptr + layer).to(tl.pointer_type(tl.bfloat16))
+    p_state = base + slot * stride_state_slot + c * L
+    mixed_base = mixed_ptr + layer.to(tl.int64) * mixed_layer_stride + s * W * mixed_row_stride
+    for j in tl.static_range(L):
+        idx = n + j
+        if idx < L:
+            val = tl.load(p_state + idx, mask=mask, other=0.0)
+        else:
+            row = idx - L
+            val = tl.load(mixed_base + row * mixed_row_stride + c, mask=mask, other=0.0)
+        tl.store(p_state + j, val, mask=mask)
+
+
+def conv_state_repair_multi(
+    mixed_buf: torch.Tensor,
+    conv_dim: int,
+    pool_ptrs: torch.Tensor,
+    slot_ids: torch.Tensor,
+    state_groups: torch.Tensor,
+    accept_counts: torch.Tensor,
+    *,
+    pool_stride_slot: int,
+    kernel_size: int,
+    sequence_width: int,
+    layer_count: int,
+) -> None:
+    """Repair conv state for all layers in one launch from capture buffers."""
+    B = slot_ids.shape[0]
+    if B == 0 or layer_count == 0:
+        return
+    L = kernel_size - 1
+    BC = 128
+    blocks_c = triton.cdiv(conv_dim, BC)
+    _conv_state_repair_multi_kernel[(B, layer_count * blocks_c)](
+        mixed_buf, pool_ptrs, slot_ids, state_groups, accept_counts,
+        mixed_buf.stride(0), mixed_buf.stride(1),
+        pool_stride_slot, slot_ids.stride(0), slot_ids.stride(1),
+        sequence_width,
+        C=conv_dim, L=L, BC=BC, BLOCKS_C=blocks_c,
+        num_warps=4)

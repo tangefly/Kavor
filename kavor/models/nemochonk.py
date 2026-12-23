@@ -53,7 +53,9 @@ from tqdm.auto import tqdm
 from kavor.kernels.attention.causal_conv1d import (
     causal_conv1d_update_inplace,
     conv_state_repair,
+    conv_state_repair_multi,
     varlen_causal_conv1d,
+    varlen_causal_conv1d_pool,
     varlen_conv_state_update,
 )
 from kavor.kernels.attention.flash_attention_kvcache import (
@@ -74,6 +76,8 @@ from kavor.kernels.attention.gdp import (
     gdp_prefill,
     gdp_prefill_recurrent,
     gdp_state_replay,
+    gdp_state_replay_multi,
+    gdp_verify_g_beta,
 )
 from kavor.kernels.attention.sparse_mqa import (
     dense_cache_row_offsets,
@@ -685,9 +689,21 @@ class NemoChonkGDPAttention(nn.Module):
             # lets the state repair skip the rest of the target network.
             context.gdp_input_capture.append(hidden_states)
         T = hidden_states.shape[0]
+        store = context.gdp_capture_store
+        verify_fast = (
+            context.verify_tokens and store is not None
+            and getattr(store, "mixed_width", 0) == self.conv_dim + self.output_dim)
         fused = getattr(self, "_fused_qkvg", None)
+        verify_qkvg = False
         if fused is not None:
-            if isinstance(fused, tuple):
+            if (isinstance(fused, tuple) and verify_fast
+                    and T <= store.max_rows
+                    and self._gdp_layer_index < store.num_layers):
+                qkvg_buf = store.layer_qkvg(self._gdp_layer_index, T)
+                qkvg = int8_w8a16_linear(
+                    hidden_states, fused[0], fused[1], out=qkvg_buf)
+                verify_qkvg = True
+            elif isinstance(fused, tuple):
                 qkvg = int8_w8a16_linear(hidden_states, fused[0], fused[1])
             else:
                 qkvg = F.linear(hidden_states, fused)
@@ -715,7 +731,19 @@ class NemoChonkGDPAttention(nn.Module):
         prefill_path = context.is_prefill or context.verify_tokens
         slots = self._linear_slots()
         if prefill_path:
-            conv_out = self._prefill_conv(mixed, context, slots)
+            if verify_qkvg and slots is not None:
+                cu_q = context.cu_seqlens_q
+                cu_k = context.cu_seqlens_k
+                max_len = int(context.max_seqlen_q)
+                if max_len <= 0:
+                    max_len = int((cu_q[1:] - cu_q[:-1]).max().item())
+                conv_out = varlen_causal_conv1d_pool(
+                    mixed, cu_q, cu_k, self.conv_pool, slots,
+                    self.conv_weight, None, "silu", max_len=max_len,
+                    round_before_act=False,
+                    out=store.layer_qkv(self._gdp_layer_index, T))
+            else:
+                conv_out = self._prefill_conv(mixed, context, slots)
         else:
             conv_out = causal_conv1d_update_inplace(
                 mixed, self.conv_pool, slots, self.conv_weight, None, "silu",
@@ -729,13 +757,29 @@ class NemoChonkGDPAttention(nn.Module):
         gate_c = gate
         scale = self.head_k_dim ** -0.5
         if prefill_path:
-            g = compute_log_decay(self.A_log, decay_in, self.dt_bias,
-                                  self.decay_lower_bound)
-            beta = torch.sigmoid(beta_logits.float())
-            store = context.gdp_capture_store
-            if store is not None:
-                store.capture(self._gdp_layer_index, mixed, conv_out, g, beta)
-            out, final_state = self._prefill_core(qh, kh, vh, g, beta, context, slots, scale)
+            max_q = int(context.max_seqlen_q)
+            if (verify_qkvg and slots is not None and T <= 64
+                    and 0 < max_q <= 16):
+                g_cap = store.layer_g(self._gdp_layer_index, T)
+                beta_cap = store.layer_beta(self._gdp_layer_index, T)
+                gdp_verify_g_beta(
+                    decay_in, beta_logits, self.A_log, self.dt_bias,
+                    self.decay_lower_bound, g_cap, beta_cap)
+                beta_view = beta_cap.view(
+                    T, self.local_heads, self.num_householder)
+                out = gdp_prefill_recurrent(
+                    qh, kh, vh, g_cap, beta_view,
+                    self.recurrent_pool, slots,
+                    context.cu_seqlens_q, context.cu_seqlens_k, scale,
+                    write_state=False, store_out=True)
+            else:
+                g = compute_log_decay(self.A_log, decay_in, self.dt_bias,
+                                      self.decay_lower_bound)
+                beta = torch.sigmoid(beta_logits.float())
+                if store is not None:
+                    store.capture(self._gdp_layer_index, mixed, conv_out, g, beta)
+                out, final_state = self._prefill_core(
+                    qh, kh, vh, g, beta, context, slots, scale)
         else:
             out = gdp_decode_fused(
                 qh, kh, vh, decay_in, beta_logits,
@@ -805,9 +849,30 @@ class NemoChonkGDPAttention(nn.Module):
             if cu_cpu is None:
                 cu_cpu = torch.tensor(context.cu_seqlens_q_host, dtype=torch.long)
                 context.gdp_cu_seqlens_cpu = cu_cpu
+        chunk_indices = context.gdp_chunk_indices
+        chunk_indices_dp = context.gdp_chunk_indices_dp
+        if (chunk_indices is None and context.gdn_chunk_indices is not None
+                and context.cu_seqlens_q_host is not None):
+            chunk_indices = context.gdn_chunk_indices
+            cu_host = context.cu_seqlens_q_host
+            nn = self.num_householder
+            pairs = []
+            for si in range(len(cu_host) - 1):
+                length = (cu_host[si + 1] - cu_host[si]) * nn
+                pairs.extend((si, t) for t in range((length + 63) // 64))
+            if pairs:
+                chunk_indices_dp = torch.tensor(
+                    pairs, dtype=torch.long, pin_memory=True).to(
+                        qh.device, non_blocking=True)
+            else:
+                chunk_indices_dp = torch.empty(
+                    (0, 2), dtype=torch.long, device=qh.device)
+            context.gdp_chunk_indices = chunk_indices
+            context.gdp_chunk_indices_dp = chunk_indices_dp
         out, final_state = gdp_prefill(
             qh, kh, vh, g, beta, initial_state, cu_q, scale,
-            self.num_householder, cu_seqlens_cpu=cu_cpu)
+            self.num_householder, cu_seqlens_cpu=cu_cpu,
+            chunk_indices=chunk_indices, chunk_indices_dp=chunk_indices_dp)
         if slots is not None and not context.defer_linear_state:
             self.recurrent_pool[slots] = final_state.to(torch.float32)
         return out, final_state
@@ -1767,10 +1832,12 @@ class NemoChonkMoE(nn.Module):
         mixer and overlap its kernels.  Returns the tensors plus the side
         stream completion event (None when staging is disabled).
         """
-        # Decode-sized batches overlap routing with the mixer; large prefill
-        # batches stay single-stream (more efficient tensor-core utilization).
-        stage = (shortcut.is_cuda and self.tp_size > 1
-                 and shortcut.shape[0] <= 64)
+        # Decode-sized batches overlap routing with the mixer on every
+        # topology (on a single GPU the side-stream kernels fill the mixer's
+        # launch/ALU gaps too); large prefill batches stay single-stream.
+        stage = (shortcut.is_cuda and shortcut.shape[0] <= 64
+                 and (self.tp_size > 1 or os.environ.get(
+                     "KAVOR_SINGLE_GPU_SIDE_STREAM", "1") != "0"))
         if not stage:
             topk_ids, topk_w = self._route(shortcut)
             routed_in = self.routed_expert_down_proj(shortcut)
@@ -1789,10 +1856,12 @@ class NemoChonkMoE(nn.Module):
         topk_ids, topk_w, routed_in, route_done = staged
         # Shared expert runs on the side stream for decode-sized batches only;
         # for large prefills the serial path gives better tensor-core occupancy.
-        use_shared_side = (ffn_input.is_cuda and self.tp_size > 1
-                           and ffn_input.shape[0] <= 64)
+        use_shared_side = (ffn_input.is_cuda and ffn_input.shape[0] <= 64
+                           and (self.tp_size > 1 or os.environ.get(
+                               "KAVOR_SINGLE_GPU_SIDE_STREAM", "1") != "0"))
         main = (torch.cuda.current_stream()
                 if (use_shared_side or route_done is not None) else None)
+        shared = None
         shared_work = None
         if use_shared_side:
             stream, ready, done, _, _ = _aux_stream(ffn_input.device)
@@ -1815,16 +1884,17 @@ class NemoChonkMoE(nn.Module):
         routed = routed.to(torch.bfloat16) if routed.dtype != torch.bfloat16 else routed
         if use_shared_side:
             main.wait_event(done)
-            # Keep collectives on the main stream: issuing them concurrently
-            # from two CUDA streams on one NCCL communicator can deadlock ranks.
-            # Start it before the routed norm/up-proj kernels so communication
-            # overlaps their compute.
-            shared_work = dist.all_reduce(shared, async_op=True)
+            if self.tp_size > 1:
+                # Keep collectives on the main stream: issuing them concurrently
+                # from two CUDA streams on one NCCL communicator can deadlock ranks.
+                # Start it before the routed norm/up-proj kernels so communication
+                # overlaps their compute.
+                shared_work = dist.all_reduce(shared, async_op=True)
         routed = self.routed_expert_norm(routed)
         routed = self.routed_expert_up_proj(routed)
         if shared_work is not None:
             shared_work.wait()
-        else:
+        elif shared is None:
             shared = self.shared_experts(ffn_input)
         # Return the two partial updates separately so the wide-residual write
         # adds them in fp32 (reference fused write kernel) instead of rounding
@@ -2295,6 +2365,26 @@ class NemoChonkForCausalLM(nn.Module):
         # MTP output projection).
         return self.compute_logits_all(hidden_states)
 
+    def setup_spec_capture(self, max_bs: int, max_spec_tokens: int):
+        """Allocate verify capture buffers that hold the full fused qkvg rows."""
+        from kavor.spec_decode.capture import GDPCaptureStore
+
+        mods = self._gdp_attn_modules
+        if not mods:
+            return None
+        first = mods[0]
+        max_rows = max(1, int(max_bs) * (int(max_spec_tokens) + 1))
+        device = next(first.parameters()).device
+        widths = {m.conv_dim + getattr(m, "output_dim", 0) for m in mods}
+        mixed_width = (widths.pop() if len(widths) == 1
+                       and all(hasattr(m, "output_dim") for m in mods)
+                       and all(hasattr(m, "conv_dim") for m in mods)
+                       else None)
+        return GDPCaptureStore(
+            len(mods), max_rows, first.conv_dim,
+            first.local_heads, first.num_householder, device,
+            mixed_width=mixed_width)
+
     def repair_linear_state(self, captured_inputs: list[torch.Tensor],
                             row_indices: torch.Tensor) -> None:
         """Replay accepted verify rows into all GDP stateful layers."""
@@ -2303,14 +2393,74 @@ class NemoChonkForCausalLM(nn.Module):
         for module, captured in zip(self._gdp_attn_modules, captured_inputs):
             module.repair_state(captured.index_select(0, row_indices))
 
+    def _repair_pool_tables(self, mods):
+        """Cached device pointer tables for the multi-layer repair kernels."""
+        dev = mods[0].conv_pool.device
+        key = (
+            len(mods), dev,
+            tuple(m.conv_pool.data_ptr() for m in mods),
+            tuple(m.recurrent_pool.data_ptr() for m in mods),
+        )
+        cache = getattr(self, "_repair_pool_cache", None)
+        if cache is not None and cache[0] == key:
+            return cache[1], cache[2], cache[3]
+        conv_ptrs = torch.tensor(
+            [m.conv_pool.data_ptr() for m in mods],
+            dtype=torch.int64, device=dev)
+        rec_ptrs = torch.tensor(
+            [m.recurrent_pool.data_ptr() for m in mods],
+            dtype=torch.int64, device=dev)
+        groups = torch.tensor(
+            [int(m.state_group) for m in mods],
+            dtype=torch.int32, device=dev)
+        self._repair_pool_cache = (key, conv_ptrs, rec_ptrs, groups)
+        return conv_ptrs, rec_ptrs, groups
+
     def repair_linear_state_verify(self, capture_store, accept_counts,
                                    linear_slot_ids, sequence_width: int) -> None:
         """Repair conv + recurrent state from captured verify projections."""
-        if not self._gdp_attn_modules:
+        mods = self._gdp_attn_modules
+        if not mods:
+            return
+        first = mods[0]
+        uniform = (
+            all(
+                m.conv_dim == first.conv_dim and m.q_dim == first.q_dim
+                and m.k_dim == first.k_dim and m.v_dim == first.v_dim
+                and m.local_heads == first.local_heads
+                and m.num_householder == first.num_householder
+                and m.head_k_dim == first.head_k_dim
+                and m.head_v_dim == first.head_v_dim
+                and m.conv_kernel_size == first.conv_kernel_size
+                and m.conv_pool.stride(0) == first.conv_pool.stride(0)
+                and m.recurrent_pool.stride(0) == first.recurrent_pool.stride(0)
+                for m in mods)
+            and linear_slot_ids.dim() == 2)
+        if (uniform and capture_store is not None
+                and capture_store.mixed.is_cuda
+                and linear_slot_ids.is_cuda):
+            conv_ptrs, rec_ptrs, groups = self._repair_pool_tables(mods)
+            conv_state_repair_multi(
+                capture_store.mixed, first.conv_dim,
+                conv_ptrs, linear_slot_ids, groups, accept_counts,
+                pool_stride_slot=first.conv_pool.stride(0),
+                kernel_size=first.conv_kernel_size,
+                sequence_width=sequence_width,
+                layer_count=len(mods))
+            gdp_state_replay_multi(
+                capture_store.qkv, capture_store.g, capture_store.beta,
+                rec_ptrs, linear_slot_ids, groups, accept_counts,
+                q_dim=first.q_dim, k_dim=first.k_dim, v_dim=first.v_dim,
+                num_heads=first.local_heads,
+                num_householder=first.num_householder,
+                key_dim=first.head_k_dim, value_dim=first.head_v_dim,
+                pool_stride_slot=first.recurrent_pool.stride(0),
+                sequence_width=sequence_width,
+                layer_count=len(mods))
             return
         bs = linear_slot_ids.shape[0]
         rows = bs * sequence_width
-        for idx, module in enumerate(self._gdp_attn_modules):
+        for idx, module in enumerate(mods):
             slots = linear_slot_ids[:, module.state_group].contiguous()
             conv_state_repair(
                 capture_store.layer_mixed(idx, rows),

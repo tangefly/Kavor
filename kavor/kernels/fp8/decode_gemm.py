@@ -69,6 +69,7 @@ def decode_fp8_linear(
     scale: torch.Tensor,
     bias: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """x [..., K] bf16 @ (W_fp8 * scale)^T -> bf16 (bias optional)."""
     orig_shape = x.shape[:-1]
@@ -83,8 +84,12 @@ def decode_fp8_linear(
     cfg = decode_gemm_config(m, n, k)
     block_m, block_n = cfg.block_m, cfg.block_n
     out_fp32 = out_dtype is torch.float32
-    out = torch.empty((m, n), dtype=(torch.float32 if out_fp32 else torch.bfloat16),
-                      device=x.device)
+    if out is None:
+        out = torch.empty((m, n), dtype=(torch.float32 if out_fp32 else torch.bfloat16),
+                          device=x.device)
+    else:
+        want_dtype = torch.float32 if out_fp32 else torch.bfloat16
+        assert out.shape == (m, n) and out.dtype == want_dtype and out.is_contiguous()
     grid = (triton.cdiv(m, block_m), n // block_n)
     _w8a16_decode_gemm_kernel[grid](
         x2, weight, scale, out,
@@ -244,6 +249,7 @@ def int8_w8a16_linear(
     scale: torch.Tensor,
     bias: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Block-INT8 weight x BF16 activation linear (decode + prefill)."""
     orig_shape = x.shape[:-1]
@@ -258,15 +264,25 @@ def int8_w8a16_linear(
         dt = torch.float32 if out_fp32 else x.dtype
         return torch.empty((*orig_shape, n), dtype=dt, device=x.device)
     if m <= 64:
-        return decode_fp8_linear(x2, weight, scale, bias, out_dtype=out_dtype).view(
-            *orig_shape, n)
+        return decode_fp8_linear(
+            x2, weight, scale, bias, out_dtype=out_dtype, out=out).view(
+                *orig_shape, n)
+    if out is not None:
+        raise ValueError("out= is only supported for the decode (M <= 64) path")
     assert weight.dtype == torch.int8 and weight.is_contiguous()
     assert scale.shape == (n // 128, k // 128), (scale.shape, n, k)
     assert n % 64 == 0 and k % 128 == 0
-    BLOCK_M, BLOCK_K = 64, 128
-    BLOCK_N = 128 if n >= 4096 else 64
-    while BLOCK_N > 64 and n % BLOCK_N:
-        BLOCK_N //= 2
+    if m >= 1024 and n % 128 == 0:
+        # Large-M prefill: wider M tile + 3 stages keep the tensor cores fed
+        # (~247 TFLOPS vs ~232 TFLOPS on the NemoChonk GDP projection).
+        BLOCK_M, BLOCK_N, BLOCK_K = 128, 128, 128
+        num_warps, num_stages = 8, 3
+    else:
+        BLOCK_M, BLOCK_K = 64, 128
+        BLOCK_N = 128 if n >= 4096 else 64
+        while BLOCK_N > 64 and n % BLOCK_N:
+            BLOCK_N //= 2
+        num_warps, num_stages = 4, 2
     out = torch.empty(
         (m, n), dtype=(torch.float32 if out_fp32 else x.dtype), device=x.device)
     grid = (triton.cdiv(m, BLOCK_M), n // BLOCK_N)
@@ -275,7 +291,7 @@ def int8_w8a16_linear(
         m, n, k,
         x2.stride(0), weight.stride(0), scale.stride(0), out.stride(0),
         BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
-        OUT_FP32=out_fp32, num_warps=4, num_stages=2)
+        OUT_FP32=out_fp32, num_warps=num_warps, num_stages=num_stages)
     if bias is not None:
         out = out + bias
     return out.view(*orig_shape, n)

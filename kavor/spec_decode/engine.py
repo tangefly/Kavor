@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
 
-from kavor.kernels.sampler import Sampler
+from kavor.kernels.sampler import Sampler, launch_minp_sample
 
 from .base import MTPModelAdapter, MTPState
 from .sampler import (
+    fast_residual_sample,
+    fast_verify_accept,
     filtered_probabilities,
+    minp_sumexp,
     sample_residual_rows,
     sharded_argmax,
 )
@@ -175,8 +179,9 @@ class SpeculativeEngine:
             r_hidden = [self.states[seq.seq_id].hidden for _, seq in refresh]
             r_inputs = [self.states[seq.seq_id].input_ids for _, seq in refresh]
             r_starts = [self.states[seq.seq_id].start_pos for _, seq in refresh]
-            W_refresh = max(self.max_spec_tokens + 1,
-                            max(int(h.shape[0]) for h in r_hidden))
+            # Only replay the accepted prefix rows; padded rows would still
+            # be routed through the draft MoE and read extra expert weights.
+            W_refresh = max(1, max(int(h.shape[0]) for h in r_hidden))
             out_rows = self.runner._spec_mtp_refresh(
                 r_seqs, r_hidden, r_inputs, r_starts, W_refresh, 0)
             for (i, seq), out in zip(refresh, out_rows):
@@ -351,11 +356,98 @@ class SpeculativeEngine:
         self._row_param_cache[key] = result
         return result
 
+    def _fast_minp_verify_eligible(self, seqs, drafts, draft_logits) -> bool:
+        if len(seqs) != 1 or not drafts or not drafts[0]:
+            return False
+        if dist.is_available() and dist.is_initialized() and \
+                dist.get_world_size() > 1:
+            return False
+        seq = seqs[0]
+        if (seq.temperature <= 0.0 or float(seq.top_p) < 1.0
+                or int(seq.top_k) > 0):
+            return False
+        if self.runner._penalty_active(seq):
+            return False
+        sampler = self.runner.sampler
+        if sampler.vocab_start != 0:
+            return False
+        k = len(drafts[0])
+        dl = draft_logits.get(seq.seq_id)
+        if dl is None or len(dl) != k:
+            return False
+        return True
+
+    @torch.inference_mode()
+    def _verify_minp_single(self, seq, drafts_list, dlogits,
+                            target_logits) -> VerifyResult:
+        """Fast single-sequence min-p-only stochastic verification.
+
+        Computes row max/sumexp on the stacked target+draft logits with fused
+        Triton kernels, decides acceptance on GPU, and samples both the bonus
+        row and all candidate residual rows on GPU before one host sync.
+        """
+        K = len(drafts_list)
+        dev = target_logits.device
+        V = target_logits.shape[1]
+        assert target_logits.shape[0] == K + 1, (
+            target_logits.shape, K)
+        sampler = self.runner.sampler
+        temp = float(seq.temperature)
+        min_p = float(seq.min_p)
+        log_mp = math.log(max(min_p, 1e-12)) if min_p > 0 else -math.inf
+        tm = target_logits[:K + 1]
+        dm = torch.stack(
+            [d.to(torch.float32).reshape(-1) for d in dlogits], dim=0)
+        comb = torch.cat((tm, dm), dim=0)
+        if not comb.is_contiguous():
+            comb = comb.contiguous()
+        maxes = comb.amax(dim=-1)
+        sumexp = minp_sumexp(comb, maxes, temp, log_mp)
+        tokens_gpu = torch.tensor(
+            drafts_list, dtype=torch.int64, device=dev)
+        randoms = torch.rand(
+            2 * K, generator=self._gen, device=dev, dtype=torch.float32)
+        accept = fast_verify_accept(
+            comb, maxes, sumexp, tokens_gpu, randoms[:K], temp, log_mp, K)
+        residual = fast_residual_sample(
+            comb, maxes, sumexp, randoms[K:], temp, log_mp, K)
+        # Bonus sample (row K) via the fused min-p sampler.  It reuses the
+        # precomputed row max, so no extra full-vocab max pass is needed.
+        sampler.seed.add_(1)
+        params = self._prepare_sample_cached([seq])
+        bonus = launch_minp_sample(
+            comb[K:K + 1], maxes[K:K + 1], params["temperatures"][:1],
+            params["min_ps"][:1], sampler.seed, None,
+            vocab_start=0, row_stride=V)
+        packed = torch.cat(
+            (accept.to(torch.int64), residual, bonus.to(torch.int64))).tolist()
+        acc = packed[:K]
+        res = packed[K:2 * K]
+        bonus_tok = packed[2 * K]
+        a = 0
+        while a < K and acc[a]:
+            a += 1
+        if a == K:
+            toks = list(drafts_list) + [int(bonus_tok)]
+        else:
+            toks = list(drafts_list[:a]) + [int(res[a])]
+        row_indices = torch.arange(
+            len(toks), dtype=torch.long, device=dev)
+        return VerifyResult(
+            new_tokens=[toks],
+            row_indices=row_indices,
+            accept_lengths=[len(toks)],
+        )
+
     @torch.inference_mode()
     def verify(self, seqs: list, drafts: list[list[int]],
                draft_logits: dict, target_logits: torch.Tensor,
                old_cached: list[int]) -> VerifyResult:
         """Accept/reject drafts and return accepted output tokens per seq."""
+        if self._fast_minp_verify_eligible(seqs, drafts, draft_logits):
+            return self._verify_minp_single(
+                seqs[0], drafts[0], draft_logits[seqs[0].seq_id],
+                target_logits)
         n = len(seqs)
         row_bases = []
         acc = 0

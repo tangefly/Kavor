@@ -18,6 +18,7 @@ import os
 import torch
 import torch.nn.functional as F
 
+from kavor.hardware import get_device_spec
 from kavor.kernels.moe import (
     build_host_moe_alignment,
     moe_align_block_size,
@@ -124,6 +125,47 @@ if HAS_TRITON:
         return (byte.to(tl.uint16) << 7).to(tl.bfloat16, bitcast=True)
 
     @triton.jit
+    def _e8m0_decode_fp16(byte):
+        """E8M0 exponent byte -> fp16 power of two (via exact fp32 bitcast)."""
+        return (byte.to(tl.uint32) << 23).to(tl.float32, bitcast=True).to(
+            tl.float16)
+
+    @triton.jit
+    def _e2m1_decode_fp16(packed):
+        """[BN, K/2] uint8 packed E2M1 -> [BN, K] fp16 values.
+
+        Low nibble = even column, high nibble = odd column.  The nibble ->
+        fp16 high-byte table is applied with ``prmt`` (8-entry table split
+        across its two source registers); the selector packs both nibble
+        magnitudes into one word with multiply+mask, and the sign bits are
+        moved to bit 15/31 with one multiply+mask.  The asm returns the two
+        fp16 lanes directly ("=h,=h") and ``join+reshape`` keeps them in the
+        thread-local order without Triton's byte-unpack/interleave shuffles
+        (measured ~1.9x faster than the original bit-field decode).
+        """
+        lo, hi = tl.inline_asm_elementwise(
+            asm="""
+            {
+              .reg .b32 t, sel, sgn, r;
+              .reg .b16 l, h;
+              and.b32 t, $2, 0x77;
+              mul.lo.u32 sel, t, 0x110;
+              and.b32 sel, sel, 0x7070;
+              prmt.b32 t, 0x3E3C3800, 0x46444240, sel;
+              mul.lo.u32 sgn, $2, 0x01001000;
+              lop3.b32 r, t, sgn, 0x80008000, 0xF8;
+              mov.b32 {l, h}, r;
+              mov.b16 $0, l;
+              mov.b16 $1, h;
+            }
+            """,
+            constraints="=h,=h,r",
+            args=[packed.to(tl.uint32)],
+            dtype=(tl.float16, tl.float16), is_pure=True, pack=1)
+        return tl.reshape(tl.join(lo, hi),
+                          (packed.shape[0], packed.shape[1] * 2))
+
+    @triton.jit
     def _unpack_packed_nibbles(words, BN: tl.constexpr, W: tl.constexpr):
         """Unpack 32-bit little-endian MXFP4 words to [BN, W*8] nibble codes.
 
@@ -177,7 +219,7 @@ if HAS_TRITON:
             sp = tl.load(s_ptr + expert)
             if wp == 0 or sp == 0:
                 return
-            w_base = wp.to(tl.pointer_type(tl.uint32)) + offs_n[:, None].to(tl.int64) * (K264 // 4)
+            w_base = wp.to(tl.pointer_type(tl.uint8)) + offs_n[:, None].to(tl.int64) * K264
             s_base = sp.to(tl.pointer_type(tl.uint8)) + offs_n[:, None].to(tl.int64) * Ks64
         else:
             if HAS_SLOT_MAP:
@@ -191,23 +233,17 @@ if HAS_TRITON:
             s_base = s_ptr + e * (N64 * Ks64) + offs_n[:, None].to(tl.int64) * Ks64
         offs_k = tl.arange(0, BK)
         offs_kb = tl.arange(0, BK // 2)
-        offs_kw = tl.arange(0, BK // 8)
         offs_ks = tl.arange(0, BK // 32)
         acc = tl.zeros((BM, BN), dtype=tl.float32)
         for k0 in range(0, K, BK):
             x = tl.load(
                 x_ptr + tok[:, None] * K + (k0 + offs_k)[None, :],
                 mask=valid[:, None], other=0.0,
-            )
-            if HAS_PTR_TABLE:
-                words = tl.load(w_base + (k0 // 8 + offs_kw)[None, :])
-                codes = _unpack_packed_nibbles(words, BN=BN, W=BK // 8)
-            else:
-                packed = tl.load(w_base + (k0 // 2 + offs_kb)[None, :])
-                codes = tl.interleave(packed & 0xF, (packed >> 4) & 0xF)
-            wval = _e2m1_decode(codes)
+            ).to(tl.float16)
+            packed = tl.load(w_base + (k0 // 2 + offs_kb)[None, :])
+            wval = _e2m1_decode_fp16(packed)
             sb = tl.load(s_base + (k0 // 32 + offs_ks)[None, :])
-            scale = _e8m0_decode(sb)
+            scale = _e8m0_decode_fp16(sb)
             scale_exp = tl.reshape(
                 tl.broadcast_to(scale[:, :, None], (BN, BK // 32, 32)),
                 (BN, BK))
@@ -248,7 +284,7 @@ if HAS_TRITON:
             sp = tl.load(s_ptr + expert)
             if wp == 0 or sp == 0:
                 return
-            w_base = wp.to(tl.pointer_type(tl.uint32)) + offs_n[:, None].to(tl.int64) * (K264 // 4)
+            w_base = wp.to(tl.pointer_type(tl.uint8)) + offs_n[:, None].to(tl.int64) * K264
             s_base = sp.to(tl.pointer_type(tl.uint8)) + offs_n[:, None].to(tl.int64) * Ks64
         else:
             if HAS_SLOT_MAP:
@@ -262,23 +298,17 @@ if HAS_TRITON:
             s_base = s_ptr + e * (N64 * Ks64) + offs_n[:, None].to(tl.int64) * Ks64
         offs_k = tl.arange(0, BK)
         offs_kb = tl.arange(0, BK // 2)
-        offs_kw = tl.arange(0, BK // 8)
         offs_ks = tl.arange(0, BK // 32)
         acc = tl.zeros((BM, BN), dtype=tl.float32)
         for k0 in range(0, K, BK):
             x = tl.load(
                 x_ptr + rows[:, None].to(tl.int64) * K + (k0 + offs_k)[None, :],
                 mask=mask_row[:, None], other=0.0,
-            )
-            if HAS_PTR_TABLE:
-                words = tl.load(w_base + (k0 // 8 + offs_kw)[None, :])
-                codes = _unpack_packed_nibbles(words, BN=BN, W=BK // 8)
-            else:
-                packed = tl.load(w_base + (k0 // 2 + offs_kb)[None, :])
-                codes = tl.interleave(packed & 0xF, (packed >> 4) & 0xF)
-            wval = _e2m1_decode(codes)
+            ).to(tl.float16)
+            packed = tl.load(w_base + (k0 // 2 + offs_kb)[None, :])
+            wval = _e2m1_decode_fp16(packed)
             sb = tl.load(s_base + (k0 // 32 + offs_ks)[None, :])
-            scale = _e8m0_decode(sb)
+            scale = _e8m0_decode_fp16(sb)
             scale_exp = tl.reshape(
                 tl.broadcast_to(scale[:, :, None], (BN, BK // 32, 32)),
                 (BN, BK))
@@ -320,6 +350,81 @@ if HAS_TRITON:
         ok = mask & (e >= 0) & (e < num_experts)
         e = tl.where(ok, e, 0)
         tl.atomic_add(heat_ptr + e, 1.0, mask=ok)
+
+    @triton.jit
+    def _mxfp4_route_fma_kernel(
+        x_ptr, ids_ptr, slot_ptr, w_ptr, s_ptr, out_ptr,
+        N, K2, Ks, clamp,
+        BN: tl.constexpr, BK: tl.constexpr,
+        TOP_K: tl.constexpr, PER_ROUTE_X: tl.constexpr,
+        HAS_CLAMP: tl.constexpr, OUT_BF16: tl.constexpr,
+        HAS_SLOT_MAP: tl.constexpr,
+        HAS_PTR_TABLE: tl.constexpr = False,
+    ):
+        """Single-route MXFP4 GEMV for small decode batches.
+
+        Same route mapping as ``_mxfp4_route_kernel`` but accumulates the
+        single active input row with FMA instead of a 16-row tensor-core dot,
+        which avoids the 15/16 wasted MMA rows and the shared-memory operand
+        staging.  The FP4 decode still uses the ``prmt`` table; measured
+        ~20% faster than the tensor-core route kernel on H100 decode.
+        """
+        r = tl.program_id(0).to(tl.int64)
+        pid_n = tl.program_id(1)
+        expert = tl.load(ids_ptr + r).to(tl.int64)
+        if expert < 0:
+            return
+        if PER_ROUTE_X:
+            t = r
+        else:
+            t = r // TOP_K
+        offs_n = pid_n * BN + tl.arange(0, BN)
+        N64 = N.to(tl.int64)
+        K264 = K2.to(tl.int64)
+        Ks64 = Ks.to(tl.int64)
+        K = K2 * 2
+        if HAS_PTR_TABLE:
+            wp = tl.load(w_ptr + expert)
+            sp = tl.load(s_ptr + expert)
+            if wp == 0 or sp == 0:
+                return
+            w_base = wp.to(tl.pointer_type(tl.uint8)) + offs_n[:, None].to(tl.int64) * K264
+            s_base = sp.to(tl.pointer_type(tl.uint8)) + offs_n[:, None].to(tl.int64) * Ks64
+        else:
+            if HAS_SLOT_MAP:
+                slot = tl.load(slot_ptr + expert).to(tl.int64)
+                if slot < 0:
+                    return
+            else:
+                slot = expert
+            w_base = w_ptr + slot * (N64 * K264) + offs_n[:, None].to(tl.int64) * K264
+            s_base = s_ptr + slot * (N64 * Ks64) + offs_n[:, None].to(tl.int64) * Ks64
+        offs_k = tl.arange(0, BK)
+        offs_kb = tl.arange(0, BK // 2)
+        offs_ks = tl.arange(0, BK // 32)
+        acc = tl.zeros((BN,), dtype=tl.float32)
+        for k0 in range(0, K, BK):
+            xvec = tl.load(x_ptr + t * K + (k0 + offs_k)).to(tl.float16)
+            packed = tl.load(w_base + (k0 // 2 + offs_kb)[None, :])
+            wval = _e2m1_decode_fp16(packed)
+            sb = tl.load(s_base + (k0 // 32 + offs_ks)[None, :])
+            scale = _e8m0_decode_fp16(sb)
+            scale_exp = tl.reshape(
+                tl.broadcast_to(scale[:, :, None], (BN, BK // 32, 32)),
+                (BN, BK))
+            w = wval * scale_exp
+            acc += tl.sum(w.to(tl.float32) * xvec[None, :].to(tl.float32), axis=1)
+        if OUT_BF16:
+            v = acc.to(tl.bfloat16).to(tl.float32)
+            if HAS_CLAMP:
+                c = clamp
+                v = c * tl.extra.cuda.libdevice.tanh(v / c)
+                v = v.to(tl.bfloat16).to(tl.float32)
+            v = tl.maximum(v, 0.0)
+            v = v * v
+            tl.store(out_ptr + r * N + offs_n, v.to(tl.bfloat16))
+        else:
+            tl.store(out_ptr + r * N + offs_n, acc)
 
     @triton.jit
     def _mxfp4_route_kernel(
@@ -374,16 +479,15 @@ if HAS_TRITON:
         offs_kb = tl.arange(0, BK // 2)
         offs_ks = tl.arange(0, BK // 32)
         rows = tl.arange(0, BM)
-        zero_mat = tl.zeros((BM, BK), dtype=tl.bfloat16)
+        zero_mat = tl.zeros((BM, BK), dtype=tl.float16)
         acc = tl.zeros((BM, BN), dtype=tl.float32)
         for k0 in range(0, K, BK):
-            xvec = tl.load(x_ptr + t * K + (k0 + offs_k))
+            xvec = tl.load(x_ptr + t * K + (k0 + offs_k)).to(tl.float16)
             x = tl.where(rows[:, None] == 0, xvec[None, :], zero_mat)
             packed = tl.load(w_base + (k0 // 2 + offs_kb)[None, :])
-            codes = tl.interleave(packed & 0xF, (packed >> 4) & 0xF)
-            wval = _e2m1_decode(codes)
+            wval = _e2m1_decode_fp16(packed)
             sb = tl.load(s_base + (k0 // 32 + offs_ks)[None, :])
-            scale = _e8m0_decode(sb)
+            scale = _e8m0_decode_fp16(sb)
             scale_exp = tl.reshape(
                 tl.broadcast_to(scale[:, :, None], (BN, BK // 32, 32)),
                 (BN, BK))
@@ -404,6 +508,35 @@ if HAS_TRITON:
             tl.store(out_ptr + r * N + offs_n, v)
 
 
+def _pick_bk(k: int, preferred: int) -> int:
+    bk = preferred
+    while bk > 32 and (k % bk):
+        bk //= 2
+    return max(32, bk)
+
+
+def pick_mxfp4_block_m(num_slots: int, num_experts: int) -> int:
+    """Block-M that keeps ~one aligned block per expert.
+
+    MXFP4 grouped MoE dequantizes/loads the full expert weight tile once per
+    aligned block, so using several blocks per expert multiplies the E2M1
+    decode work.  Targeting ~1 block per expert (based on the mean route
+    count) cut prefill MoE time ~1.7-2.1x on H100 (e.g. T=3584: block_m=32
+    -> 9.5ms/layer vs block_m=128 -> 4.7ms/layer).
+    """
+    override = os.environ.get("KAVOR_MOE_BLOCK_M")
+    if override:
+        return int(override)
+    mean = num_slots / max(1, int(num_experts))
+    if mean <= 12:
+        return 16
+    if mean <= 28:
+        return 32
+    if mean <= 56:
+        return 64
+    return 128
+
+
 def _pick_unpermute_bn(n: int) -> int:
     for bn in (256, 128, 64, 32, 16):
         if n % bn == 0:
@@ -419,7 +552,8 @@ class Mxfp4MoEPlan:
         "top_k", "clamp", "route_path", "num_slots", "ids_flat", "act",
         "partial", "slot_out", "block_m", "num_blocks", "total_rows",
         "sorted_ids", "expert_ids", "slot_rows", "BN_u", "BK_u", "BN_d",
-        "BK_d", "num_warps", "w1_k2", "s1_ks", "w2_k2", "s2_ks",
+        "BK_d", "num_warps", "warps_u", "stages_u", "warps_d", "stages_d",
+        "w1_k2", "s1_ks", "w2_k2", "s2_ks",
     )
 
 
@@ -465,7 +599,7 @@ def prepare_mxfp4_moe_plan(
             and local_inter % 32 == 0 and latent % 32 == 0):
         plan.route_path = True
         plan.BN_u = 32 if local_inter % 32 == 0 else 16
-        plan.BK_u = 128 if latent % 128 == 0 else 64 if latent % 64 == 0 else 32
+        plan.BK_u = _pick_bk(latent, 256)
         if (route_buffers is not None
                 and tuple(route_buffers[0].shape) == (num_slots, local_inter)
                 and tuple(route_buffers[1].shape) == (num_slots, latent)
@@ -477,8 +611,9 @@ def prepare_mxfp4_moe_plan(
             plan.partial = torch.empty(
                 (num_slots, latent), dtype=torch.float32, device=x.device)
         plan.BN_d = 32 if latent % 32 == 0 else 16
-        plan.BK_d = 256 if local_inter % 256 == 0 else (
-            128 if local_inter % 128 == 0 else 64)
+        plan.BK_d = _pick_bk(local_inter, 256)
+        plan.warps_u = plan.warps_d = 4
+        plan.stages_u = plan.stages_d = 3
         plan.slot_out = None
         plan.block_m = None
         plan.num_blocks = 0
@@ -489,7 +624,7 @@ def prepare_mxfp4_moe_plan(
     plan.route_path = False
     plan.ids_flat = None
     plan.partial = None
-    block_m = pick_block_m(num_slots, E)
+    block_m = pick_mxfp4_block_m(num_slots, E)
     if alignment is None:
         sorted_ids, expert_ids, slot_rows = moe_align_block_size(
             topk_ids, E, block_m)
@@ -529,13 +664,12 @@ def prepare_mxfp4_moe_plan(
     # at T>2048 the down projection also prefers BK=64.  All choices are
     # bit-identical to the reference accumulation order.
     desired_bn = 128
-    if block_m <= 16:
-        bk_u, bk_d = 128, 256
-    elif block_m == 32:
-        bk_u = 64
-        bk_d = 128 if T <= 2048 else 64
-    else:
-        bk_u, bk_d = 64, 128
+    bk_u, bk_d = 64, 64
+    # Measured fastest across T=512..3584 on H100: 4 warps + 4 stages keeps
+    # the register tile small and hides the K-loop loads; 8 warps was 15-25%
+    # slower even at block_m=128.
+    plan.warps_u = plan.warps_d = 4
+    plan.stages_u = plan.stages_d = 4
     plan.BN_u, plan.BK_u = pick_tiles(local_inter, latent, desired_bn, bk_u)
     plan.BN_d, plan.BK_d = pick_tiles(latent, local_inter, desired_bn, bk_d)
     return plan
@@ -570,28 +704,53 @@ def launch_mxfp4_moe_wave(
         if plan.num_slots == 0:
             return
         slot_arg = expert_slot_map if has_slot_map else plan.ids_flat
-        _mxfp4_route_kernel[
+        if not get_device_spec(plan.x_cont.device).is_hopper:
+            _mxfp4_route_kernel[
+                (plan.num_slots, plan.local_inter // plan.BN_u)
+            ](
+                plan.x_cont, plan.ids_flat, slot_arg, w1, s1, plan.act,
+                plan.local_inter, w1_shape2, s1_shape2,
+                clamp_value,
+                BM=16, BN=plan.BN_u, BK=plan.BK_u, TOP_K=plan.top_k,
+                PER_ROUTE_X=False, HAS_CLAMP=plan.clamp is not None,
+                OUT_BF16=True, HAS_SLOT_MAP=has_slot_map,
+                HAS_PTR_TABLE=has_ptr_table,
+                num_warps=plan.warps_u, num_stages=2,
+            )
+            _mxfp4_route_kernel[
+                (plan.num_slots, plan.latent // plan.BN_d)
+            ](
+                plan.act, plan.ids_flat, slot_arg, w2, s2, plan.partial,
+                plan.latent, w2_shape2, s2_shape2, 0.0,
+                BM=16, BN=plan.BN_d, BK=plan.BK_d, TOP_K=plan.top_k,
+                PER_ROUTE_X=True, HAS_CLAMP=False, OUT_BF16=False,
+                HAS_SLOT_MAP=has_slot_map,
+                HAS_PTR_TABLE=has_ptr_table,
+                num_warps=plan.warps_d, num_stages=2,
+            )
+            return
+        _mxfp4_route_fma_kernel[
             (plan.num_slots, plan.local_inter // plan.BN_u)
         ](
             plan.x_cont, plan.ids_flat, slot_arg, w1, s1, plan.act,
             plan.local_inter, w1_shape2, s1_shape2,
             clamp_value,
-            BM=16, BN=plan.BN_u, BK=plan.BK_u, TOP_K=plan.top_k,
+            BN=plan.BN_u, BK=plan.BK_u, TOP_K=plan.top_k,
             PER_ROUTE_X=False, HAS_CLAMP=plan.clamp is not None,
             OUT_BF16=True, HAS_SLOT_MAP=has_slot_map,
             HAS_PTR_TABLE=has_ptr_table,
-            num_warps=4, num_stages=2,
+            num_warps=plan.warps_u, num_stages=plan.stages_u,
         )
-        _mxfp4_route_kernel[
+        _mxfp4_route_fma_kernel[
             (plan.num_slots, plan.latent // plan.BN_d)
         ](
             plan.act, plan.ids_flat, slot_arg, w2, s2, plan.partial,
             plan.latent, w2_shape2, s2_shape2, 0.0,
-            BM=16, BN=plan.BN_d, BK=plan.BK_d, TOP_K=plan.top_k,
+            BN=plan.BN_d, BK=plan.BK_d, TOP_K=plan.top_k,
             PER_ROUTE_X=True, HAS_CLAMP=False, OUT_BF16=False,
             HAS_SLOT_MAP=has_slot_map,
             HAS_PTR_TABLE=has_ptr_table,
-            num_warps=4, num_stages=2,
+            num_warps=plan.warps_d, num_stages=plan.stages_d,
         )
         return
     slot_arg = expert_slot_map if has_slot_map else plan.expert_ids
@@ -604,7 +763,7 @@ def launch_mxfp4_moe_wave(
         BM=plan.block_m, BN=plan.BN_u, BK=plan.BK_u,
         HAS_CLAMP=plan.clamp is not None, HAS_SLOT_MAP=has_slot_map,
         HAS_PTR_TABLE=has_ptr_table,
-        num_warps=plan.num_warps, num_stages=2,
+        num_warps=plan.warps_u, num_stages=plan.stages_u,
     )
     _mxfp4_down_kernel[(plan.latent // plan.BN_d, plan.num_blocks)](
         plan.act, plan.expert_ids, slot_arg, w2, s2, plan.slot_out,
@@ -612,7 +771,7 @@ def launch_mxfp4_moe_wave(
         BM=plan.block_m, BN=plan.BN_d, BK=plan.BK_d,
         HAS_SLOT_MAP=has_slot_map,
         HAS_PTR_TABLE=has_ptr_table,
-        num_warps=plan.num_warps, num_stages=2,
+        num_warps=plan.warps_d, num_stages=plan.stages_d,
     )
 
 
@@ -894,7 +1053,9 @@ def mxfp4_fused_moe_offload(
         if cpu_plan is not None:
             if not route_path:
                 alignment, slot_rows_host = build_host_moe_alignment(
-                    host_ids, cache.num_experts, x.device)
+                    host_ids, cache.num_experts, x.device,
+                    block_m=pick_mxfp4_block_m(
+                        host_ids.numel(), cache.num_experts))
             x_pinned, x_event = _pin_x_async(
                 cache, x, ready_event=route_ready_event)
         stats.x_copy_time += perf_counter() - t0

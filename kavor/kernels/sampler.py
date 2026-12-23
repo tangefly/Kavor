@@ -61,6 +61,92 @@ def _sample_partial_kernel(
 
 
 @triton.jit
+def _sample_minp_partial_kernel(
+    logits_ptr,
+    maxv_ptr,
+    temps_ptr,
+    minps_ptr,
+    seed_ptr,
+    vals_ptr,
+    idxs_ptr,
+    vocab_size,
+    num_chunks,
+    col_start,
+    row_stride,
+    CHUNK: tl.constexpr,
+):
+    """Fused min-p-only sampling pass (no masked logits materialization).
+
+    Equivalent to computing cutoff = max_logit + T*log(min_p), masking logits
+    below cutoff, then running the Gumbel-max chunk scan: the cutoff is applied
+    on the fly from the precomputed row max and the per-row sampling params.
+    """
+    row = tl.program_id(0)
+    chunk = tl.program_id(1)
+    temp = tl.load(temps_ptr + row)
+    min_p = tl.minimum(tl.maximum(tl.load(minps_ptr + row), 0.0), 1.0)
+    maxv = tl.load(maxv_ptr + row)
+    seed = tl.load(seed_ptr)
+
+    offs = chunk * CHUNK + tl.arange(0, CHUNK)
+    mask = offs < vocab_size
+    lg = tl.load(logits_ptr + row.to(tl.int64) * vocab_size + offs,
+                 mask=mask, other=-float("inf")).to(tl.float32)
+    if temp > 0.0:
+        log_mp = tl.where(
+            min_p > 0.0,
+            tl.extra.cuda.libdevice.log(tl.maximum(min_p, 1e-12)),
+            -float("inf"))
+        cutoff = maxv + temp * log_mp
+        keep = lg >= cutoff
+        u = tl.rand(seed, offs + col_start + row * row_stride)
+        val = lg / temp + (-tl.log(-tl.log(u)))
+        val = tl.where(keep, val, -float("inf"))
+    else:
+        val = lg
+
+    chunk_max = tl.max(val, axis=0)
+    chunk_idx = tl.min(tl.where(val == chunk_max, offs, vocab_size), axis=0) + col_start
+    base = row * num_chunks + chunk
+    tl.store(vals_ptr + base, chunk_max)
+    tl.store(idxs_ptr + base, chunk_idx)
+
+
+def launch_minp_sample(
+    logits: torch.Tensor,
+    max_vals: torch.Tensor,
+    temperatures: torch.Tensor,
+    min_ps: torch.Tensor,
+    seed: torch.Tensor,
+    out: torch.Tensor | None = None,
+    *,
+    vocab_start: int = 0,
+    row_stride: int | None = None,
+) -> torch.Tensor:
+    """Sample rows from logits with min-p-only filtering (TP=1, fp32 logits).
+
+    ``max_vals`` must hold the per-row max raw logit (and the caller has
+    already advanced ``seed`` for this sampling call).
+    """
+    rows, local_vocab = logits.shape
+    if out is None:
+        out = torch.empty(rows, dtype=torch.int64, device=logits.device)
+    num_chunks = (local_vocab + _CHUNK - 1) // _CHUNK
+    vals = torch.empty((rows, num_chunks), dtype=torch.float32, device=logits.device)
+    idxs = torch.empty((rows, num_chunks), dtype=torch.int32, device=logits.device)
+    _sample_minp_partial_kernel[(rows, num_chunks)](
+        logits, max_vals.contiguous(), temperatures, min_ps, seed, vals, idxs,
+        local_vocab, num_chunks, vocab_start,
+        local_vocab if row_stride is None else row_stride,
+        CHUNK=_CHUNK, num_warps=4)
+    best_val = torch.empty(rows, dtype=torch.float32, device=logits.device)
+    _sample_reduce_kernel[(rows,)](
+        vals, idxs, out, best_val, num_chunks,
+        BLOCK_R=triton.next_power_of_2(num_chunks), num_warps=1)
+    return out
+
+
+@triton.jit
 def _sample_reduce_kernel(
     vals_ptr,
     idxs_ptr,
@@ -370,6 +456,15 @@ class Sampler(nn.Module):
         row_stride = (self.total_vocab_size
                       if self.total_vocab_size is not None else local_vocab)
         assert logits.is_contiguous()
+        if (min_p_only and self.tp_size == 1 and logits.is_cuda
+                and logits.dtype == torch.float32
+                and temperatures.dtype == torch.float32
+                and min_ps.dtype == torch.float32
+                and temperatures.is_contiguous() and min_ps.is_contiguous()):
+            max_vals = logits.amax(dim=-1)
+            return launch_minp_sample(
+                logits, max_vals, temperatures, min_ps, self.seed, out,
+                vocab_start=self.vocab_start, row_stride=row_stride)
         cutoff = self._candidate_cutoff(
             logits, temperatures, top_ps, top_ks, min_ps,
             min_p_only=min_p_only)

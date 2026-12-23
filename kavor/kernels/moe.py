@@ -73,9 +73,10 @@ def moe_align_block_size(
     return moe_align_block_size_torch(topk_ids, num_experts, block_m)
 
 
-def build_host_moe_alignment(host_ids, num_experts, device=None):
+def build_host_moe_alignment(host_ids, num_experts, device=None, block_m=None):
     """Deterministic CPU alignment so host can map routes to aligned rows."""
-    block_m = pick_block_m(host_ids.numel(), num_experts)
+    if block_m is None:
+        block_m = pick_block_m(host_ids.numel(), num_experts)
     sorted_ids, expert_ids, slot_rows = moe_align_block_size_torch(
         host_ids, num_experts, block_m)
     aligned = (sorted_ids, expert_ids, slot_rows)

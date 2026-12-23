@@ -25,9 +25,13 @@ except ImportError:  # CPU-only fallback
 
 try:
     from fla.ops.gated_delta_product import chunk_gated_delta_product
+    from fla.ops.gated_delta_product.chunk import chunk_gated_delta_product_fwd
+    from fla.modules.l2norm import l2norm_fwd
     HAS_FLA_GDP = True
 except Exception:  # pragma: no cover - optional dependency
     chunk_gated_delta_product = None
+    chunk_gated_delta_product_fwd = None
+    l2norm_fwd = None
     HAS_FLA_GDP = False
 
 
@@ -57,6 +61,8 @@ def gdp_prefill(
     scale: float,
     num_householder: int,
     cu_seqlens_cpu: torch.Tensor | None = None,
+    chunk_indices: torch.Tensor | None = None,
+    chunk_indices_dp: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Packed chunked prefill.
 
@@ -74,11 +80,27 @@ def gdp_prefill(
     beta_f = beta.transpose(1, 2).reshape(T * n, H).unsqueeze(0).float().contiguous()
     g_f = g.unsqueeze(0).float().contiguous()             # [1, T, H]
     cu = None if cu_seqlens is None else cu_seqlens.to(torch.long)
+    init = None if initial_state is None else initial_state.float().contiguous()
+    if (chunk_indices is not None and chunk_indices_dp is not None
+            and chunk_gated_delta_product_fwd is not None):
+        # Replicate ChunkGatedDeltaProductFunction.forward for inference with
+        # precomputed chunk index tables.  The stock wrapper rebuilds a CPU
+        # index tensor (cu_seqlens * num_householder is a fresh object, so its
+        # tensor_cache misses) and copies it H2D every layer, dragging the
+        # whole GPU pipeline to a stop 32 times per prefill chunk.
+        q_f, _ = l2norm_fwd(q_f)
+        k_f, _ = l2norm_fwd(k_f)
+        _, _, o, _, final_state, _ = chunk_gated_delta_product_fwd(
+            q=q_f, k=k_f, v=v_f, g=g_f, beta=beta_f, scale=scale,
+            cu_seqlens=cu, initial_state=init, output_final_state=True,
+            num_householder=n, chunk_indices=chunk_indices,
+            chunk_indices_dp=chunk_indices_dp)
+        return o[0], final_state
     out, final_state = chunk_gated_delta_product(
         q_f, k_f, v_f, g_f, beta_f,
         num_householder=n,
         scale=scale,
-        initial_state=None if initial_state is None else initial_state.float().contiguous(),
+        initial_state=init,
         output_final_state=True,
         use_qk_l2norm_in_kernel=True,
         cu_seqlens=cu,
@@ -505,6 +527,58 @@ def _torch_decode(q, k, v, g, beta, state_pool, state_indices, scale):
 
 
 @triton.jit
+def _gdp_g_beta_kernel(
+    beta_in_ptr, decay_in_ptr, a_log_ptr, dt_bias_ptr,
+    g_out_ptr, beta_out_ptr,
+    stride_beta_in_t, stride_decay_t,
+    H: tl.constexpr, N: tl.constexpr,
+    HAS_LOWER: tl.constexpr, lower_bound,
+):
+    """Compute verify g (log-decay) and beta (sigmoid) into capture buffers."""
+    t = tl.program_id(0)
+    h = tl.program_id(1)
+    x = tl.load(decay_in_ptr + t * stride_decay_t + h).to(tl.float32) \
+        + tl.load(dt_bias_ptr + h).to(tl.float32)
+    ex = tl.extra.cuda.libdevice.exp(x)
+    sp = tl.where(x > 20.0, x, tl.extra.cuda.libdevice.log1p(ex))
+    g = -tl.extra.cuda.libdevice.exp(
+        tl.load(a_log_ptr + h).to(tl.float32)) * sp
+    if HAS_LOWER:
+        g = tl.maximum(g, lower_bound)
+    tl.store(g_out_ptr + t * H + h, g)
+    beta_row = beta_in_ptr + t * stride_beta_in_t + h * N
+    out_row = beta_out_ptr + t * (H * N) + h * N
+    for j in tl.static_range(N):
+        bv = tl.math.div_rn(
+            1.0, 1.0 + tl.extra.cuda.libdevice.exp(
+                -tl.load(beta_row + j).to(tl.float32)))
+        tl.store(out_row + j, bv)
+
+
+def gdp_verify_g_beta(
+    decay_in: torch.Tensor,
+    beta_logits: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    lower_bound: float | None,
+    g_out: torch.Tensor,
+    beta_out: torch.Tensor,
+) -> None:
+    """Compute verify g/beta directly into the capture buffers (fp32)."""
+    T, H, N = beta_logits.shape
+    if T == 0:
+        return
+    assert g_out.shape == (T, H) and beta_out.shape == (T, H * N)
+    _gdp_g_beta_kernel[(T, H)](
+        beta_logits, decay_in, a_log, dt_bias, g_out, beta_out,
+        beta_logits.stride(0), decay_in.stride(0),
+        H=H, N=N,
+        HAS_LOWER=lower_bound is not None,
+        lower_bound=float(lower_bound) if lower_bound is not None else 0.0,
+        num_warps=1)
+
+
+@triton.jit
 def _gdp_state_replay_kernel(
     qkv_ptr, g_ptr, beta_ptr,
     state_ptr, slots_ptr, counts_ptr,
@@ -606,6 +680,99 @@ def gdp_state_replay(
         conv_qkv.stride(0), g.stride(0), beta.stride(0),
         state_pool.stride(0), slots.stride(0),
         W,
+        H=num_heads, N=num_householder, K=key_dim, V=value_dim,
+        BLOCK_K=BK, BLOCK_V=BV,
+        num_warps=4, num_stages=2)
+
+
+@triton.jit
+def _gdp_state_replay_multi_kernel(
+    qkv_ptr, g_ptr, beta_ptr,
+    pool_ptrs_ptr, slots_ptr, groups_ptr, counts_ptr,
+    q_dim, k_dim,
+    qkv_layer_stride, qkv_row_stride,
+    g_layer_stride, g_row_stride,
+    beta_layer_stride, beta_row_stride,
+    stride_state_slot, stride_slot0, stride_slot1,
+    W,
+    H: tl.constexpr, N: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
+    BLOCK_K: tl.constexpr, BLOCK_V: tl.constexpr,
+):
+    """Multi-layer GDP recurrent state replay (one launch for all layers)."""
+    seq = tl.program_id(0)
+    pid = tl.program_id(1)
+    layer = pid // H
+    h = pid - layer * H
+    ok = tl.arange(0, BLOCK_K)
+    ov = tl.arange(0, BLOCK_V)
+    mk = ok < K
+    mv = ov < V
+    mkv = mk[:, None] & mv[None, :]
+    group = tl.load(groups_ptr + layer).to(tl.int64)
+    slot = tl.load(slots_ptr + seq * stride_slot0 + group * stride_slot1).to(tl.int64)
+    count = tl.load(counts_ptr + seq).to(tl.int32)
+    base = tl.load(pool_ptrs_ptr + layer).to(tl.pointer_type(tl.float32))
+    base = tl.multiple_of(base, 16)
+    p_state = base + slot * stride_state_slot + h * K * V
+    state = tl.load(p_state + ok[:, None] * V + ov[None, :],
+                    mask=mkv, other=0.0).to(tl.float32)
+    qkv_layer = qkv_ptr + layer.to(tl.int64) * qkv_layer_stride
+    g_layer = g_ptr + layer.to(tl.int64) * g_layer_stride
+    beta_layer = beta_ptr + layer.to(tl.int64) * beta_layer_stride
+    for t in range(0, count):
+        row = seq * W + t
+        gv = tl.load(g_layer + row * g_row_stride + h).to(tl.float32)
+        state = state * tl.exp(gv)
+        for j in tl.static_range(N):
+            k_base = (qkv_layer + row * qkv_row_stride + q_dim
+                      + (h * N + j) * K)
+            kv = tl.load(k_base + ok, mask=mk, other=0.0).to(tl.float32)
+            kv = kv * tl.rsqrt(tl.sum(kv * kv, axis=0) + 1e-6)
+            v_base = (qkv_layer + row * qkv_row_stride + q_dim + k_dim
+                      + (h * N + j) * V)
+            vv = tl.load(v_base + ov, mask=mv, other=0.0).to(tl.float32)
+            bj = tl.load(beta_layer + row * beta_row_stride + h * N + j).to(tl.float32)
+            kv_mem = tl.sum(state * kv[:, None], axis=0)
+            delta = bj * (vv - kv_mem)
+            state = state + kv[:, None] * delta[None, :]
+    tl.store(p_state + ok[:, None] * V + ov[None, :], state, mask=mkv)
+
+
+def gdp_state_replay_multi(
+    qkv_buf: torch.Tensor,
+    g_buf: torch.Tensor,
+    beta_buf: torch.Tensor,
+    pool_ptrs: torch.Tensor,
+    slot_ids: torch.Tensor,
+    state_groups: torch.Tensor,
+    accept_counts: torch.Tensor,
+    *,
+    q_dim: int,
+    k_dim: int,
+    v_dim: int,
+    num_heads: int,
+    num_householder: int,
+    key_dim: int,
+    value_dim: int,
+    pool_stride_slot: int,
+    sequence_width: int,
+    layer_count: int,
+) -> None:
+    """Replay accepted verify rows for all GDP layers in one launch."""
+    B = slot_ids.shape[0]
+    if B == 0 or layer_count == 0:
+        return
+    BK = triton.next_power_of_2(key_dim)
+    BV = triton.next_power_of_2(value_dim)
+    _gdp_state_replay_multi_kernel[(B, layer_count * num_heads)](
+        qkv_buf, g_buf, beta_buf,
+        pool_ptrs, slot_ids, state_groups, accept_counts,
+        q_dim, k_dim,
+        qkv_buf.stride(0), qkv_buf.stride(1),
+        g_buf.stride(0), g_buf.stride(1),
+        beta_buf.stride(0), beta_buf.stride(1),
+        pool_stride_slot, slot_ids.stride(0), slot_ids.stride(1),
+        sequence_width,
         H=num_heads, N=num_householder, K=key_dim, V=value_dim,
         BLOCK_K=BK, BLOCK_V=BV,
         num_warps=4, num_stages=2)

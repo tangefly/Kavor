@@ -37,6 +37,10 @@ class Context:
     dense_prefill_chunks: tuple | None = None
     # GDP prefill 的 cu_seqlens CPU 副本,供 FLA prepare_chunk_indices 免同步复用。
     gdp_cu_seqlens_cpu: torch.Tensor | None = None
+    # Precomputed FLA chunk index tables [num_chunks, 2] for the GDP prefill
+    # kernels (chunk size 64 for q tokens and for num_householder-expanded k/v).
+    gdp_chunk_indices: torch.Tensor | None = None
+    gdp_chunk_indices_dp: torch.Tensor | None = None
     # Speculative verification processes a multi-token suffix through the
     # prefill kernel path, but only the accepted prefix becomes live state.
     # Stateful layers (GDP) defer state writes and capture their mixer inputs
@@ -61,7 +65,7 @@ _CONTEXT = Context()
 def get_context():
     return _CONTEXT
 
-def set_context(is_prefill, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=0, max_seqlen_k=0, slot_mapping=None, context_lens=None, block_tables=None, linear_slot_ids=None, cu_seqlens_q_host=None, cu_seqlens_k_host=None, has_prefix=False, gdn_chunk_indices=None, prefill_token_pos=None, prefill_token_req=None, prefill_token_pos_host=None, prefill_token_req_host=None, defer_linear_state=False, gdp_input_capture=None, verify_tokens=False, gdp_capture_store=None, logits_all=False, decode_group_size=1):
+def set_context(is_prefill, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=0, max_seqlen_k=0, slot_mapping=None, context_lens=None, block_tables=None, linear_slot_ids=None, cu_seqlens_q_host=None, cu_seqlens_k_host=None, has_prefix=False, gdn_chunk_indices=None, prefill_token_pos=None, prefill_token_req=None, prefill_token_pos_host=None, prefill_token_req_host=None, defer_linear_state=False, gdp_input_capture=None, verify_tokens=False, gdp_capture_store=None, logits_all=False, decode_group_size=1, gdp_chunk_indices=None, gdp_chunk_indices_dp=None):
     global _CONTEXT
     _CONTEXT = Context(
         is_prefill=is_prefill,
@@ -87,6 +91,8 @@ def set_context(is_prefill, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=0
         gdp_capture_store=gdp_capture_store,
         logits_all=logits_all,
         decode_group_size=decode_group_size,
+        gdp_chunk_indices=gdp_chunk_indices,
+        gdp_chunk_indices_dp=gdp_chunk_indices_dp,
     )
 
 def reset_context():

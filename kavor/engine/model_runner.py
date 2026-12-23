@@ -824,8 +824,8 @@ class ModelRunner:
                 logits_all=True,
                 decode_group_size=W)
 
-        def refresh_context(bs, width):
-            rows = bs * W
+        def refresh_context(bs, width, w_sel=W):
+            rows = bs * w_sel
             set_context(
                 False,
                 slot_mapping=self.spec_refresh_slots[:rows],
@@ -833,7 +833,7 @@ class ModelRunner:
                 block_tables=self.spec_refresh_bt[width][:rows],
                 linear_slot_ids=(None if self.spec_refresh_linear_slots is None
                                  else self.spec_refresh_linear_slots[:bs]),
-                decode_group_size=W)
+                decode_group_size=w_sel)
 
         def decode_context(bs, width):
             set_context(
@@ -866,25 +866,30 @@ class ModelRunner:
                 torch.cuda.synchronize()
                 reset_context()
 
-            # MTP context-refresh graph (bs*W rows).
-            refresh_context(bs, width)
-            _ = self.spec.adapter.mtp_forward(
-                self.spec_refresh_hidden_in[:rows],
-                self.spec_refresh_input_ids[:rows], 0)
-            torch.cuda.synchronize()
-            reset_context()
-            refresh_context(bs, width)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, self.spec_graph_pool):
-                self.spec_refresh_hidden_out[:rows].copy_(
-                    self.spec.adapter.mtp_forward(
-                        self.spec_refresh_hidden_in[:rows],
-                        self.spec_refresh_input_ids[:rows], 0))
-            if self.spec_graph_pool is None:
-                self.spec_graph_pool = graph.pool()
-            self.spec_mtp_refresh_graphs[(bs, width)] = graph
-            torch.cuda.synchronize()
-            reset_context()
+            # MTP context-refresh graphs for every accepted-prefix width
+            # 1..W: running only the accepted rows (no padded rows routed
+            # through the draft MoE) saves ~1-2x draft-block work on steps
+            # where fewer draft tokens were accepted.
+            for w_sel in range(1, W + 1):
+                rows_sel = bs * w_sel
+                refresh_context(bs, width, w_sel)
+                _ = self.spec.adapter.mtp_forward(
+                    self.spec_refresh_hidden_in[:rows_sel],
+                    self.spec_refresh_input_ids[:rows_sel], 0)
+                torch.cuda.synchronize()
+                reset_context()
+                refresh_context(bs, width, w_sel)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, self.spec_graph_pool):
+                    self.spec_refresh_hidden_out[:rows_sel].copy_(
+                        self.spec.adapter.mtp_forward(
+                            self.spec_refresh_hidden_in[:rows_sel],
+                            self.spec_refresh_input_ids[:rows_sel], 0))
+                if self.spec_graph_pool is None:
+                    self.spec_graph_pool = graph.pool()
+                self.spec_mtp_refresh_graphs[(bs, width, w_sel)] = graph
+                torch.cuda.synchronize()
+                reset_context()
 
             # Recursive MTP single-token draft graph (bs rows).
             decode_context(bs, width)
@@ -986,7 +991,7 @@ class ModelRunner:
                 len(self.spec_repair_graphs),
                 " (MTP-only; target eager)" if mtp_only else "")
 
-    def _select_spec_graph(self, graphs, bs, needed_blocks):
+    def _select_spec_graph(self, graphs, bs, needed_blocks, sequence_width=None):
         if not graphs:
             return None
         bs_key = next((x for x in self.spec_graph_bs if x >= bs), None)
@@ -996,7 +1001,14 @@ class ModelRunner:
         width = next((w for w in widths if w >= needed_blocks), None)
         if width is None:
             return None
-        graph = graphs.get((bs_key, width))
+        if sequence_width is None:
+            graph = graphs.get((bs_key, width))
+            if graph is None and (bs_key, width, 1) in graphs:
+                graph = graphs.get((bs_key, width, 1))
+            if graph is None and (bs_key, width, self.spec_verify_W) in graphs:
+                graph = graphs.get((bs_key, width, self.spec_verify_W))
+        else:
+            graph = graphs.get((bs_key, width, sequence_width))
         if graph is None:
             return None
         return graph, bs_key, width
@@ -1222,7 +1234,29 @@ class ModelRunner:
         # 1) Optimistic plan without an activation reserve; real capacity never
         #    exceeds it, so it caps the batch size and block widths used for
         #    profiling and graph capture.
-        self.cache.plan()
+        optimistic_layout = self.cache.plan()
+        # Linear-attention models share one page pool between KV blocks and
+        # the (large) recurrent state, which forces a large kvcache block
+        # size (1792 tokens for NemoChonk).  The scheduler aligns every
+        # intermediate prefill chunk down to a whole block, so a budget that
+        # is not a block multiple wastes up to block_size-1 tokens and adds a
+        # mostly-empty tail prefill step (e.g. 4096 -> 3584 + 512).  Round the
+        # budget up to a whole block here, before profiling/prefill-shape
+        # reservation, so memory planning and actual chunks use the same
+        # effective budget and chunk boundaries still save linear-state
+        # snapshots for prefix caching.
+        if (optimistic_layout.linear_modules
+                and optimistic_layout.block_size >= 256
+                and self.config.max_num_batched_tokens >= optimistic_layout.block_size):
+            bs = optimistic_layout.block_size
+            rounded = ((self.config.max_num_batched_tokens + bs - 1) // bs) * bs
+            if rounded != self.config.max_num_batched_tokens:
+                if self.enable_log:
+                    logger.info(
+                        "Rounding max_num_batched_tokens %d -> %d to a whole "
+                        "linear-attention KV block (%d tokens)",
+                        self.config.max_num_batched_tokens, rounded, bs)
+                self.config.max_num_batched_tokens = rounded
         self.plan_bs = min(self.config.max_num_seqs, 512, self.cache.max_concurrent())
         self.plan_blocks = self.cache.num_blocks
         if self.spec is not None:
@@ -1381,9 +1415,22 @@ class ModelRunner:
             length = cu_seqlens_q_host[i + 1] - cu_seqlens_q_host[i]
             chunk_pairs.extend((i, t) for t in range((length + 63) // 64))
         gdn_chunk_indices = None
+        gdp_chunk_indices_dp = None
         if chunk_pairs:
             gdn_chunk_indices = torch.tensor(
                 chunk_pairs, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+            n_house = int(getattr(
+                self.config.text_config, "linear_num_householder", 0) or 0)
+            if n_house > 1:
+                dp_pairs = []
+                for i in range(len(cu_seqlens_q_host) - 1):
+                    length = (cu_seqlens_q_host[i + 1]
+                              - cu_seqlens_q_host[i]) * n_house
+                    dp_pairs.extend((i, t) for t in range((length + 63) // 64))
+                if dp_pairs:
+                    gdp_chunk_indices_dp = torch.tensor(
+                        dp_pairs, dtype=torch.int64, pin_memory=True).cuda(
+                            non_blocking=True)
         prefill_token_pos = torch.tensor(
             token_pos, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         prefill_token_req = torch.tensor(
@@ -1408,7 +1455,9 @@ class ModelRunner:
             prefill_token_pos=prefill_token_pos,
             prefill_token_req=prefill_token_req,
             prefill_token_pos_host=tuple(token_pos),
-            prefill_token_req_host=tuple(req_ids))
+            prefill_token_req_host=tuple(req_ids),
+            gdp_chunk_indices=gdn_chunk_indices,
+            gdp_chunk_indices_dp=gdp_chunk_indices_dp)
         return input_ids, positions
 
     def prepare_decode(self, seqs: list[Sequence]):
@@ -1590,7 +1639,8 @@ class ModelRunner:
 
         needed_blocks = max(len(seq.block_table) for seq in seqs)
         info = self._select_spec_graph(
-            self.spec_mtp_refresh_graphs, bs, needed_blocks)
+            self.spec_mtp_refresh_graphs, bs, needed_blocks,
+            sequence_width=W)
         if info is not None and layer_idx == 0:
             graph, bs_key, width = info
             rows_key = bs_key * W
