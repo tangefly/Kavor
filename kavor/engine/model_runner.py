@@ -28,6 +28,10 @@ from kavor.utils.context import get_context, reset_context, set_context
 from kavor.utils.logger import logger
 
 
+def graph_vars_device(graph_vars: dict[str, torch.Tensor]) -> torch.device:
+    return graph_vars["sampled_tokens"].device
+
+
 class ModelRunner:
 
     def __init__(self, config: Config, rank: int, event: Event | list[Event]):
@@ -147,6 +151,18 @@ class ModelRunner:
         # the eager path (penalties need host-side token history).
         self._penalty_state: dict[int, dict] = {}
         self._penalty_step = 0
+        # Decode fast-path caches: sampling parameter tensors and the static
+        # CUDA-graph metadata buffers.  Signatures avoid re-uploading unchanged
+        # block tables / state slots every step.
+        self._sample_param_cache: dict[tuple, dict[str, torch.Tensor]] = {}
+        self._last_sample_key = None
+        self._decode_host: dict[str, torch.Tensor] | None = None
+        self._decode_host_bs = 0
+        self._graph_bt_sig = None
+        self._graph_linear_sig = None
+        self._graph_sample_sig = None
+        self._spec_bt_sig: dict[str, tuple | None] = {
+            "verify": None, "refresh": None, "decode": None}
         self.mm_cache = None
         self.kv_offload = None
         # Models with a CPU-resident lookup table (Qwen4 PLE) do their decode lookup
@@ -430,12 +446,24 @@ class ModelRunner:
         return torch.tensor(values, dtype=dtype, pin_memory=True).cuda(non_blocking=True)
 
     def prepare_sample(self, seqs: list[Sequence]) -> dict[str, torch.Tensor]:
-        return {
+        key = tuple(
+            (float(seq.temperature), float(seq.top_p),
+             int(seq.top_k), float(seq.min_p))
+            for seq in seqs)
+        self._last_sample_key = key
+        cached = self._sample_param_cache.get(key)
+        if cached is not None:
+            return cached
+        tensors = {
             "temperatures": self._to_cuda([seq.temperature for seq in seqs], torch.float32),
             "top_ps": self._to_cuda([seq.top_p for seq in seqs], torch.float32),
             "top_ks": self._to_cuda([seq.top_k for seq in seqs], torch.int64),
             "min_ps": self._to_cuda([seq.min_p for seq in seqs], torch.float32),
         }
+        if len(self._sample_param_cache) >= 64:
+            self._sample_param_cache.clear()
+        self._sample_param_cache[key] = tensors
+        return tensors
 
     @staticmethod
     def _penalty_active(seq: Sequence) -> bool:
@@ -536,6 +564,144 @@ class ModelRunner:
             state["last_seen"] = self._penalty_step
         self._prune_penalty_state()
 
+    def _ensure_decode_host(self):
+        if self._decode_host is not None:
+            return
+        max_bs = max(1, int(self.plan_bs))
+        self._decode_host = {
+            "input_ids": torch.zeros(max_bs, dtype=torch.int64, pin_memory=True),
+            "positions": torch.zeros(max_bs, dtype=torch.int64, pin_memory=True),
+            "slot_mapping": torch.full(
+                (max_bs,), -1, dtype=torch.int32, pin_memory=True),
+            "context_lens": torch.zeros(max_bs, dtype=torch.int32, pin_memory=True),
+        }
+        self._decode_host_bs = 0
+
+    def _copy_decode_inputs(self, input_ids_host, positions, slot_mapping,
+                            context_lens, bs):
+        """Write per-step decode metadata into static graph buffers.
+
+        Uses persistent pinned staging buffers and copies all ``max_bs`` rows
+        so padding rows stay at safe values without an extra fill/zero kernel.
+        """
+        self._ensure_decode_host()
+        host = self._decode_host
+        prev_bs = self._decode_host_bs
+        if bs < prev_bs:
+            host["input_ids"][bs:prev_bs].zero_()
+            host["positions"][bs:prev_bs].zero_()
+            host["slot_mapping"][bs:prev_bs].fill_(-1)
+            host["context_lens"][bs:prev_bs].zero_()
+        self._decode_host_bs = bs
+        host["input_ids"][:bs].copy_(
+            torch.tensor(input_ids_host, dtype=torch.int64))
+        host["positions"][:bs].copy_(
+            torch.tensor(positions, dtype=torch.int64))
+        host["slot_mapping"][:bs].copy_(
+            torch.tensor(slot_mapping, dtype=torch.int32))
+        host["context_lens"][:bs].copy_(
+            torch.tensor(context_lens, dtype=torch.int32))
+        gv = self.graph_vars
+        gv["input_ids"].copy_(host["input_ids"], non_blocking=True)
+        gv["positions"].copy_(host["positions"], non_blocking=True)
+        gv["slot_mapping"].copy_(host["slot_mapping"], non_blocking=True)
+        gv["context_lens"].copy_(host["context_lens"], non_blocking=True)
+
+    def _try_graph_decode(self, seqs: list[Sequence]):
+        """Fast ordinary decode: fill captured graph buffers directly.
+
+        Returns ``(handled, token_ids)``.  Avoids ``prepare_decode``'s
+        per-step GPU tensor allocations and the second copy into graph_vars,
+        and skips re-uploading block tables / state slots when unchanged.
+        """
+        if (self.enforce_eager or not self.graph_captures_head
+                or not seqs or not hasattr(self, "graphs")):
+            return False, None
+        bs = len(seqs)
+        if bs > self.graph_bs[-1]:
+            return False, None
+        bs_key = next((x for x in self.graph_bs if x >= bs), None)
+        if bs_key is None:
+            return False, None
+        widths = self.graph_widths_by_bs.get(bs_key)
+        if not widths:
+            return False, None
+        needed_blocks = max(len(seq.block_table) for seq in seqs)
+        if needed_blocks <= 0:
+            return False, None
+        width = next((w for w in widths if w >= needed_blocks), None)
+        if width is None:
+            return False, None
+        graph = self.graphs.get((bs_key, width))
+        if graph is None:
+            return False, None
+
+        if self.cache is not None:
+            self.cache.copy_linear_states(seqs)
+            self.cache.check_linear_states(seqs)
+        if self.expert_offload:
+            wait_pending_expert_copies(self.model)
+        input_ids_host = [seq.last_token for seq in seqs]
+        positions = [
+            len(seq) - 1 + (
+                seq.mm_inputs.rope_delta if seq.mm_inputs is not None else 0)
+            for seq in seqs
+        ]
+        context_lens = [len(seq) for seq in seqs]
+        slot_mapping = [
+            seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1
+            for seq in seqs
+        ]
+        self._copy_decode_inputs(
+            input_ids_host, positions, slot_mapping, context_lens, bs)
+
+        # Block table rows only change on new KV blocks or batch membership.
+        seq_bt_sig = tuple(
+            (seq.seq_id, len(seq.block_table),
+             seq.block_table[-1] if seq.block_table else -1)
+            for seq in seqs)
+        bt_sig = (width, seq_bt_sig)
+        if bt_sig != self._graph_bt_sig:
+            bt_cpu = [
+                seq.block_table + [-1] * (width - len(seq.block_table))
+                for seq in seqs
+            ]
+            block_tables = self.graph_block_tables[width]
+            block_tables[:bs].copy_(
+                torch.tensor(bt_cpu, dtype=torch.int32, pin_memory=True).to(
+                    graph_vars_device(self.graph_vars), non_blocking=True))
+            self._graph_bt_sig = bt_sig
+
+        gv = self.graph_vars
+        if gv["linear_slot_ids"] is not None:
+            lin_sig = tuple(
+                tuple(seq.state_block_ids) if seq.state_block_ids else ()
+                for seq in seqs)
+            if lin_sig != self._graph_linear_sig:
+                if self.padding_slot_row is not None:
+                    gv["linear_slot_ids"].copy_(self.padding_slot_row)
+                rows = [list(seq.state_block_ids) for seq in seqs]
+                gv["linear_slot_ids"][:bs].copy_(
+                    torch.tensor(rows, dtype=torch.int64, pin_memory=True).to(
+                        graph_vars_device(gv), non_blocking=True))
+                self._graph_linear_sig = lin_sig
+
+        sample_tensors = self.prepare_sample(seqs)
+        sample_sig = (self._last_sample_key, bs)
+        if sample_sig != self._graph_sample_sig:
+            for name, value in sample_tensors.items():
+                gv[name][:bs].copy_(value)
+            self._graph_sample_sig = sample_sig
+        if self.prepare_ple_step is not None:
+            self.prepare_ple_step(input_ids_host, bs)
+        graph.replay()
+        if self.cache is not None:
+            self.cache.record_linear_states(seqs)
+        token_ids = (
+            self.graph_vars["sampled_tokens"][:bs].tolist()
+            if self.rank == 0 else None)
+        return True, token_ids
+
     @torch.inference_mode()
     def run_model(
         self,
@@ -567,6 +733,11 @@ class ModelRunner:
                 logits = self.model(input_ids, positions, **(mm_kwargs or {}))
                 return self.model.compute_logits(logits)
             graph = self.graphs[(bs_key, width)]
+            # This legacy path writes the same static graph buffers; make the
+            # fast-path signatures re-upload on their next use.
+            self._graph_bt_sig = None
+            self._graph_linear_sig = None
+            self._graph_sample_sig = None
             graph_vars = self.graph_vars
             graph_vars["input_ids"][:bs] = input_ids
             graph_vars["positions"][:bs] = positions
@@ -596,6 +767,19 @@ class ModelRunner:
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
+    def _finish_run(self, seqs, is_prefill, token_ids):
+        if (self.expert_offload and self.enable_log
+                and self._expert_offload_log_interval > 0):
+            self._expert_offload_steps += 1
+            if self._expert_offload_steps % self._expert_offload_log_interval == 0:
+                log_expert_offload_stats(
+                    self.model,
+                    prefix=f"MoE expert offload step {self._expert_offload_steps}",
+                )
+        reset_context()
+        self._maybe_adaptive_experts(prefill=is_prefill)
+        return token_ids
+
     @torch.inference_mode()
     def run(self, seqs: list[Sequence], is_prefill: bool,
             kv_offload_ops=()) -> list[int]:
@@ -604,6 +788,12 @@ class ModelRunner:
                 raise RuntimeError(
                     "received KV cache offload ops but offload is not configured")
             self.kv_offload.execute(kv_offload_ops)
+        if is_prefill:
+            # Any prefill can allocate/replace block tables or linear state
+            # blocks, so invalidate cached decode buffer signatures.
+            self._graph_bt_sig = None
+            self._graph_linear_sig = None
+            self._spec_bt_sig = {"verify": None, "refresh": None, "decode": None}
         if self.spec is not None and self.spec.enabled:
             if is_prefill:
                 # Keep the MTP prefill pass even when the decode batch is
@@ -615,12 +805,16 @@ class ModelRunner:
             # Concurrent fallback: decode on the ordinary CUDA graph path.
             # Scheduler has already stopped hashing these blocks into the
             # prefix cache because the MTP layer cache is not updated here.
-        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
         penalty_active = any(self._penalty_active(seq) for seq in seqs)
         full_vocab = any(self._needs_full_vocab_sampling(seq) for seq in seqs)
         # Penalties need host-side token history and full-vocab sampling needs
         # variable-shape ops; both use eager forward + eager sampling.
         force_eager = penalty_active or full_vocab
+        if not is_prefill and not force_eager:
+            handled, token_ids = self._try_graph_decode(seqs)
+            if handled:
+                return self._finish_run(seqs, is_prefill, token_ids)
+        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
         if penalty_active:
             self._refresh_penalty_state(seqs, is_prefill)
         try:
@@ -660,17 +854,7 @@ class ModelRunner:
                 token_ids = tokens_list if self.rank == 0 else None
             else:
                 token_ids = tokens.tolist() if self.rank == 0 else None
-        if (self.expert_offload and self.enable_log
-                and self._expert_offload_log_interval > 0):
-            self._expert_offload_steps += 1
-            if self._expert_offload_steps % self._expert_offload_log_interval == 0:
-                log_expert_offload_stats(
-                    self.model,
-                    prefix=f"MoE expert offload step {self._expert_offload_steps}",
-                )
-        reset_context()
-        self._maybe_adaptive_experts(prefill=is_prefill)
-        return token_ids
+        return self._finish_run(seqs, is_prefill, token_ids)
 
     def _maybe_adaptive_experts(self, prefill: bool = False):
         if not self.expert_offload:
@@ -1096,6 +1280,9 @@ class ModelRunner:
         for widths in self.graph_widths_by_bs.values():
             widths.sort()
 
+        self._graph_sample_sig = None
+        self._graph_bt_sig = None
+        self._graph_linear_sig = None
         self.graph_vars = dict(
             input_ids=input_ids,
             positions=positions,
@@ -1653,7 +1840,6 @@ class ModelRunner:
             ii.zero_()
             sl.fill_(-1)
             ln.zero_()
-            bt.fill_(-1)
             for i, seq in enumerate(seqs):
                 L = int(hidden_list[i].shape[0])
                 base = i * W
@@ -1665,15 +1851,23 @@ class ModelRunner:
             ln[:rows].copy_(torch.tensor(
                 lens_cpu, dtype=torch.int32, pin_memory=True).to(
                 dev, non_blocking=True))
-            bt_cpu = [[-1] * width for _ in range(rows_key)]
-            for i, seq in enumerate(seqs):
-                row = seq.block_table + [-1] * (width - len(seq.block_table))
-                base = i * W
-                for t in range(W):
-                    bt_cpu[base + t] = row
-            bt.copy_(torch.tensor(
-                bt_cpu, dtype=torch.int32, pin_memory=True).to(
-                dev, non_blocking=True))
+            bt_sig = (
+                "refresh", width, W, rows_key,
+                tuple((seq.seq_id, len(seq.block_table),
+                       seq.block_table[-1] if seq.block_table else -1)
+                      for seq in seqs))
+            if bt_sig != self._spec_bt_sig["refresh"]:
+                bt_cpu = []
+                for seq in seqs:
+                    row = seq.block_table + [-1] * (width - len(seq.block_table))
+                    bt_cpu.extend([row] * W)
+                while len(bt_cpu) < rows_key:
+                    bt_cpu.append([-1] * width)
+                bt.fill_(-1)
+                bt.copy_(torch.tensor(
+                    bt_cpu, dtype=torch.int32, pin_memory=True).to(
+                    dev, non_blocking=True))
+                self._spec_bt_sig["refresh"] = bt_sig
             if self.spec_refresh_linear_slots is not None and linear_slots is not None:
                 buf = self.spec_refresh_linear_slots[:bs_key]
                 if self.spec_padding_slot_row is not None:
@@ -1738,7 +1932,6 @@ class ModelRunner:
             ii.zero_()
             sl.fill_(-1)
             ln.zero_()
-            bt.fill_(-1)
             hi[:bs].copy_(hidden.to(torch.bfloat16).contiguous())
             ii[:bs].copy_(input_ids.to(dev).to(torch.int64).contiguous())
             sl[:bs].copy_(torch.tensor(
@@ -1747,13 +1940,21 @@ class ModelRunner:
             ln[:bs].copy_(torch.tensor(
                 context_lens, dtype=torch.int32, pin_memory=True).to(
                 dev, non_blocking=True))
-            bt_cpu = [[-1] * width for _ in range(bs_key)]
-            for i, seq in enumerate(seqs):
-                bt_cpu[i] = seq.block_table + [-1] * (
-                    width - len(seq.block_table))
-            bt.copy_(torch.tensor(
-                bt_cpu, dtype=torch.int32, pin_memory=True).to(
-                dev, non_blocking=True))
+            bt_sig = (
+                "decode", width, bs_key,
+                tuple((seq.seq_id, len(seq.block_table),
+                       seq.block_table[-1] if seq.block_table else -1)
+                      for seq in seqs))
+            if bt_sig != self._spec_bt_sig["decode"]:
+                bt_cpu = [[-1] * width for _ in range(bs_key)]
+                for i, seq in enumerate(seqs):
+                    bt_cpu[i] = seq.block_table + [-1] * (
+                        width - len(seq.block_table))
+                bt.fill_(-1)
+                bt.copy_(torch.tensor(
+                    bt_cpu, dtype=torch.int32, pin_memory=True).to(
+                    dev, non_blocking=True))
+                self._spec_bt_sig["decode"] = bt_sig
             if self.spec_decode_linear_slots is not None and linear_slots is not None:
                 buf = self.spec_decode_linear_slots[:bs_key]
                 if self.spec_padding_slot_row is not None:
@@ -1871,7 +2072,10 @@ class ModelRunner:
             wait_pending_expert_copies(self.model)
         bs = len(seqs)
         rows = bs * W
-        needed_blocks = block_tables_expanded.shape[1]
+        if block_tables_expanded is not None:
+            needed_blocks = block_tables_expanded.shape[1]
+        else:
+            needed_blocks = max(len(seq.block_table) for seq in seqs)
         info = self._select_spec_graph(
             self.spec_verify_graphs, bs, needed_blocks)
         if info is not None and W == self.spec_verify_W:
@@ -1886,7 +2090,6 @@ class ModelRunner:
             pos.zero_()
             sl.fill_(-1)
             ln.zero_()
-            bt.fill_(-1)
             inp[:rows].copy_(torch.tensor(
                 input_ids, dtype=torch.int64, pin_memory=True).to(
                 dev, non_blocking=True))
@@ -1899,7 +2102,23 @@ class ModelRunner:
             ln[:rows].copy_(torch.tensor(
                 context_lens, dtype=torch.int32, pin_memory=True).to(
                 dev, non_blocking=True))
-            bt[:rows, :needed_blocks].copy_(block_tables_expanded)
+            bt_sig = (
+                "verify", width, rows_key,
+                tuple((seq.seq_id, len(seq.block_table),
+                       seq.block_table[-1] if seq.block_table else -1)
+                      for seq in seqs))
+            if bt_sig != self._spec_bt_sig["verify"]:
+                bt_cpu = []
+                for seq in seqs:
+                    row = seq.block_table + [-1] * (width - len(seq.block_table))
+                    bt_cpu.extend([row] * W)
+                while len(bt_cpu) < rows_key:
+                    bt_cpu.append([-1] * width)
+                bt.fill_(-1)
+                bt.copy_(torch.tensor(
+                    bt_cpu, dtype=torch.int32, pin_memory=True).to(
+                    dev, non_blocking=True))
+                self._spec_bt_sig["verify"] = bt_sig
             if linear_slots is not None:
                 self.spec_verify_linear_slots[:bs].copy_(linear_slots)
                 if bs_key > bs:
@@ -1919,6 +2138,10 @@ class ModelRunner:
             graph.replay()
             return self.spec_verify_hidden[:rows]
 
+        if block_tables_expanded is None:
+            block_tables_expanded = self.prepare_block_tables(seqs)
+            block_tables_expanded = block_tables_expanded.repeat_interleave(
+                W, dim=0).contiguous()
         input_ids_t = torch.tensor(
             input_ids, dtype=torch.int64, pin_memory=True).to(
             dev, non_blocking=True)
@@ -2003,13 +2226,11 @@ class ModelRunner:
                 cu_q.append(cu_q[-1] + W)
                 cu_k.append(cu_k[-1] + old + W)
             dev = torch.device("cuda", self.rank)
-            block_tables = self.prepare_block_tables(seqs)
-            block_tables = block_tables.repeat_interleave(W, dim=0).contiguous()
             linear_slots = (None if self.cache is None
                             else self.cache.prepare_linear_slot_ids(seqs))
             hidden = self._spec_verify_forward(
                 seqs, W, input_ids, positions, slot_mapping, context_lens,
-                cu_q, cu_k, linear_slots, block_tables, dev)
+                cu_q, cu_k, linear_slots, None, dev)
             logits_all_fn = getattr(self.model, "compute_logits_all", None)
             target_logits = (logits_all_fn(hidden) if logits_all_fn is not None
                              else self.model.compute_logits(hidden))

@@ -182,3 +182,66 @@ def test_build_inputs_forwards_resize_limits_to_processor():
         "max_video_tokens": 980,
         "fps": 2.0,
     }
+
+
+def test_text_only_passthrough_skips_processor_roundtrip():
+    class PassthroughProcessor(FakeQwen4Processor):
+        text_only_passthrough = True
+
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def __call__(self, *args, **kwargs):
+            self.calls += 1
+            return super().__call__(*args, **kwargs)
+
+    class CountingTokenizer(FakeTokenizer):
+        def __init__(self):
+            self.tokenize_false_calls = 0
+            self.tokenize_true_calls = 0
+
+        def apply_chat_template(self, messages, tokenize=False,
+                                add_generation_prompt=True, **kwargs):
+            if tokenize:
+                self.tokenize_true_calls += 1
+            else:
+                self.tokenize_false_calls += 1
+            return super().apply_chat_template(
+                messages, tokenize=tokenize,
+                add_generation_prompt=add_generation_prompt, **kwargs)
+
+    processor = PassthroughProcessor()
+    tokenizer = CountingTokenizer()
+    messages = [{"role": "user", "content": "hello"}]
+    inputs = PromptInputs.build_inputs(
+        tokenizer, processor, messages, need_prompt=False)
+    assert processor.calls == 0
+    assert tokenizer.tokenize_true_calls == 1
+    assert tokenizer.tokenize_false_calls == 0
+    assert inputs.token_ids == [ord(c) for c in "hello"]
+    assert inputs.prompt == ""
+
+
+def test_need_prompt_false_skips_full_prompt_decode():
+    class Tokenizer(FakeTokenizer):
+        def __init__(self):
+            self.tokenize_false_calls = 0
+            self.tokenize_true_calls = 0
+
+        def apply_chat_template(self, messages, tokenize=False,
+                                add_generation_prompt=True, **kwargs):
+            if tokenize:
+                self.tokenize_true_calls += 1
+            else:
+                self.tokenize_false_calls += 1
+            return super().apply_chat_template(
+                messages, tokenize=tokenize,
+                add_generation_prompt=add_generation_prompt, **kwargs)
+
+    tokenizer = Tokenizer()
+    inputs = PromptInputs.build_inputs(
+        tokenizer, None, [{"role": "user", "content": "hi"}], need_prompt=False)
+    assert inputs.token_ids == [ord(c) for c in "hi"]
+    assert tokenizer.tokenize_true_calls == 1
+    assert tokenizer.tokenize_false_calls == 0

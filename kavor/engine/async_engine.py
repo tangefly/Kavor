@@ -71,6 +71,38 @@ class AsyncEngine:
     def is_alive(self) -> bool:
         return not self._shutdown and self._exc is None and self.thread.is_alive()
 
+    def metrics(self) -> dict:
+        """Lightweight scheduler/queue snapshot for /metrics."""
+        engine = self.engine
+        scheduler = getattr(engine, "scheduler", None)
+        waiting = running = active = spec_disabled = 0
+        free_blocks = None
+        if scheduler is not None:
+            try:
+                waiting = len(scheduler.waiting)
+                running = len(scheduler.running)
+                active_seqs = list(scheduler.running) + list(scheduler.waiting)
+                active = len(active_seqs)
+                spec_disabled = sum(
+                    1 for seq in active_seqs if seq.spec_disabled)
+                block_manager = getattr(scheduler, "block_manager", None)
+                if block_manager is not None:
+                    free_blocks = len(block_manager.free_block_ids)
+            except Exception:
+                pass
+        return {
+            "model": self.model_name,
+            "engine_alive": self.is_alive(),
+            "waiting": waiting,
+            "running": running,
+            "active": active,
+            "spec_disabled": spec_disabled,
+            "tracked_requests": len(self.tracker),
+            "max_num_seqs": getattr(
+                getattr(engine, "config", None), "max_num_seqs", None),
+            "kv_free_blocks": free_blocks,
+        }
+
     def exit(self):
         if self._exiting:
             return
@@ -97,11 +129,22 @@ class AsyncEngine:
             q.put_nowait(None)
 
     def _push(self, aio_queue: asyncio.Queue, item):
+        self._push_many([(aio_queue, item)])
+
+    def _push_many(self, deliveries):
+        """Deliver a batch of queue items with one event-loop wakeup."""
+        if not deliveries:
+            return
         loop = self.loop
         if loop is None or loop.is_closed():
             return
+
+        def deliver():
+            for aio_queue, item in deliveries:
+                aio_queue.put_nowait(item)
+
         try:
-            loop.call_soon_threadsafe(aio_queue.put_nowait, item)
+            loop.call_soon_threadsafe(deliver)
         except RuntimeError:
             pass
     
@@ -123,8 +166,10 @@ class AsyncEngine:
 
                 outputs = step()
 
-                self._dispatch_running()
-                self._dispatch_finished(outputs)
+                deliveries = []
+                self._dispatch_running(deliveries)
+                self._dispatch_finished(outputs, deliveries)
+                self._push_many(deliveries)
         except BaseException as e:
             self._exc = e
             self._traceback = traceback.format_exc()
@@ -154,7 +199,12 @@ class AsyncEngine:
             )
             self._cursors[seq_id] = 0
 
-    def _dispatch_running(self):
+    def _dispatch_running(self, deliveries=None):
+        if deliveries is None:
+            deliveries = []
+            self._dispatch_running(deliveries)
+            self._push_many(deliveries)
+            return
         for seq in self.engine.scheduler.running:
             seen = self._cursors.get(seq.seq_id, 0)
             num_new = seq.num_completion_tokens - seen
@@ -164,9 +214,15 @@ class AsyncEngine:
             self._cursors[seq.seq_id] = seen + num_new
             state = self.tracker.get(seq.seq_id)
             if state is not None:
-                self._push(state.queue, ("delta", new))
+                deliveries.append((state.queue, ("delta", new)))
 
-    def _dispatch_finished(self, outputs: list[tuple[int, list[int], int | None]]):
+    def _dispatch_finished(self, outputs: list[tuple[int, list[int], int | None]],
+                           deliveries=None):
+        if deliveries is None:
+            deliveries = []
+            self._dispatch_finished(outputs, deliveries)
+            self._push_many(deliveries)
+            return
         for seq_id, token_ids, cached_tokens in outputs:
             state = self.tracker.pop(seq_id, None)
             seen = self._cursors.pop(seq_id, 0)
@@ -174,23 +230,26 @@ class AsyncEngine:
                 continue
             new = token_ids[seen:]
             if new:
-                self._push(state.queue, ("delta", new))
+                deliveries.append((state.queue, ("delta", new)))
             if cached_tokens is not None:
                 # prefix cache 命中的 prompt token 数,供 API 层填
                 # usage.prompt_tokens_details;未开缓存时引擎报 None,不推送
-                self._push(state.queue, ("stats", {"cached_tokens": cached_tokens}))
+                deliveries.append(
+                    (state.queue, ("stats", {"cached_tokens": cached_tokens})))
             reason = "length" if len(token_ids) >= state.max_tokens else "stop"
-            self._push(state.queue, ("finish", reason))
-            self._push(state.queue, None)
+            deliveries.append((state.queue, ("finish", reason)))
+            deliveries.append((state.queue, None))
 
     def _fail_all_requests(self):
         message = None
         if self._exc is not None:
             message = f"{type(self._exc).__name__}: {self._exc}"
+        deliveries = []
         for state in self.tracker.values():
             if message is not None:
-                self._push(state.queue, ("error", message))
-            self._push(state.queue, ("finish", "abort"))
-            self._push(state.queue, None)
+                deliveries.append((state.queue, ("error", message)))
+            deliveries.append((state.queue, ("finish", "abort")))
+            deliveries.append((state.queue, None))
+        self._push_many(deliveries)
         self.tracker.clear()
         self._cursors.clear()

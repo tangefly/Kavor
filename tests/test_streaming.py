@@ -418,3 +418,57 @@ def test_generate_stream_skips_special_tokens():
     texts = [json.loads(chunk[len("data: "):]).get("text")
              for chunk in asyncio.run(collect())[:-2]]
     assert "".join(text for text in texts if text) == "ab"
+
+
+class SpecialTokenTokenizer:
+    """Like Tekken: many special tokens, including structural markers."""
+
+    def __init__(self, markers):
+        self.special_tokens_map = {}
+        self.all_special_tokens = list(markers) + [
+            f"[SPECIAL_{i}]" for i in range(1000 - len(markers))]
+        self.added_tokens_decoder = {}
+
+
+@pytest.mark.parametrize("text", [
+    "[THINK]想[/THINK]前文[TOOL_CALLS]read[ARGS]{\"path\": \"/a\"}后文[SPECIAL_7]",
+    "a[THINK]b[THINK]c[/THINK]d[SPECIAL_2]e",
+    "<think>想</think>正文<tool_call>{\"name\": \"x\", \"arguments\": {}}</tool_call>[SPECIAL_9]",
+    "a</think>b<tool_call>bad</tool_call>c[SPECIAL_3]d",
+])
+@pytest.mark.parametrize("parser_cls, marks", [
+    (NemoChonkParser, ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]")),
+    (Qwen3Paser, ("<think>", "</think>", "<tool_call>", "</tool_call>")),
+])
+@pytest.mark.parametrize("chunk_sizes", [(1,), (3, 7, 2)])
+def test_stream_parse_with_special_tokens_matches_non_stream(
+        text, parser_cls, marks, chunk_sizes):
+    parser = parser_cls(SpecialTokenTokenizer(marks))
+    expected = parser.parse(text)
+    actual = stream_parse(text, chunk_sizes, parser=parser)
+    assert actual.reasoning == expected.reasoning
+    assert actual.content == expected.content
+    assert [(c.function.name, c.function.arguments)
+            for c in actual.tool_calls or []] == \
+           [(c.function.name, c.function.arguments)
+            for c in expected.tool_calls or []]
+
+
+@pytest.mark.parametrize("parser_cls", [NemoChonkParser, Qwen3Paser])
+def test_incremental_feed_does_not_reparse_full_text(parser_cls, monkeypatch):
+    parser = parser_cls()
+    calls = []
+    orig_parse = parser.parse
+
+    def tracked_parse(*args, **kwargs):
+        calls.append(1)
+        return orig_parse(*args, **kwargs)
+
+    monkeypatch.setattr(parser, "parse", tracked_parse)
+    incremental = IncrementalParser(parser)
+    text = "hi <think>ok</think> done"
+    for ch in text:
+        incremental.feed(ch)
+    assert calls == []
+    incremental.finish()
+    assert len(calls) == 1

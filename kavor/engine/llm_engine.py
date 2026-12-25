@@ -181,11 +181,14 @@ class LLMEngine:
     def step(self):
         scheduled_seqs, is_prefill = self.scheduler.schedule()
         kv_ops = self.scheduler.take_kv_offload_ops()
+        forward_start = perf_counter()
         token_ids = self.model_runner.call(
             "run", scheduled_seqs, is_prefill, kv_ops)
+        forward_time = perf_counter() - forward_start
         self.scheduler.commit_kv_offload_ops()
         if is_prefill:
             for seq in scheduled_seqs:
+                seq.stats.prefill_time += forward_time
                 # 无 KV cache 模式下每步都是 prefill,首 token 时间只记第一次
                 if (seq.stats.first_token_time is None
                         or not self.config.disable_kv_cache):
@@ -274,6 +277,8 @@ class LLMEngine:
         forward_time = perf_counter() - forward
         if is_prefill:
             for seq in scheduled_seqs:
+                seq.stats.prefill_time += forward_time
+            for seq in scheduled_seqs:
                 if (seq.stats.first_token_time is None
                         or not self.config.disable_kv_cache):
                     seq.stats.first_token_time = perf_counter()
@@ -348,7 +353,7 @@ class LLMEngine:
         if decode_tokens > 0 and decode_time > 0:
             parts.append(f"TPOT: {1000.0 * decode_time / decode_tokens:.1f}ms")
         if first is not None and stats.prefill_start_time is not None:
-            prefill = first - stats.prefill_start_time
+            prefill = stats.prefill_time or (first - stats.prefill_start_time)
             if prefill > 0:
                 computed = prompt - (prefix_hit or 0)
                 parts.append(f"prefill throughput: {computed / prefill:.0f} tok/s")

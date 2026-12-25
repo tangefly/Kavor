@@ -228,19 +228,66 @@ class PromptInputs:
         messages: list[dict],
         max_pixels: int | None = None,
         processor_kwargs: dict | None = None,
+        need_prompt: bool = True,
         **template_kwargs,
     ) -> "PromptInputs":
         messages, images, videos = normalize_messages(messages)
-        if (images or videos) and processor is None:
+        has_media = bool(images or videos)
+        if has_media and processor is None:
             raise ValueError(
                 "多模态输入已禁用(模型以 --language-model-only 运行,或该模型没有多模态 processor)")
-        prompt = tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True, **template_kwargs)
+
+        # Text-only fast paths avoid the tokenize + decode + re-tokenize round
+        # trip (and, for models with a processor, the input_ids -> tensor ->
+        # list round trip) on every request.
+        if processor is None:
+            if not need_prompt:
+                prompt_ids = tokenizer.apply_chat_template(
+                    messages, tokenize=True, add_generation_prompt=True,
+                    **template_kwargs)
+                if hasattr(prompt_ids, "tolist"):
+                    prompt_ids = prompt_ids.tolist()
+                if (isinstance(prompt_ids, (list, tuple))
+                        and (not prompt_ids or isinstance(prompt_ids[0], int))):
+                    return cls(token_ids=list(prompt_ids),
+                               prompt="", mm_inputs=None)
+            prompt = tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True,
+                **template_kwargs)
+            inputs = tokenizer(prompt, return_tensors="pt")
+            token_ids = inputs["input_ids"][0]
+            if hasattr(token_ids, "tolist"):
+                token_ids = token_ids.tolist()
+            return cls(token_ids=list(token_ids), prompt=prompt)
+
+        if (not has_media
+                and getattr(processor, "text_only_passthrough", False)):
+            prompt_ids = tokenizer.apply_chat_template(
+                messages, tokenize=True, add_generation_prompt=True,
+                **template_kwargs)
+            if hasattr(prompt_ids, "tolist"):
+                prompt_ids = prompt_ids.tolist()
+            if (isinstance(prompt_ids, (list, tuple))
+                    and (not prompt_ids or isinstance(prompt_ids[0], int))):
+                prompt = ""
+                if need_prompt:
+                    prompt = tokenizer.apply_chat_template(
+                        messages, tokenize=False, add_generation_prompt=True,
+                        **template_kwargs)
+                return cls(token_ids=list(prompt_ids),
+                           prompt=prompt, mm_inputs=None)
+
+        takes_ids = takes_pretokenized_ids(processor)
+        prompt = ""
+        if need_prompt or not takes_ids:
+            prompt = tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True,
+                **template_kwargs)
         if processor:
             mm_kwargs = {"return_tensors": "pt"}
             mm_kwargs.update(resize_kwargs_for_processor(processor, max_pixels))
             mm_kwargs = merge_processor_kwargs(mm_kwargs, processor_kwargs)
-            if takes_pretokenized_ids(processor):
+            if takes_ids:
                 # 走 ids 入口,而不是把渲染好的 prompt 整段重新分词:整段 text 分不出
                 # 模板脚手架和用户内容,content 里字面量形式的 <|video_pad|> /
                 # <|image_pad|>(比如把报错原文贴回来、或工具回显了处理器的源码)会被
@@ -262,6 +309,8 @@ class PromptInputs:
                     **mm_kwargs,
                 )
             token_ids = inputs["input_ids"][0]
+            if hasattr(token_ids, "tolist"):
+                token_ids = token_ids.tolist()
             mm_inputs = None
             if images or videos:
                 # build_media_items 拿的是未拆分的 video grid,拆帧发生在 MMInputs 里
@@ -292,9 +341,14 @@ class PromptInputs:
                     token_media_hashes=build_token_media_hashes(
                         len(token_ids), image_inputs, video_inputs),
                 )
-            return cls(token_ids=token_ids.tolist(), prompt=prompt, mm_inputs=mm_inputs)
+            return cls(token_ids=list(token_ids),
+                       prompt=prompt if need_prompt else "",
+                       mm_inputs=mm_inputs)
         inputs = tokenizer(prompt, return_tensors="pt")
-        return cls(token_ids=inputs["input_ids"][0].tolist(), prompt=prompt)
+        token_ids = inputs["input_ids"][0]
+        if hasattr(token_ids, "tolist"):
+            token_ids = token_ids.tolist()
+        return cls(token_ids=list(token_ids), prompt=prompt)
 
 
 def split_video_grid(video_grid_thw: torch.Tensor | None) -> torch.Tensor | None:

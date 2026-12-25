@@ -356,3 +356,45 @@ def test_vision_tower_matches_eager_reference():
             merged_parallel.float(), ref_out.float(), atol=2e-2, rtol=2e-2)
     finally:
         torch.set_default_dtype(prev_dtype)
+
+
+def test_text_only_build_inputs_bypasses_processor():
+    tokenizer = _fake_tekken_tokenizer()
+    processor = NemoChonkProcessor(tokenizer, _vision_config())
+
+    def fail_call(*args, **kwargs):
+        raise AssertionError("text-only fast path should not call processor")
+
+    processor.__call__ = fail_call  # type: ignore[method-assign]
+    inputs = PromptInputs.build_inputs(
+        tokenizer, processor, [{"role": "user", "content": "hello"}],
+        need_prompt=False)
+    assert inputs.mm_inputs is None
+    assert inputs.prompt == ""
+    expected = tokenizer.apply_chat_template(
+        [{"role": "user", "content": "hello"}],
+        tokenize=True, add_generation_prompt=True)
+    assert inputs.token_ids == expected
+
+
+def test_tekken_message_token_cache_consistency():
+    tokenizer = _fake_tekken_tokenizer()
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "long user message " * 50},
+    ]
+    first = tokenizer.apply_chat_template(
+        messages, tokenize=True, add_generation_prompt=True)
+    second = tokenizer.apply_chat_template(
+        messages, tokenize=True, add_generation_prompt=True)
+    assert first == second
+    changed = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "different message"},
+    ]
+    other = tokenizer.apply_chat_template(
+        changed, tokenize=True, add_generation_prompt=True)
+    assert other != first
+    expected = tokenizer.apply_chat_template(
+        changed, tokenize=True, add_generation_prompt=True)
+    assert other == expected

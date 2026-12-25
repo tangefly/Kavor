@@ -41,6 +41,8 @@ class CachePool:
         # after the attention pages in one offload payload unit.
         self._extra_block_views: list[tuple[torch.Tensor, int, int]] = []
         self._extra_views_complete = True
+        # Small GPU tensor cache for decode metadata (see prepare_linear_slot_ids).
+        self._linear_slot_cache: dict[tuple, torch.Tensor] = {}
 
     # plan and allocate
 
@@ -124,6 +126,7 @@ class CachePool:
     def unbind(self):
         self._extra_block_views = []
         self._extra_views_complete = True
+        self._linear_slot_cache.clear()
         if self.pools is None:
             return
         for module in self.model.modules():
@@ -292,7 +295,16 @@ class CachePool:
                 f"Duplicate state blocks in one sequence ({ids}): "
                 "block groups sharing a page would overwrite each other")
             rows.append(ids)
-        return torch.tensor(rows, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        key = tuple(tuple(row) for row in rows)
+        cached = self._linear_slot_cache.get(key)
+        if cached is not None:
+            return cached
+        tensor = torch.tensor(
+            rows, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        if len(self._linear_slot_cache) >= 16:
+            self._linear_slot_cache.clear()
+        self._linear_slot_cache[key] = tensor
+        return tensor
     
     def copy_linear_states(self, seqs: list[Sequence]):
         """Copy each sequence's pending linear state into its own mutable blocks;

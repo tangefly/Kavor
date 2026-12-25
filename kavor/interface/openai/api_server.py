@@ -300,6 +300,11 @@ def build_app(args: argparse.Namespace, engine: AsyncEngine) -> FastAPI:
             }],
         }
 
+    @app.get("/metrics")
+    async def metrics():
+        fn = getattr(app.state.engine, "metrics", None)
+        return fn() if fn is not None else {"model": app.state.engine.model_name}
+
     @app.post("/generate")
     async def generate(req: GenerateRequest):
         if req.model is not None:
@@ -340,12 +345,16 @@ def build_app(args: argparse.Namespace, engine: AsyncEngine) -> FastAPI:
         template_kwargs = build_template_kwargs(req, app.state.args)
 
         try:
-            inputs = PromptInputs.build_inputs(
+            # Huge chat histories can take seconds to render/tokenize; keep the
+            # event loop responsive for other SSE streams and health checks.
+            inputs = await asyncio.to_thread(
+                PromptInputs.build_inputs,
                 app.state.engine.tokenizer,
                 app.state.engine.processor,
                 messages,
                 max_pixels=getattr(app.state.args, "mm_max_pixels", None),
                 tools=req.tools,
+                need_prompt=getattr(app.state.paser, "needs_prompt", True),
                 **template_kwargs,
             )
         except ValueError as exc:

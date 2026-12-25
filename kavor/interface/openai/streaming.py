@@ -84,36 +84,43 @@ class IncrementalDecoder:
 
 
 class ChunkWriter:
-    """Serialize incremental content into ``chat.completion.chunk`` SSE lines."""
+    """Serialize incremental content into ``chat.completion.chunk`` SSE lines.
+
+    Builds the small JSON envelopes directly instead of constructing and
+    validating Pydantic models for every token delta.
+    """
 
     def __init__(self, request_id: str, model: str):
         self.request_id = request_id
         self.model = model
         self.created = int(time.time())
+        self._base = {
+            "id": request_id,
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": model,
+        }
 
     def delta(self, delta: DeltaMessage) -> str:
-        return self._dump([StreamChoice(index=0, delta=delta)])
+        return _json_sse({**self._base, "choices": [{
+            "index": 0, "delta": delta.model_dump(exclude_none=True)}]})
+
+    def delta_dict(self, delta: dict) -> str:
+        return _json_sse({**self._base, "choices": [
+            {"index": 0, "delta": delta}]})
 
     def finish(self, finish_reason: str) -> str:
-        return self._dump([
-            StreamChoice(index=0, delta=DeltaMessage(), finish_reason=finish_reason)
-        ])
+        return _json_sse({**self._base, "choices": [{
+            "index": 0, "delta": {}, "finish_reason": finish_reason}]})
 
     def usage(self, usage: Usage) -> str:
         # OpenAI convention: with include_usage, send one extra chunk with
         # empty choices before [DONE].
-        return self._dump([], usage=usage)
+        return _json_sse({**self._base, "choices": [],
+                          "usage": usage.model_dump(exclude_none=True)})
 
-    def _dump(self, choices: list[StreamChoice],
-              usage: Usage | None = None) -> str:
-        chunk = ChatCompletionChunk(
-            id=self.request_id,
-            created=self.created,
-            model=self.model,
-            choices=choices,
-            usage=usage,
-        )
-        return _json_sse(chunk.model_dump(exclude_none=True))
+    def usage_dict(self, usage: dict) -> str:
+        return _json_sse({**self._base, "choices": [], "usage": usage})
 
 
 def _render(writer: ChunkWriter, parsed: ParsedOutput | None,
@@ -124,19 +131,19 @@ def _render(writer: ChunkWriter, parsed: ParsedOutput | None,
 
     chunks = []
     if parsed.reasoning:
-        chunks.append(writer.delta(DeltaMessage(reasoning_content=parsed.reasoning)))
+        chunks.append(writer.delta_dict({"reasoning_content": parsed.reasoning}))
     if parsed.content:
-        chunks.append(writer.delta(DeltaMessage(content=parsed.content)))
+        chunks.append(writer.delta_dict({"content": parsed.content}))
     for call in parsed.tool_calls or []:
-        chunks.append(writer.delta(DeltaMessage(tool_calls=[DeltaToolCall(
-            index=tool_call_offset,
-            id=call.id,
-            type="function",
-            function=DeltaFunctionCall(
-                name=call.function.name,
-                arguments=call.function.arguments,
-            ),
-        )])))
+        chunks.append(writer.delta_dict({"tool_calls": [{
+            "index": tool_call_offset,
+            "id": call.id,
+            "type": "function",
+            "function": {
+                "name": call.function.name,
+                "arguments": call.function.arguments,
+            },
+        }]}))
         tool_call_offset += 1
     return chunks, tool_call_offset
 
@@ -171,28 +178,48 @@ async def stream_chat_completion(
 
     # Send the role first so the client can render an assistant placeholder
     # immediately.
-    yield writer.delta(DeltaMessage(role="assistant", content=""))
+    yield writer.delta_dict({"role": "assistant", "content": ""})
 
+    # Coalesce deltas that are already queued: if the engine outpaces
+    # parsing/network, one decode + parse pass covers several tokens instead
+    # of re-entering the event loop for every token. The first token is still
+    # yielded as soon as the queue is empty (no added latency).
+    max_batch_tokens = 64
     while True:
         item = await queue.get()
         if item is None:
             break
-        kind, payload = item
-        if kind == "delta":
-            completion_tokens += len(payload)
-            text = decoder.decode(payload)
-            if not text:
-                continue
-            chunks, tool_call_offset = _render(
-                writer, incremental.feed(text), tool_call_offset)
-            for chunk in chunks:
-                yield chunk
-        elif kind == "stats":
-            cached_tokens = payload.get("cached_tokens")
-        elif kind == "finish":
-            finish_reason = payload
-        elif kind == "error":
-            error_message = payload
+        pending_tokens: list[int] = []
+        end_of_stream = False
+        while True:
+            if item is None:
+                end_of_stream = True
+                break
+            kind, payload = item
+            if kind == "delta":
+                pending_tokens.extend(payload)
+                if len(pending_tokens) >= max_batch_tokens:
+                    break
+            elif kind == "stats":
+                cached_tokens = payload.get("cached_tokens")
+            elif kind == "finish":
+                finish_reason = payload
+            elif kind == "error":
+                error_message = payload
+            try:
+                item = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        if pending_tokens:
+            completion_tokens += len(pending_tokens)
+            text = decoder.decode(pending_tokens)
+            if text:
+                chunks, tool_call_offset = _render(
+                    writer, incremental.feed(text), tool_call_offset)
+                for chunk in chunks:
+                    yield chunk
+        if end_of_stream:
+            break
 
     # Drain the tail: the decoder and the parser may still hold the last bytes
     # or markers.
@@ -224,13 +251,16 @@ async def stream_chat_completion(
 
     yield writer.finish(finish_reason)
     if include_usage:
-        yield writer.usage(Usage(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=prompt_tokens + completion_tokens,
-            prompt_tokens_details=make_prompt_tokens_details(
-                enable_prompt_tokens_details, cached_tokens),
-        ))
+        usage = {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        }
+        details = make_prompt_tokens_details(
+            enable_prompt_tokens_details, cached_tokens)
+        if details is not None:
+            usage["prompt_tokens_details"] = details.model_dump(exclude_none=True)
+        yield writer.usage_dict(usage)
     yield _sse("[DONE]")
 
 

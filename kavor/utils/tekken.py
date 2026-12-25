@@ -12,10 +12,13 @@ This module has no dependency on the ``mistral_common`` package (only
 """
 
 import base64
+import hashlib
 import json
 import random
 import re
 import string
+import threading
+from collections import OrderedDict
 from types import SimpleNamespace
 
 import torch
@@ -117,6 +120,12 @@ class TekkenTokenizer:
             for i, s in enumerate(self._special) if s is not None
         }
         self.all_special_ids = list(range(self.num_special_tokens))
+        # Per-message token cache: long conversations resend the full history
+        # every turn, and most messages are unchanged.  Bounded by entry count
+        # and total cached tokens.
+        self._msg_cache = OrderedDict()
+        self._msg_cache_tokens = 0
+        self._msg_cache_lock = threading.Lock()
 
     @classmethod
     def from_pretrained(cls, model_dir: str) -> "TekkenTokenizer":
@@ -252,7 +261,34 @@ class TekkenTokenizer:
             chunks.insert(0, ("think", str(reasoning), True))
         return chunks
 
+    _MSG_CACHE_MAX_ENTRIES = 256
+    _MSG_CACHE_MAX_TOKENS = 2_000_000
+
+    def _message_cache_key(self, chunks, role: str) -> bytes:
+        h = hashlib.blake2b(digest_size=16)
+        h.update(role.encode("utf-8"))
+        h.update(str(getattr(self, "image_token_id", None)).encode("utf-8"))
+        for kind, text, closed in chunks:
+            h.update(kind.encode("utf-8"))
+            h.update(b"\x01" if closed else b"\x00")
+            h.update(str(len(text)).encode("ascii"))
+            h.update(text.encode("utf-8", "surrogatepass"))
+        return h.digest()
+
     def _chunks_tokens(self, chunks, role: str) -> list[int]:
+        cache = getattr(self, "_msg_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._msg_cache = cache
+            self._msg_cache_tokens = 0
+            self._msg_cache_lock = threading.Lock()
+        key = self._message_cache_key(chunks, role)
+        with self._msg_cache_lock:
+            cached = cache.get(key)
+            if cached is not None:
+                cache.move_to_end(key)
+                return cached
+
         out: list[int] = []
         text_acc: list[str] = []
 
@@ -277,6 +313,16 @@ class TekkenTokenizer:
                 if closed:
                     out.append(self.get_special_token("[/THINK]"))
         flush_text()
+        if len(out) <= self._MSG_CACHE_MAX_TOKENS:
+            with self._msg_cache_lock:
+                old = cache.get(key)
+                if old is None:
+                    cache[key] = list(out)
+                    self._msg_cache_tokens += len(out)
+                    while (len(cache) > self._MSG_CACHE_MAX_ENTRIES
+                           or self._msg_cache_tokens > self._MSG_CACHE_MAX_TOKENS):
+                        _, evicted = cache.popitem(last=False)
+                        self._msg_cache_tokens -= len(evicted)
         return out
 
     def _image_placeholder_id(self) -> int:

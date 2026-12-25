@@ -61,6 +61,10 @@ def _convert_to_rgb(image: Image.Image) -> Image.Image:
 
 class NemoChonkProcessor:
 
+    # Text-only requests do not need placeholder expansion; PromptInputs can
+    # return the tokenizer ids directly without the tensor round trip.
+    text_only_passthrough = True
+
     def __init__(self, tokenizer, vision_config):
         self.tokenizer = tokenizer
         self.vision_config = vision_config
