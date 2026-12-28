@@ -19,7 +19,7 @@ Homepage="https://github.com/tangefly/Kavor"
 [project.optional-dependencies]
 serve = ["fastapi>=0.115", "uvicorn>=0.30", "pydantic>=2.6"]
 test = ["pytest"]
-bench = ["matplotlib"]
+bench = ["matplotlib", "PyYAML>=6"]
 
 [project.scripts]
 kavor = "kavor.interface.cli:main"

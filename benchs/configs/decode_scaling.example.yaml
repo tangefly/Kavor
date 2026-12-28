@@ -1,0 +1,51 @@
+# benchs/decode_scaling.py 配置示例
+#
+# 键名与命令行长选项一致(下划线/连字符都可以),命令行参数会覆盖这里的值:
+#   python benchs/decode_scaling.py --config benchs/configs/decode_scaling.example.yaml
+#   python benchs/decode_scaling.py -c benchs/configs/decode_scaling.example.yaml \
+#       --label mtp2 --speculative-config '{"method":"mtp","num_speculative_tokens":2}'
+#
+# 只跑 sweep 时 model 必填;所有未写的项使用脚本默认值。
+
+model: /path/to/model
+label: kavor
+tp: 2
+
+# 工作负载
+concurrency: [1, 2, 4, 8]        # 也可写成 "1,2,4,8"
+input_len: 1024
+output_len: 128
+repeats: 3
+temperature: 0.6
+seed: 0
+# max_model_len: 省略时自动等于 input_len + output_len
+
+# 引擎参数
+gpu_memory_utilization: 0.9
+max_num_seqs: 512
+enforce_eager: false
+language_model_only: false
+# max_num_batched_tokens: 16384
+# decode_steps_per_prefill: 8
+
+# 推测解码:YAML mapping 会自动转成 --speculative-config 需要的 JSON
+# speculative_config:
+#   method: mtp
+#   num_speculative_tokens: 2
+
+# 专家 offload
+# expert_offload: true
+# cpu_offload_gb: 12
+# expert_cache_gb: 8
+# max_gpu_experts: 256
+# expert_cache_policy: auto      # auto / lru / adaptive / static
+# expert_offload_mode: swap      # swap / cpu / hybrid / direct
+# expert_profile: ""             # 空串表示 true(读默认位置),也可写路径
+# cpu_moe_threads: 8
+
+# 结果与作图
+# out_dir: benchs/results
+# no_plot: false
+# annotate: true
+# x_stat: median                 # median / mean
+# output: benchs/results/plot

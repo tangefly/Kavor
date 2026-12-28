@@ -13,6 +13,8 @@ request/step 级数据,可事后派生 goodput 等指标),并自动画 PNG 图�
 
 用法:
   python benchs/decode_scaling.py --model /path/to/model --tp 2
+  python benchs/decode_scaling.py --config benchs/configs/decode_scaling.example.yaml
+  python benchs/decode_scaling.py -c base.yaml --label mtp1 --repeats 1  # CLI 覆盖配置
   python benchs/decode_scaling.py --plot-only results/a.json results/b.json  # 重画/叠加
 
 产物按 run 归档:benchs/results/decode_scaling_{时间戳}_{label}_{模型}/ 下放
@@ -29,15 +31,17 @@ from pathlib import Path
 from kavor import LLM, SamplingParams
 
 try:
+    from config_utils import add_config_argument, parse_args_with_config
     from plot_utils import plot_scaling
 except ImportError:  # imported as part of the benchs namespace package
+    from benchs.config_utils import add_config_argument, parse_args_with_config
     from benchs.plot_utils import plot_scaling
 
 DEFAULT_CONCURRENCY = "1,2,4,8,16,32,64,128,256"
 DEFAULT_INPUT_LEN = 128 * 1024
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", help="模型路径(跑 sweep 时必填)")
@@ -84,7 +88,8 @@ def parse_args():
                         help="不跑 bench,从已有结果 JSON 重画/叠加")
     parser.add_argument("--output",
                         help="图表输出目录(默认:run 目录 / 单 JSON 同目录 / 多文件 merged 目录)")
-    args = parser.parse_args()
+    add_config_argument(parser)
+    args = parse_args_with_config(parser, argv)
     if args.max_model_len is None:
         args.max_model_len = args.input_len + args.output_len
     return args
@@ -256,6 +261,7 @@ def run_sweep(args) -> Path:
         "benchmark": "decode_scaling",
         "label": args.label,
         "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "config_file": args.config,
         "model": args.model,
         "model_name": Path(args.model).name,
         "tensor_parallel_size": args.tp,

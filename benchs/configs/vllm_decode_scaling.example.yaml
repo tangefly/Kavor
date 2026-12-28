@@ -1,0 +1,31 @@
+# benchs/vllm_decode_scaling.py 配置示例
+#
+# 键名与命令行长选项一致(下划线/连字符都可以),命令行参数会覆盖这里的值:
+#   python benchs/vllm_decode_scaling.py --config benchs/configs/vllm_decode_scaling.example.yaml
+#   python benchs/vllm_decode_scaling.py -c benchs/configs/vllm_decode_scaling.example.yaml --repeats 1
+
+model: /path/to/model
+label: vllm
+tp: 2
+
+# 工作负载
+concurrency: [1, 2, 4, 8]        # 也可写成 "1,2,4,8"
+input_len: 1024
+output_len: 128
+repeats: 3
+temperature: 0.6
+seed: 0
+# max_model_len: 省略时自动等于 input_len + output_len
+
+# 引擎参数
+gpu_memory_utilization: 0.9
+max_num_seqs: 256
+enforce_eager: false
+disable_chunked_prefill: false
+
+# 结果与作图
+# out_dir: benchs/results
+# no_plot: false
+# annotate: true
+# x_stat: median                 # median / mean
+# output: benchs/results/plot

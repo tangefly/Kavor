@@ -1,0 +1,30 @@
+model: /home/tanger/workspace/models/NemoChonk-Nano-95B-A7B-Preview
+# label: nemochonk_4080s_tp2_mtp2_64k
+label: nemochonk_4080s_tp2_mtp2_64k_moe_offload
+tp: 2
+
+concurrency: [1, 2, 4, 8]
+input_len: 65536
+output_len: 64
+max_model_len: 65600
+max_num_batched_tokens: 2048
+repeats: 1
+temperature: 1
+seed: 0
+
+gpu_memory_utilization: 0.94
+max_num_seqs: 8
+language_model_only: true
+decode_steps_per_prefill: 8
+
+# speculative_config:
+#   method: mtp
+#   num_speculative_tokens: 2
+
+# MoE expert offload
+
+expert_offload: true
+cpu_offload_gb: 12
+expert_offload_mode: direct
+expert_cache_policy: auto
+expert_profile: ""

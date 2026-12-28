@@ -2,6 +2,8 @@
 
 用法(conda vllm 环境):
   python benchs/vllm_decode_scaling.py --model /path/to/model --tp 2 --label vllm
+  python benchs/vllm_decode_scaling.py --config benchs/configs/vllm_decode_scaling.example.yaml
+  python benchs/vllm_decode_scaling.py -c base.yaml --label vllm_fast --repeats 1
   # 跑完后用 Kavor 脚本把两条曲线叠加画图:
   python benchs/decode_scaling.py --plot-only <kavor/result.json> <vllm/result.json>
 
@@ -44,15 +46,17 @@ from vllm import LLM, SamplingParams
 from vllm.version import __version__ as VLLM_VERSION
 
 try:
+    from config_utils import add_config_argument, parse_args_with_config
     from plot_utils import plot_scaling
 except ImportError:  # imported as part of the benchs namespace package
+    from benchs.config_utils import add_config_argument, parse_args_with_config
     from benchs.plot_utils import plot_scaling
 
 DEFAULT_CONCURRENCY = "1,2,4,8,16,32,64,128,256"
 DEFAULT_INPUT_LEN = 128 * 1024
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", help="模型路径(跑 sweep 时必填)")
@@ -84,7 +88,8 @@ def parse_args():
                         help="不跑 bench,从已有结果 JSON 重画/叠加")
     parser.add_argument("--output",
                         help="图表输出目录(默认:run 目录 / 单 JSON 同目录 / 多文件 merged 目录)")
-    args = parser.parse_args()
+    add_config_argument(parser)
+    args = parse_args_with_config(parser, argv)
     if args.max_model_len is None:
         args.max_model_len = args.input_len + args.output_len
     return args
@@ -328,6 +333,7 @@ def run_sweep(args) -> Path:
         "benchmark": "decode_scaling",
         "label": args.label,
         "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "config_file": args.config,
         "model": args.model,
         "model_name": Path(args.model).name,
         "tensor_parallel_size": args.tp,
