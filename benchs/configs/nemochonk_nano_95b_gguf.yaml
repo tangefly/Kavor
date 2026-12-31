@@ -1,0 +1,26 @@
+# GGUF 版 NemoChonk Nano 95B decode-scaling 配置
+# 运行：python benchs/decode_scaling.py -c benchs/configs/nemochonk_nano_95b_gguf.yaml
+model: /home/tanger/workspace/models/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf
+label: nemochonk_4080s_tp2_64k_gguf
+tp: 2
+
+concurrency: [1, 2, 4, 8]
+input_len: 65536
+output_len: 64
+max_model_len: 65600
+max_num_batched_tokens: 2048
+repeats: 1
+temperature: 1
+seed: 0
+
+gpu_memory_utilization: 0.94
+max_num_seqs: 8
+# 文本 decode benchmark：跳过 mmproj 视觉塔，和原版配置保持同口径
+language_model_only: true
+decode_steps_per_prefill: 8
+
+# gguf 同目录的 mtp-*.gguf 会自动加载；需要测 MTP 时取消下面注释，
+# 或命令行覆盖 --speculative-config '{"method":"mtp","num_speculative_tokens":2}'
+# speculative_config:
+#   method: mtp
+#   num_speculative_tokens: 2

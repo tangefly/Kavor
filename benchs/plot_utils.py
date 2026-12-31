@@ -41,24 +41,6 @@ def _fmt(v: float) -> str:
     return f"{v:.1f}"
 
 
-def _short_series_labels(series: list[dict]) -> list[str]:
-    """用 label 的公共前缀之外的部分作图例名，如 baseline / moe_offload。"""
-    raw = [str(s["data"].get("label") or "run") for s in series]
-    if len(raw) <= 1:
-        return raw
-    tokens = [label.split("_") for label in raw]
-    common = 0
-    while (all(len(t) > common for t in tokens)
-           and len({t[common] for t in tokens}) == 1):
-        common += 1
-    if common == 0:
-        return raw
-    shortened = ["_".join(t[common:]) or "baseline" for t in tokens]
-    if len(set(shortened)) != len(shortened):
-        return raw
-    return shortened
-
-
 def _load_series(json_paths: list[str], x_stat: str) -> list[dict]:
     grouped: dict[tuple, dict] = {}
     for path in json_paths:
@@ -111,25 +93,7 @@ def _load_series(json_paths: list[str], x_stat: str) -> list[dict]:
         per_n("ttft", lambda s: s.get("ttft_s_median"))
         per_n("prefill", lambda s: s.get("prefill_throughput"))
         series.append(item)
-    labels = _short_series_labels(series)
-    # 模型或 TP 不同时，图例补一个简短消歧后缀；相同时由总标题统一标注。
-    models = {
-        s["data"].get("model_name")
-        or Path(str(s["data"].get("model", ""))).name
-        for s in series
-    }
-    tps = {int(s["data"].get("tensor_parallel_size", 1)) for s in series}
-    if len(series) > 1 and (len(models) > 1 or len(tps) > 1):
-        for item, label in zip(series, labels):
-            model = (
-                item["data"].get("model_name")
-                or Path(str(item["data"].get("model", ""))).name
-            )
-            tp = int(item["data"].get("tensor_parallel_size", 1))
-            item["label"] = f"{label} · {model} TP{tp}"
-    else:
-        for item, label in zip(series, labels):
-            item["label"] = label
+    # 图例只使用 result.json 里的 label，不再做前缀裁剪或模型/TP 拼接。
     return series
 
 
