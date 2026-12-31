@@ -20,6 +20,7 @@ Homepage="https://github.com/tangefly/Kavor"
 serve = ["fastapi>=0.115", "uvicorn>=0.30", "pydantic>=2.6"]
 test = ["pytest"]
 bench = ["matplotlib", "PyYAML>=6"]
+gguf = ["gguf>=0.19.0", "tiktoken"]
 
 [project.scripts]
 kavor = "kavor.interface.cli:main"

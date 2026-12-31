@@ -429,11 +429,12 @@ def _decode_fp8_scope() -> tuple[str, str]:
     return only, skip
 
 
-def enable_decode_fp8(model: nn.Module) -> None:
+def enable_decode_fp8(model: nn.Module, *, force: bool = False,
+                      min_n: int = 1024) -> None:
     """Attach decode-only INT8 copies to eligible dense linear layers + lm_head."""
     if not _decode_fp8_enabled() or not torch.cuda.is_available():
         return
-    if getattr(model, "disable_decode_fp8", False):
+    if getattr(model, "disable_decode_fp8", False) and not force:
         return
     from kavor.layers.quant.base import UnquantizedLinearMethod
 
@@ -453,7 +454,7 @@ def enable_decode_fp8(model: nn.Module) -> None:
             if not isinstance(weight, nn.Parameter) or weight.dim() != 2:
                 continue
             n, k = weight.shape
-            if (n % 128 or k % 128 or n < 1024
+            if (n % 128 or k % 128 or n < min_n
                     or weight.dtype != torch.bfloat16):
                 continue
             q, scale = quantize_weight_blocks_int8(weight)

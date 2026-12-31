@@ -62,7 +62,7 @@ pip install -e ".[test,bench]"
 
 ## 模型下载
 
-Kavor 只接受本地模型目录，权重需要先下载。以下两种方式任选其一。
+Kavor 接受本地模型目录，也可以直接加载下文的 NemoChonk GGUF 文件。以下两种下载方式任选其一。
 
 Hugging Face：
 
@@ -83,6 +83,24 @@ modelscope download --model Qwen/Qwen3-0.6B --local_dir ~/models/Qwen3-0.6B
 > ModelScope 上的仓库 ID 大多与 Hugging Face 一致（例如 `Qwen/Qwen3-0.6B`），少数第三方模型的组织名可能不同，以 ModelScope 站点的搜索结果为准。
 
 ## 启动方法
+
+### NemoChonk Nano 95B IQ3_S 单文件
+
+安装 Kavor 后，直接传入 `.gguf` **文件**（不是目录）。以下配置适用于两张 32 GiB 显卡：
+
+```bash
+pip install 'gguf>=0.19.0' tiktoken
+CUDA_VISIBLE_DEVICES=0,1 kavor serve ~/models/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
+  --served-model-name nemochonk --tp 2 --host 127.0.0.1 \
+  --max-model-len 4096 --max-num-batched-tokens 2048 --max-num-seqs 4
+```
+
+配置、Tekken 词表和默认采样参数直接从文件读取，无需原版模型目录。路由专家以 IQ2_XXS、IQ2_S、IQ3_XXS 或 IQ3_S 格式常驻 GPU，其余量化矩阵在加载时分块解量化为 BF16，并启用融合 INT8 GDP 投影与解码期 INT8 权重副本。GGUF 路径不支持专家卸载。调用下方接口时将 `model` 设为 `nemochonk`。
+
+同目录下的可选 sidecar 会自动发现（可用环境变量 `KAVOR_GGUF_MMPROJ` / `KAVOR_GGUF_MTP` 指定）：
+
+- `mmproj-*.gguf`：NemoChonk Pixtral 视觉塔、patch merger 和语言 adapter，加载后支持图片请求（OpenAI chat 接口可传 `image_url`）；加 `--language-model-only` 可跳过视觉塔以节省显存。
+- `mtp-*.gguf`：NemoChonk MTP 草稿块（Q8_0 线性层 + MXFP4 路由专家），配合 `--speculative-config '{"method":"mtp","num_speculative_tokens":2}'` 开启推测解码。
 
 ### 启动 OpenAI 兼容服务
 

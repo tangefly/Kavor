@@ -83,6 +83,9 @@ def register_config(model_type: str):
 
 
 def read_model_config(model_dir: str) -> dict:
+    if str(model_dir).lower().endswith(".gguf") and os.path.isfile(model_dir):
+        from kavor.models.nemochonk_gguf import read_gguf_config
+        return read_gguf_config(model_dir)
     path = os.path.join(model_dir, "config.json")
     if os.path.isfile(path):
         with open(path, "r", encoding="utf-8") as f:

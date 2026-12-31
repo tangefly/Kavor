@@ -82,12 +82,42 @@ class TekkenTokenizer:
             if item["rank"] != i:
                 raise ValueError(f"tekken vocab rank mismatch at {i}: {item['rank']}")
             ranks[base64.b64decode(item["token_bytes"])] = i
+        self._init_encoding(ranks, data.get("special_tokens") or [])
+
+    @classmethod
+    def from_gguf(cls, path: str) -> "TekkenTokenizer":
+        """Recover Tekken v15 byte ranks from the GGUF GPT-2 byte alphabet."""
+        if tiktoken is None:
+            raise ImportError("tiktoken is required for the Tekken tokenizer")
+        from gguf.vocab import bytes_to_unicode
+
+        from kavor.models.nemochonk_gguf import gguf_tokens
+
+        tokens = gguf_tokens(path)
+        self = cls.__new__(cls)
+        self.version = "v15"
+        self.vocab_size = len(tokens)
+        self.num_special_tokens = 1000
+        # tokenizer.ggml.pre = tekken-num3: split digits from the right.
+        self.pattern = (
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+            r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+            r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}"
+            r"| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+        byte_map = {ch: b for b, ch in bytes_to_unicode().items()}
+        ranks = {bytes(byte_map[ch] for ch in s): i
+                 for i, s in enumerate(tokens[self.num_special_tokens:])}
+        special = [{"rank": i, "token_str": s, "is_control": s not in ("[THINK]", "[/THINK]")}
+                   for i, s in enumerate(tokens[:self.num_special_tokens])]
+        self._init_encoding(ranks, special)
+        return self
+
+    def _init_encoding(self, ranks, special_tokens):
         self._ranks = ranks
         self._model = tiktoken.Encoding(
             name="tekken", pat_str=self.pattern, mergeable_ranks=ranks,
             special_tokens={})
 
-        special_tokens = data.get("special_tokens") or []
         if len(special_tokens) < self.num_special_tokens:
             for i in range(len(special_tokens), self.num_special_tokens):
                 special_tokens.append(

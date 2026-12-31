@@ -62,7 +62,7 @@ pip install -e ".[test,bench]"
 
 ## Model Download
 
-Kavor only accepts a local model directory, so download the weights first. Either of the following works.
+Kavor accepts a local model directory or the single-file NemoChonk GGUF described below. Download the weights first using either of the following methods.
 
 Hugging Face:
 
@@ -83,6 +83,24 @@ modelscope download --model Qwen/Qwen3-0.6B --local_dir ~/models/Qwen3-0.6B
 > Repository IDs on ModelScope mostly match Hugging Face (e.g. `Qwen/Qwen3-0.6B`), but a few third-party models use a different organization name — search on the ModelScope site if a download fails.
 
 ## Quick Start
+
+### Single-file NemoChonk Nano 95B IQ3_S
+
+After installing Kavor, pass the `.gguf` **file**, not its directory. Example for two 32 GiB GPUs:
+
+```bash
+pip install 'gguf>=0.19.0' tiktoken
+CUDA_VISIBLE_DEVICES=0,1 kavor serve ~/models/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
+  --served-model-name nemochonk --tp 2 --host 127.0.0.1 \
+  --max-model-len 4096 --max-num-batched-tokens 2048 --max-num-seqs 4
+```
+
+The GGUF supplies the config, Tekken vocabulary and sampling defaults. No original model directory is required. Routed experts stay packed on GPU (IQ2_XXS, IQ2_S, IQ3_XXS or IQ3_S); other quantized matrices are dequantized to BF16 in chunks at load time, with fused INT8 GDP projections and decode-only INT8 weight copies. GGUF expert offload is not supported. Use `nemochonk` as the request `model` in the API example below.
+
+Optional sidecars in the same directory are discovered automatically (override with `KAVOR_GGUF_MMPROJ` / `KAVOR_GGUF_MTP`):
+
+- `mmproj-*.gguf`: NemoChonk Pixtral vision tower + patch merger + adapter, enabling image requests (the OpenAI chat endpoint accepts `image_url`). Pass `--language-model-only` to skip loading it and save GPU memory.
+- `mtp-*.gguf`: NemoChonk MTP draft block (Q8_0 linears + MXFP4 routed experts), enabling speculative decoding: add `--speculative-config '{"method":"mtp","num_speculative_tokens":2}'`.
 
 ### Serve an OpenAI-compatible API
 

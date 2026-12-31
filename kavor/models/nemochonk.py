@@ -643,8 +643,13 @@ class NemoChonkGDPAttention(nn.Module):
             self.hidden_size, self.num_v_heads * n, bias=False, quant_config=None)
         self.w_decay = ColumnParallelLinear(
             self.hidden_size, self.num_v_heads, bias=False, quant_config=None)
-        self.o_proj = GDPOutputProjection(
-            self.output_dim_total, self.hidden_size)
+        if getattr(config, "gguf_tensors", None):
+            # Keep the dequantized BF16 projection for prefill; the GGUF loader
+            # attaches a decode-only INT8 copy after loading.
+            self.o_proj = RowParallelLinear(self.output_dim_total, self.hidden_size)
+        else:
+            self.o_proj = GDPOutputProjection(
+                self.output_dim_total, self.hidden_size)
 
         # depthwise causal conv filter stacked [q, k, v] for this rank's heads
         self.conv_weight = nn.Parameter(
@@ -1790,12 +1795,20 @@ class NemoChonkMoE(nn.Module):
         self.scoring_func = getattr(config, "scoring_func", "sigmoid")
 
         self.tp_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
-        # Latent projections use block-INT8 weights (decode bandwidth bound).
-        self.routed_expert_down_proj = Int8Linear(hidden, latent)
+        # Latent projections use block-INT8 weights on the safetensors path;
+        # the GGUF loader attaches decode-only INT8 copies instead.
+        linear = Int8Linear
+        if getattr(config, "gguf_tensors", None):
+            from kavor.models.nemochonk_gguf import GGUFExperts
+
+            linear = ReplicatedLinear
+            self.experts = GGUFExperts(config)
+        else:
+            self.experts = NemoChonkMxfp4Experts(
+                config, moe_layer_idx=moe_layer_idx)
+        self.routed_expert_down_proj = linear(hidden, latent)
         self.routed_expert_norm = RMSNorm(latent, eps=config.rms_norm_eps)
-        self.routed_expert_up_proj = Int8Linear(latent, hidden)
-        self.experts = NemoChonkMxfp4Experts(
-            config, moe_layer_idx=moe_layer_idx)
+        self.routed_expert_up_proj = linear(latent, hidden)
         # The shared expert runs on a side stream while routed experts execute
         # on the main stream. Its row-parallel all-reduce is deferred to the
         # main stream: issuing collectives from two CUDA streams on the same
@@ -2144,6 +2157,105 @@ class NemoChonkMTP(nn.Module):
         layer.self_attn.store_kv_only(layer.attention_norm(hidden_states))
 
 
+def _fuse_nemochonk_projections(model) -> None:
+    """Fuse GDP per-layer projections and DSA MXFP8 q/k/v projections.
+
+    Old parameters are freed right after copying. Shared by the safetensors
+    and GGUF loaders so both execute the same decode fast paths.
+    """
+    if not torch.cuda.is_available():
+        return
+    with torch.no_grad():
+        for layer in model.model.layers:
+            attn = layer.self_attn
+            if isinstance(attn, NemoChonkGDPAttention):
+                mods = [attn.wq, attn.wk, attn.wv, attn.w_gate]
+                if all(getattr(m, "weight", None) is not None
+                       and m.weight.dim() == 2
+                       and m.weight.dtype == torch.bfloat16
+                       and m.weight.numel() > 0 for m in mods):
+                    K = mods[0].weight.shape[1]
+                    if all(m.weight.shape[1] == K for m in mods):
+                        fw = torch.cat(
+                            [m.weight.data for m in mods], dim=0
+                        ).contiguous()
+                        dev = fw.device
+                        if fw.shape[0] % 128 == 0 and fw.shape[1] % 128 == 0:
+                            qi, si = quantize_weight_blocks_int8(fw)
+                            attn._fused_qkvg = (qi, si)
+                            del fw
+                        else:
+                            attn._fused_qkvg = fw
+                        for m in mods:
+                            m.weight = nn.Parameter(
+                                torch.empty(0, dtype=torch.bfloat16,
+                                            device=dev),
+                                requires_grad=False)
+                wb, wd = attn.w_beta.weight, attn.w_decay.weight
+                if (wb is not None and wd is not None
+                        and wb.dtype == torch.bfloat16 and wd.dtype == torch.bfloat16
+                        and wb.dim() == 2 and wd.dim() == 2
+                        and wb.shape[1] == wd.shape[1]):
+                    bdim = wb.shape[0]
+                    dev = wb.device
+                    bw = torch.empty((bdim + wd.shape[0], wb.shape[1]),
+                                     dtype=torch.bfloat16, device=dev)
+                    bw[:bdim].copy_(wb.data)
+                    bw[bdim:].copy_(wd.data)
+                    attn._fused_bd = (bw, bdim)
+                    attn.w_beta.weight = nn.Parameter(
+                        torch.empty(0, dtype=torch.bfloat16, device=dev),
+                        requires_grad=False)
+                    attn.w_decay.weight = nn.Parameter(
+                        torch.empty(0, dtype=torch.bfloat16, device=dev),
+                        requires_grad=False)
+            elif isinstance(attn, NemoChonkDSAAttention):
+                mods = [attn.wq, attn.wk, attn.wv]
+                if all(isinstance(getattr(m, "quant_method", None), Mxfp8LinearMethod)
+                       and getattr(m, "weight", None) is not None
+                       and m.weight.dtype == torch.float8_e4m3fn
+                       and m.weight.numel() > 0 for m in mods):
+                    Ns = [m.weight.shape[0] for m in mods]
+                    K = mods[0].weight.shape[1]
+                    if all(m.weight.shape[1] == K for m in mods):
+                        dev = mods[0].weight.device
+                        fw = torch.cat(
+                            [m.weight.data for m in mods], dim=0
+                        ).contiguous()
+                        fs = torch.cat(
+                            [m.weight_scale.data for m in mods], dim=0
+                        ).contiguous()
+                        attn._fused_qkv = (fw, fs, tuple(Ns))
+                        for m in mods:
+                            m.weight = nn.Parameter(
+                                torch.empty(0, dtype=torch.float8_e4m3fn,
+                                            device=dev),
+                                requires_grad=False)
+                            m.weight_scale = nn.Parameter(
+                                torch.empty(0, dtype=torch.uint8,
+                                            device=dev),
+                                requires_grad=False)
+                            m.quant_method = None
+        if model.mtp is not None:
+            for block in model.mtp.layers:
+                attn = block.self_attn
+                mods = [attn.wq, attn.wk, attn.wv]
+                if all(isinstance(getattr(m, "quant_method", None), Mxfp8LinearMethod)
+                       and getattr(m, "weight", None) is not None
+                       and m.weight.dtype == torch.float8_e4m3fn
+                       and m.weight.numel() > 0 for m in mods):
+                    Ns = [m.weight.shape[0] for m in mods]
+                    K = mods[0].weight.shape[1]
+                    if all(m.weight.shape[1] == K for m in mods):
+                        dev = mods[0].weight.device
+                        fw = torch.cat(
+                            [m.weight.data for m in mods], dim=0
+                        ).contiguous()
+                        fs = torch.cat(
+                            [m.weight_scale.data for m in mods], dim=0
+                        ).contiguous()
+
+
 class NemoChonkForCausalLM(nn.Module):
     """NemoChonk causal LM (text-only or text + image with a vision tower)."""
 
@@ -2483,6 +2595,10 @@ class NemoChonkForCausalLM(nn.Module):
     @classmethod
     def load_weight(cls, model: "NemoChonkForCausalLM", path: str,
                     use_tqdm: bool):
+        if getattr(model.text_config, "gguf_tensors", None):
+            from kavor.models.nemochonk_gguf import load_gguf_weights
+
+            return load_gguf_weights(model, path, use_tqdm)
         files = sorted(glob(os.path.join(path, "*.safetensors")))
         if not files:
             raise FileNotFoundError(
@@ -2888,99 +3004,7 @@ class NemoChonkForCausalLM(nn.Module):
             raise RuntimeError(
                 f"{len(qscales)} qscale_weight tensors were not consumed by an "
                 "MXFP8 layer: " + ", ".join(sorted(qscales)[:8]))
-        # Fuse the GDP per-layer projections (BF16, as in the reference) and
-        # the DSA MXFP8 q/k/v projections into single GEMMs. Old parameters are
-        # freed right after copying.
-        if torch.cuda.is_available():
-            with torch.no_grad():
-                for layer in model.model.layers:
-                    attn = layer.self_attn
-                    if isinstance(attn, NemoChonkGDPAttention):
-                        mods = [attn.wq, attn.wk, attn.wv, attn.w_gate]
-                        if all(getattr(m, "weight", None) is not None
-                               and m.weight.dim() == 2
-                               and m.weight.dtype == torch.bfloat16
-                               and m.weight.numel() > 0 for m in mods):
-                            K = mods[0].weight.shape[1]
-                            if all(m.weight.shape[1] == K for m in mods):
-                                fw = torch.cat(
-                                    [m.weight.data for m in mods], dim=0
-                                ).contiguous()
-                                dev = fw.device
-                                if fw.shape[0] % 128 == 0 and fw.shape[1] % 128 == 0:
-                                    qi, si = quantize_weight_blocks_int8(fw)
-                                    attn._fused_qkvg = (qi, si)
-                                    del fw
-                                else:
-                                    attn._fused_qkvg = fw
-                                for m in mods:
-                                    m.weight = nn.Parameter(
-                                        torch.empty(0, dtype=torch.bfloat16,
-                                                    device=dev),
-                                        requires_grad=False)
-                        wb, wd = attn.w_beta.weight, attn.w_decay.weight
-                        if (wb is not None and wd is not None
-                                and wb.dtype == torch.bfloat16 and wd.dtype == torch.bfloat16
-                                and wb.dim() == 2 and wd.dim() == 2
-                                and wb.shape[1] == wd.shape[1]):
-                            bdim = wb.shape[0]
-                            dev = wb.device
-                            bw = torch.empty((bdim + wd.shape[0], wb.shape[1]),
-                                             dtype=torch.bfloat16, device=dev)
-                            bw[:bdim].copy_(wb.data)
-                            bw[bdim:].copy_(wd.data)
-                            attn._fused_bd = (bw, bdim)
-                            attn.w_beta.weight = nn.Parameter(
-                                torch.empty(0, dtype=torch.bfloat16, device=dev),
-                                requires_grad=False)
-                            attn.w_decay.weight = nn.Parameter(
-                                torch.empty(0, dtype=torch.bfloat16, device=dev),
-                                requires_grad=False)
-                    elif isinstance(attn, NemoChonkDSAAttention):
-                        mods = [attn.wq, attn.wk, attn.wv]
-                        if all(isinstance(getattr(m, "quant_method", None), Mxfp8LinearMethod)
-                               and getattr(m, "weight", None) is not None
-                               and m.weight.dtype == torch.float8_e4m3fn
-                               and m.weight.numel() > 0 for m in mods):
-                            Ns = [m.weight.shape[0] for m in mods]
-                            K = mods[0].weight.shape[1]
-                            if all(m.weight.shape[1] == K for m in mods):
-                                dev = mods[0].weight.device
-                                fw = torch.cat(
-                                    [m.weight.data for m in mods], dim=0
-                                ).contiguous()
-                                fs = torch.cat(
-                                    [m.weight_scale.data for m in mods], dim=0
-                                ).contiguous()
-                                attn._fused_qkv = (fw, fs, tuple(Ns))
-                                for m in mods:
-                                    m.weight = nn.Parameter(
-                                        torch.empty(0, dtype=torch.float8_e4m3fn,
-                                                    device=dev),
-                                        requires_grad=False)
-                                    m.weight_scale = nn.Parameter(
-                                        torch.empty(0, dtype=torch.uint8,
-                                                    device=dev),
-                                        requires_grad=False)
-                                    m.quant_method = None
-                if model.mtp is not None:
-                    for block in model.mtp.layers:
-                        attn = block.self_attn
-                        mods = [attn.wq, attn.wk, attn.wv]
-                        if all(isinstance(getattr(m, "quant_method", None), Mxfp8LinearMethod)
-                               and getattr(m, "weight", None) is not None
-                               and m.weight.dtype == torch.float8_e4m3fn
-                               and m.weight.numel() > 0 for m in mods):
-                            Ns = [m.weight.shape[0] for m in mods]
-                            K = mods[0].weight.shape[1]
-                            if all(m.weight.shape[1] == K for m in mods):
-                                dev = mods[0].weight.device
-                                fw = torch.cat(
-                                    [m.weight.data for m in mods], dim=0
-                                ).contiguous()
-                                fs = torch.cat(
-                                    [m.weight_scale.data for m in mods], dim=0
-                                ).contiguous()
+        _fuse_nemochonk_projections(model)
         if use_tqdm or skipped_count:
             from kavor.utils.logger import logger
             logger.info(

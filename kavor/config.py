@@ -182,7 +182,8 @@ class Config:
     trust_remote_code: bool = True
 
     def __post_init__(self):
-        if not os.path.isdir(self.model):
+        if not os.path.isdir(self.model) and not (
+                os.path.isfile(self.model) and str(self.model).lower().endswith(".gguf")):
             raise RuntimeError(f"Model not found: {self.model}")
 
         assert self.kvcache_block_size % 256 == 0
@@ -264,9 +265,15 @@ class Config:
             # 全局关缓存:prefix cache 由 BlockManager 按此开关关闭,这里顺带
             # 关掉多模态 embedding 缓存,避免"关缓存"的语义只覆盖一半
             self.enable_mm_cache = False
-        self.generation_config = load_generation_config(self.model)
         self.hf_config = AutoConfig.from_pretrained(
             self.model, trust_remote_code=self.trust_remote_code)
+        if getattr(self.hf_config, "gguf_tensors", None):
+            self.generation_config = self.hf_config.gguf_sampling.copy()
+            if self.expert_offload:
+                raise ValueError(
+                    "NemoChonk GGUF requires GPU-resident experts; disable expert offload")
+        else:
+            self.generation_config = load_generation_config(self.model)
 
         if getattr(self.hf_config, "vision_config", None):
             self.text_config = self.hf_config.text_config
@@ -332,6 +339,11 @@ class Config:
         if self.speculative_method in ("", "none", "off", "disabled", False):
             self.speculative_method = "none"
             self.speculative_num_tokens = 0
+        elif (getattr(self.text_config, "gguf_tensors", None)
+              and not getattr(self.text_config, "gguf_mtp_path", None)):
+            raise ValueError(
+                "NemoChonk GGUF has no MTP weights sidecar (mtp-*.gguf); "
+                "disable speculative decoding")
         if self.speculative_num_tokens < 0:
             raise ValueError("num_speculative_tokens must be non-negative")
         if self.speculative_method != "none" and self.speculative_num_tokens == 0:

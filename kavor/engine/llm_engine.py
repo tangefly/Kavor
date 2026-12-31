@@ -71,7 +71,9 @@ class LLMEngine:
         try:
             self.model_runner = ModelRunner(self.config, 0, self.events)
             tekken_path = os.path.join(self.config.model, "tekken.json")
-            if os.path.isfile(tekken_path) and not os.path.isfile(
+            if getattr(self.config.hf_config, "gguf_tensors", None):
+                self.tokenizer = TekkenTokenizer.from_gguf(self.config.model)
+            elif os.path.isfile(tekken_path) and not os.path.isfile(
                     os.path.join(self.config.model, "tokenizer_config.json")):
                 self.tokenizer = TekkenTokenizer(tekken_path)
             else:
