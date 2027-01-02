@@ -139,6 +139,7 @@ class ModelRunner:
             self.spec_mtp_decode_graphs = None
             self.spec_repair_graphs = None
             self.spec_mtp_logits_graphs = None
+            self.spec_mtp_shortlist_graph = None
             self.spec_graph_pool = None
         spec_limit = int(
             getattr(config, "speculative_max_batch_size", 0) or 0)
@@ -238,6 +239,7 @@ class ModelRunner:
             self.spec_mtp_decode_graphs = None
             self.spec_repair_graphs = None
             self.spec_mtp_logits_graphs = None
+            self.spec_mtp_shortlist_graph = None
             self.spec_graph_pool = None
         if self.enable_log and getattr(self, "expert_offload", False):
             # Heat/host staging tensors were created inside inference_mode
@@ -1103,6 +1105,7 @@ class ModelRunner:
         self.spec_mtp_logits_graphs = {}
         self.spec_logits_hidden = None
         self.spec_logits_out = None
+        self.spec_mtp_shortlist_graph = None
         logits_fn = getattr(self.spec.adapter, "mtp_logits", None)
         if logits_fn is not None:
             self.spec_logits_hidden = torch.zeros(
@@ -1126,6 +1129,16 @@ class ModelRunner:
                 self.spec_mtp_logits_graphs[bs_log] = graph
                 torch.cuda.synchronize()
                 reset_context()
+            if getattr(self.model, "mtp_draft_token_ids", None) is not None:
+                hidden = self.spec_logits_hidden[:1]
+                shortlist_logits = self.model.mtp_compute_shortlist_logits
+                self.spec_shortlist_logits = shortlist_logits(hidden)
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, self.spec_graph_pool):
+                    shortlist_logits(hidden, out=self.spec_shortlist_logits)
+                self.spec_mtp_shortlist_graph = graph
+                torch.cuda.synchronize()
         # Repair graphs (independent of block-table width): state kernels read
         # the captured projection buffers and per-batch acceptance metadata.
         self.spec_repair_graphs = {}
@@ -1793,6 +1806,19 @@ class ModelRunner:
                 return self.spec_logits_out[:rows]
         return self.spec.adapter.mtp_logits(hidden_states)
 
+    def _spec_mtp_shortlist(self, hidden: torch.Tensor) -> torch.Tensor:
+        graph = getattr(self, "spec_mtp_shortlist_graph", None)
+        if graph is None:
+            logits = self.model.mtp_compute_shortlist_logits(hidden)
+        else:
+            self.spec_logits_hidden[:1].copy_(hidden)
+            graph.replay()
+            logits = self.spec_shortlist_logits
+        scale = self.spec.draft_logit_scale
+        if scale != 1.0:
+            logits = logits / scale
+        return self.sampler.greedy(logits, token_ids=self.model.mtp_draft_token_ids)
+
     def _spec_mtp_refresh(self, seqs, hidden_list, input_list, starts,
                           sequence_width: int, layer_idx: int = 0):
         """Refresh MTP KV for accepted context windows using decode rows.
@@ -2053,6 +2079,9 @@ class ModelRunner:
                     hidden[last_row:last_row + 1].clone(),
                     tokens[i].reshape(1).to(torch.int64).clone(),
                     pos)
+                if (len(seqs) == 1 and seq.temperature <= 0 and not seq.spec_disabled
+                        and self.config.speculative_draft_context_blocks):
+                    self.model.mtp_prepare_shortlist(seq.seq_id, seq.prompt_token_ids)
         finally:
             self.mm_assembler.release_pins()
         token_ids = tokens.tolist() if self.rank == 0 else None

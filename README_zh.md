@@ -99,6 +99,10 @@ CUDA_VISIBLE_DEVICES=0,1 kavor serve ~/models/NemoChonk-Nano-95B-A7B-Preview \
 
 需要为更多 KV 缓存腾出显存时，可加 `--cpu-offload-gb 12 --expert-offload-mode direct`。短提示词可试 `num_speculative_tokens=1`，减少草稿前向次数。
 
+双 Ada 显卡运行原版 checkpoint、专家常驻 GPU 时，MTP2 的目标验证会把本卡的路由专家计算提前，与注意力并行。跨卡规约在注意力之后执行。
+
+单请求贪心解码（`temperature=0`）可用 `--speculative-config '{"method":"mtp","num_speculative_tokens":2,"draft_vocab_size":65536,"draft_context_blocks":64}'`。草稿从 65,536 个基础候选和提示词选出的候选块中选 token，每个 TP rank 最多补 64 个 128-token 块。目标模型继续在完整词表上验证。
+
 活跃请求超过一条时，Kavor 会切回普通解码。加速幅度取决于草稿接受率。若应用需要逐 token 复现普通贪心解码的输出，省略 `--speculative-config`。
 
 ### NemoChonk Nano 95B IQ3_S 单文件

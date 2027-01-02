@@ -28,6 +28,8 @@ def _sample_partial_kernel(
     row_stride,
     CHUNK: tl.constexpr,
     GREEDY: tl.constexpr = False,
+    MAPPED: tl.constexpr = False,
+    token_ids_ptr=None,
 ):
     """第一阶段:每个 (row, chunk) 写一个局部 max 和它的最小下标。
 
@@ -43,6 +45,9 @@ def _sample_partial_kernel(
     chunk = tl.program_id(1)
     offs = chunk * CHUNK + tl.arange(0, CHUNK)
     mask = offs < vocab_size
+    if MAPPED:
+        token_ids = tl.load(token_ids_ptr + offs, mask=mask, other=-1)
+        mask &= token_ids >= 0
     val = tl.load(logits_ptr + row.to(tl.int64) * vocab_size + offs,
                   mask=mask, other=-float("inf")).to(tl.float32)
     if not GREEDY:
@@ -53,7 +58,10 @@ def _sample_partial_kernel(
             val = val / temp + (-tl.log(-tl.log(u)))
 
     chunk_max = tl.max(val, axis=0)
-    chunk_idx = tl.min(tl.where(val == chunk_max, offs, vocab_size), axis=0) + col_start
+    if MAPPED:
+        chunk_idx = tl.min(tl.where(mask & (val == chunk_max), token_ids, 0x7fffffff), 0)
+    else:
+        chunk_idx = tl.min(tl.where(val == chunk_max, offs, vocab_size), axis=0) + col_start
     base = row * num_chunks + chunk
     tl.store(vals_ptr + base, chunk_max)
     tl.store(idxs_ptr + base, chunk_idx)
@@ -153,6 +161,7 @@ def _sample_reduce_kernel(
     val_out_ptr,
     num_chunks,
     BLOCK_R: tl.constexpr,
+    MAPPED: tl.constexpr = False,
 ):
     """第二阶段:合并每个 row 的 partial,取全局 max 所在的最早 chunk。
 
@@ -165,8 +174,11 @@ def _sample_reduce_kernel(
     vals = tl.load(vals_ptr + row * num_chunks + offs, mask=mask, other=-float("inf"))
     idxs = tl.load(idxs_ptr + row * num_chunks + offs, mask=mask, other=0)
     best = tl.max(vals, 0)
-    first = tl.min(tl.where(vals == best, offs, num_chunks), 0)
-    idx = tl.sum(tl.where(offs == first, idxs, 0), 0)
+    if MAPPED:
+        idx = tl.min(tl.where(mask & (vals == best), idxs, 0x7fffffff), 0)
+    else:
+        first = tl.min(tl.where(vals == best, offs, num_chunks), 0)
+        idx = tl.sum(tl.where(offs == first, idxs, 0), 0)
     tl.store(out_ptr + row, idx.to(out_ptr.dtype.element_ty))
     tl.store(val_out_ptr + row, best)
 
@@ -178,6 +190,7 @@ def _sample_tp_reduce_kernel(
     rows,
     TP: tl.constexpr,
     BLOCK_TP: tl.constexpr,
+    MAPPED: tl.constexpr = False,
 ):
     """第三阶段(仅 TP>1):在 rank 候选里取全局 max。
 
@@ -192,8 +205,11 @@ def _sample_tp_reduce_kernel(
     vals = tl.where(mask, bits.to(tl.float32, bitcast=True), -float("inf"))
     idxs = tl.load(base + rows, mask=mask, other=0)
     best = tl.max(vals, 0)
-    first = tl.min(tl.where(vals == best, kk, TP), 0)
-    idx = tl.sum(tl.where(kk == first, idxs, 0), 0)
+    if MAPPED:
+        idx = tl.min(tl.where(mask & (vals == best), idxs, 0x7fffffff), 0)
+    else:
+        first = tl.min(tl.where(vals == best, kk, TP), 0)
+        idx = tl.sum(tl.where(kk == first, idxs, 0), 0)
     tl.store(out_ptr + row, idx.to(tl.int64))
 
 
@@ -379,12 +395,14 @@ class Sampler(nn.Module):
         tp_size: int,
         vocab_start: int,
         row_stride: int,
+        token_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         rows, local_vocab = logits.shape
         if out is None:
             out = torch.empty(rows, dtype=torch.int64, device=logits.device)
         assert logits.is_contiguous()
         assert temperatures is None or temperatures.is_contiguous()
+        mapped = token_ids is not None
 
         num_chunks = (local_vocab + _CHUNK - 1) // _CHUNK
         vals = torch.empty((rows, num_chunks), dtype=torch.float32, device=logits.device)
@@ -393,13 +411,14 @@ class Sampler(nn.Module):
             logits, self.seed if temperatures is None else temperatures,
             self.seed, vals, idxs,
             local_vocab, num_chunks, vocab_start, row_stride,
-            CHUNK=_CHUNK, GREEDY=temperatures is None, num_warps=4)
+            CHUNK=_CHUNK, GREEDY=temperatures is None, MAPPED=mapped,
+            token_ids_ptr=token_ids, num_warps=4)
 
         if tp_size == 1:
             best_val = torch.empty(rows, dtype=torch.float32, device=logits.device)
             _sample_reduce_kernel[(rows,)](
                 vals, idxs, out, best_val, num_chunks,
-                BLOCK_R=triton.next_power_of_2(num_chunks), num_warps=1)
+                BLOCK_R=triton.next_power_of_2(num_chunks), MAPPED=mapped, num_warps=1)
             return out
 
         candidates = torch.empty((2, rows), dtype=torch.int32, device=logits.device)
@@ -407,21 +426,23 @@ class Sampler(nn.Module):
         best_idx = candidates[1]
         _sample_reduce_kernel[(rows,)](
             vals, idxs, best_idx, best_val, num_chunks,
-            BLOCK_R=triton.next_power_of_2(num_chunks), num_warps=1)
+            BLOCK_R=triton.next_power_of_2(num_chunks), MAPPED=mapped, num_warps=1)
         gathered = candidates.new_empty((2 * tp_size, rows))
         _all_gather_into_tensor(gathered, candidates)
         _sample_tp_reduce_kernel[(rows,)](
             gathered, out, rows,
-            TP=tp_size, BLOCK_TP=triton.next_power_of_2(tp_size),
+            TP=tp_size, BLOCK_TP=triton.next_power_of_2(tp_size), MAPPED=mapped,
             num_warps=1)
         return out
 
-    def greedy(self, logits: torch.Tensor) -> torch.Tensor:
-        """Sample known greedy rows directly from the vocabulary shards."""
+    def greedy(self, logits: torch.Tensor, *, token_ids: torch.Tensor | None = None) -> torch.Tensor:
+        """Sample greedy rows, optionally mapping columns to global IDs (-1 masks a column)."""
+        if token_ids is not None:
+            assert token_ids.shape == (logits.shape[-1],) and token_ids.is_contiguous()
         self.seed.add_(1)
         return self._sample_local(
             logits, None, None, tp_size=self.tp_size, vocab_start=self.vocab_start,
-            row_stride=self.total_vocab_size or logits.shape[1])
+            row_stride=self.total_vocab_size or logits.shape[1], token_ids=token_ids)
 
     def forward(
         self,

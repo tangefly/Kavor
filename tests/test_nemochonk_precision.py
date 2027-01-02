@@ -7,6 +7,8 @@ Covers:
 - causal conv1d fp32-silu path (reference NemoChonk semantics).
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -18,6 +20,90 @@ def _mxfp8_dequant(weight, scale):
     n, k = weight.shape
     sf = (scale.to(torch.int32) << 23).view(torch.float32)
     return (weight.float().view(n, k // 32, 32) * sf.unsqueeze(-1)).view(n, k)
+
+
+def test_draft_shortlist_keeps_target_int8_blocks_and_clears_old_context():
+    from kavor.layers.quant.fp8 import quantize_weight_blocks_int8
+    from kavor.models.nemochonk import NemoChonkForCausalLM
+
+    output_weight = torch.randn(512, 128, device="cuda", dtype=torch.bfloat16)
+    all_weights, all_scales = quantize_weight_blocks_int8(output_weight)
+    head = SimpleNamespace(tp_rank=1, tp_size=2, vocab_start_idx=256,
+                           vocab_end_idx=512, num_embeddings_per_partition=256,
+                           weight=all_weights[256:], _i8_scale=all_scales[2:])
+    model = SimpleNamespace(lm_head=head, text_config=SimpleNamespace(
+        speculative_draft_vocab_size=256, speculative_draft_context_blocks=1))
+    NemoChonkForCausalLM._load_mtp_draft_head(model, output_weight.cpu())
+    NemoChonkForCausalLM.mtp_prepare_shortlist(model, 1, [290, 291, 490])
+    assert model.mtp_draft_token_ids.tolist() == list(range(128, 384))
+    assert torch.equal(model._mtp_draft_weight, all_weights[128:384])
+    assert torch.equal(model._mtp_draft_scale, all_scales[1:3])
+    NemoChonkForCausalLM.mtp_prepare_shortlist(model, 2, [1, 15])
+    assert model.mtp_draft_token_ids[128:].tolist() == [-1] * 128
+    assert model.mtp_draft_context_seq_id == 2
+
+
+def test_draft_projection_skips_padded_columns():
+    from kavor.kernels.fp8.decode_gemm import decode_fp8_linear
+    from kavor.layers.quant.fp8 import quantize_weight_blocks_int8
+
+    hidden = torch.randn(1, 256, dtype=torch.bfloat16, device="cuda")
+    weight, scale = quantize_weight_blocks_int8(
+        torch.randn(384, 256, dtype=torch.bfloat16, device="cuda"))
+    token_ids = torch.arange(384, dtype=torch.int32, device="cuda")
+    token_ids[128:256] = -1
+    out = torch.full((1, 384), float("nan"), dtype=torch.float32, device="cuda")
+    reference = decode_fp8_linear(hidden, weight, scale, out_dtype=torch.float32)
+    decode_fp8_linear(hidden, weight, scale, out_dtype=torch.float32, out=out,
+                      output_token_ids=token_ids)
+    torch.testing.assert_close(out[:, token_ids >= 0], reference[:, token_ids >= 0],
+                               rtol=0, atol=0)
+    assert out[:, 128:256].isnan().all()
+
+
+@pytest.mark.parametrize(("rows", "verify_tokens"), [(3, True), (2, True), (3, False)])
+def test_verification_stages_experts_without_moving_collectives(monkeypatch, rows, verify_tokens):
+    from kavor.models import nemochonk
+    from kavor.utils.context import reset_context, set_context
+
+    main = torch.cuda.current_stream()
+    expert_calls = []
+    reductions = []
+
+    def all_reduce(value, *, async_op=False):
+        assert torch.cuda.current_stream() == main
+        reductions.append(async_op)
+        return SimpleNamespace(wait=lambda: None)
+
+    def experts(x, ids, weights, route_ready_event=None, *, reduce_results=True):
+        expert_calls.append((torch.cuda.current_stream() == main, reduce_results))
+        result = x.float() + 2
+        if reduce_results:
+            all_reduce(result)
+        return result
+
+    monkeypatch.setattr(nemochonk.dist, "all_reduce", all_reduce)
+    model = SimpleNamespace(
+        tp_size=2, _stage_verify_experts=True, experts=experts,
+        _route=lambda x: (None, None), routed_expert_down_proj=lambda x: x + 1,
+        shared_experts=lambda x: x + 4, routed_expert_norm=lambda x: x,
+        routed_expert_up_proj=lambda x: x,
+    )
+    hidden = torch.ones((rows, 16), dtype=torch.bfloat16, device="cuda")
+    set_context(False, verify_tokens=verify_tokens)
+    try:
+        staged = nemochonk.NemoChonkMoE.begin_staged(model, hidden)
+        early = rows == 3 and verify_tokens
+        assert expert_calls == ([(False, False)] if early else [])
+        assert not reductions
+        routed, shared = nemochonk.NemoChonkMoE.finish_staged(model, hidden, staged)
+    finally:
+        reset_context()
+
+    assert expert_calls == ([(False, False)] if early else [(True, True)])
+    assert reductions == [False, True]
+    torch.testing.assert_close(routed, hidden + 3)
+    torch.testing.assert_close(shared, hidden + 4)
 
 
 def test_mxfp8_linear_matches_dequant_reference():

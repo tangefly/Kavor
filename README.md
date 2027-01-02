@@ -84,6 +84,12 @@ modelscope download --model Qwen/Qwen3-0.6B --local_dir ~/models/Qwen3-0.6B
 
 ## Quick Start
 
+### Native NemoChonk Nano 95B draft vocabulary
+
+On two Ada GPUs with resident experts, two-draft MTP verification overlaps rank-local routed expert computation with attention. The cross-GPU reduction runs after attention.
+
+For single-request greedy decoding (`temperature=0`) on the native checkpoint, try `--speculative-config '{"method":"mtp","num_speculative_tokens":2,"draft_vocab_size":65536,"draft_context_blocks":64}'`. Each TP rank can add up to 64 blocks of 128 tokens from the prompt to its share of the 65,536 base candidates. Target verification uses the full vocabulary. Decode throughput depends on the draft acceptance rate.
+
 ### Single-file NemoChonk Nano 95B IQ3_S
 
 After installing Kavor, pass the `.gguf` **file**, not its directory. Example for two 32 GiB GPUs:

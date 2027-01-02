@@ -163,6 +163,15 @@ class SpeculativeEngine:
             min_p_only=self._min_p_only(seqs),
         )
 
+    def _draft_tokens(self, hidden, seqs, tensors, use_shortlist):
+        if use_shortlist:
+            return self.runner._spec_mtp_shortlist(hidden), None
+        logits_fn = getattr(self.runner, "_spec_mtp_logits", None) or self.adapter.mtp_logits
+        logits = logits_fn(hidden)
+        if self.draft_logit_scale != 1.0:
+            logits = logits / self.draft_logit_scale
+        return self._sample_draft_rows(logits, seqs, tensors), logits
+
     @torch.inference_mode()
     def propose(
         self, seqs: list, *, keep_drafts_on_device: bool = False,
@@ -226,7 +235,10 @@ class SpeculativeEngine:
         # this proposal (and usually across steps); reuse cached GPU tensors.
         active_tensors = (self._prepare_sample_cached(active_seqs)
                           if any(seq.temperature > 0 for seq in active_seqs) else None)
-        v_local = None
+        use_shortlist = (len(seqs) == 1 and seqs[0].temperature <= 0
+                         and getattr(self.model, "mtp_draft_token_ids", None) is not None
+                         and (not self.config.speculative_draft_context_blocks
+                              or self.model.mtp_draft_context_seq_id == seqs[0].seq_id))
         # Per-seq draft token storage (GPU scalars) and slot position cursor.
         token_rows: dict[int, list[torch.Tensor]] = {
             seq.seq_id: [] for _, seq, _ in active}
@@ -238,17 +250,10 @@ class SpeculativeEngine:
             feedback[seq.seq_id] = refresh_out[seq.seq_id]
 
         # Step 0: logits from the context-refresh last row.
-        draft_scale = self.draft_logit_scale
         step_rows = [feedback[seq.seq_id] for _, seq, _ in active]
         hidden_cat = torch.stack(step_rows, dim=0).contiguous()
-        logits_fn = getattr(self.runner, "_spec_mtp_logits", None)
-        logits = (logits_fn(hidden_cat) if logits_fn is not None
-                  else self.adapter.mtp_logits(hidden_cat))
-        if draft_scale != 1.0:
-            logits = logits / draft_scale
-        v_local = logits.shape[1]
-        step_seqs = active_seqs
-        tokens = self._sample_draft_rows(logits, step_seqs, active_tensors)
+        tokens, logits = self._draft_tokens(
+            hidden_cat, active_seqs, active_tensors, use_shortlist)
         for row, (_, seq, k) in enumerate(active):
             sid = seq.seq_id
             token_rows[sid].append(tokens[row:row + 1].clone())
@@ -284,13 +289,9 @@ class SpeculativeEngine:
                     s_seqs, h_cat, tok_cat, positions,
                     [p + 1 for p in positions],
                     layer_idx=min(j, len(self.model.mtp.layers) - 1))
-                logits_j = (logits_fn(out_h) if logits_fn is not None
-                            else self.adapter.mtp_logits(out_h))
-                if draft_scale != 1.0:
-                    logits_j = logits_j / draft_scale
-                tokens_j = self._sample_draft_rows(
-                    logits_j, s_seqs,
-                    active_tensors if len(s_seqs) == len(active_seqs) else None)
+                tokens_j, logits_j = self._draft_tokens(
+                    out_h, s_seqs, active_tensors if len(s_seqs) == len(active_seqs) else None,
+                    use_shortlist)
                 for row, (seq, k) in enumerate(step_active):
                     sid = seq.seq_id
                     slot_pos[sid] = positions[row]

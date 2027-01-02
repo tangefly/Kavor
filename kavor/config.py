@@ -126,6 +126,8 @@ class Config:
     speculative_method: str = "none"
     speculative_num_tokens: int = 0
     speculative_draft_logit_scale: float | None = None
+    speculative_draft_vocab_size: int = 0
+    speculative_draft_context_blocks: int = 0
     # 并发 decode 批量上限:活跃序列数超过该值时,decode 回退到普通 CUDA Graph
     # 路径(MTP verify 会把目标模型行数放大 K+1 倍,MoE 专家去重变差反而拖慢
     # 并发吞吐);单请求/小批量保持投机解码。0 表示不自动关闭。
@@ -330,8 +332,14 @@ class Config:
         num_tokens = spec.pop(
             "num_speculative_tokens", spec.pop("num_tokens", None))
         draft_scale = spec.pop("draft_logit_scale", None)
+        draft_vocab_size = spec.pop("draft_vocab_size", None)
+        draft_context_blocks = spec.pop("draft_context_blocks", None)
         if draft_scale is not None:
             self.speculative_draft_logit_scale = float(draft_scale)
+        if draft_vocab_size is not None:
+            self.speculative_draft_vocab_size = int(draft_vocab_size)
+        if draft_context_blocks is not None:
+            self.speculative_draft_context_blocks = int(draft_context_blocks)
         if method is not None:
             self.speculative_method = str(method).lower()
         if num_tokens is not None:
@@ -357,9 +365,26 @@ class Config:
         elif self.speculative_num_tokens <= 0:
             raise ValueError(
                 "speculative decoding requires num_speculative_tokens > 0")
-        # Model constructors read these two fields from their hf config.
+        size = self.speculative_draft_vocab_size
+        alignment = 128 * self.tensor_parallel_size
+        if size:
+            if (self.speculative_method != "mtp"
+                    or self.text_config.model_type not in ("nemochonk", "nemochonk_text")
+                    or getattr(self.text_config, "gguf_tensors", None)):
+                raise ValueError("draft_vocab_size requires native NemoChonk MTP")
+            if size < 0 or size > self.text_config.vocab_size or size % alignment:
+                raise ValueError(
+                    f"draft_vocab_size must be a multiple of {alignment} within the vocabulary")
+            if size == self.text_config.vocab_size:
+                size = self.speculative_draft_vocab_size = 0
+        blocks = self.speculative_draft_context_blocks
+        if blocks and (not size or not 0 < blocks <= self.text_config.vocab_size // alignment):
+            raise ValueError("draft_context_blocks requires a shortlist and is limited by the local vocabulary")
+        # Model constructors read these fields from their HF config.
         self.text_config.speculative_method = self.speculative_method
         self.text_config.speculative_num_tokens = self.speculative_num_tokens
+        self.text_config.speculative_draft_vocab_size = size
+        self.text_config.speculative_draft_context_blocks = blocks
 
     def __str__(self) -> str:
         """Flat `key=value` dump of the resolved runtime config (vLLM-style).
@@ -394,6 +419,8 @@ class Config:
             f"speculative_method={self.speculative_method}, "
             f"speculative_num_tokens={self.speculative_num_tokens}, "
             f"speculative_draft_logit_scale={self.speculative_draft_logit_scale}, "
+            f"speculative_draft_vocab_size={self.speculative_draft_vocab_size}, "
+            f"speculative_draft_context_blocks={self.speculative_draft_context_blocks}, "
             f"speculative_max_batch_size={self.speculative_max_batch_size}, "
             f"ngram_disk_offload={self.ngram_disk_offload}, "
             f"kv_offload_cpu_gb={self.kv_offload_cpu_gb}, "

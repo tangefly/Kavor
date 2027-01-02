@@ -43,6 +43,19 @@ def test_direct_greedy_sampler_preserves_chunk_ties_and_seed():
     assert sampler.seed.item() == 2
 
 
+def test_draft_shortlist_argmax_uses_global_ids_and_masks_padding():
+    from kavor.kernels.sampler import Sampler
+
+    ids = torch.arange(2050, device="cuda", dtype=torch.int32) + 20000
+    ids[2048] = 30
+    ids[2049] = -1
+    logits = torch.zeros((2, ids.numel()), device="cuda")
+    logits[:, 17] = 1
+    logits[0, 2048] = 1
+    logits[:, 2049] = 100
+    assert Sampler().greedy(logits, token_ids=ids).tolist() == [30, 20017]
+
+
 def test_residual_sampling_distribution():
     from kavor.spec_decode.sampler import sample_residual_rows
 

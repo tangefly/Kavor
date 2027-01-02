@@ -39,6 +39,7 @@ computes logits in fp32 (`unemb_logits_in_fp32`).
 import math
 import os
 import re
+from collections import Counter
 from copy import copy
 from glob import glob
 
@@ -50,6 +51,7 @@ from safetensors import safe_open
 from torch import nn
 from tqdm.auto import tqdm
 
+from kavor.hardware import get_device_spec
 from kavor.kernels.attention.causal_conv1d import (
     causal_conv1d_update_inplace,
     conv_state_repair,
@@ -84,7 +86,7 @@ from kavor.kernels.attention.sparse_mqa import (
     dense_prefill_row_offsets,
     sparse_mqa_attention,
 )
-from kavor.kernels.fp8.decode_gemm import int8_w8a16_linear
+from kavor.kernels.fp8.decode_gemm import decode_fp8_linear, int8_w8a16_linear
 from kavor.kernels.fp8.mxfp8 import mxfp8_w8a16_linear, quantize_weight_to_mxfp8
 from kavor.kernels.layernorm import RMSNorm
 from kavor.kernels.mxfp4_moe import mxfp4_fused_moe
@@ -1743,7 +1745,8 @@ class NemoChonkMxfp4Experts(nn.Module):
 
     def forward(self, x: torch.Tensor, topk_ids: torch.Tensor,
                 topk_weights: torch.Tensor,
-                route_ready_event: torch.cuda.Event | None = None) -> torch.Tensor:
+                route_ready_event: torch.cuda.Event | None = None, *,
+                reduce_results: bool = True) -> torch.Tensor:
         store = getattr(self, "expert_store", None)
         if store is not None:
             cache = getattr(self, "expert_cache", None)
@@ -1761,7 +1764,7 @@ class NemoChonkMxfp4Experts(nn.Module):
                 x, topk_ids, topk_weights,
                 self.w1_weight, self.w1_scale, self.w2_weight, self.w2_scale,
                 self.clamp)
-        if self.tp_size > 1:
+        if reduce_results and self.tp_size > 1:
             dist.all_reduce(out)
         return out
 
@@ -1806,6 +1809,11 @@ class NemoChonkMoE(nn.Module):
         else:
             self.experts = NemoChonkMxfp4Experts(
                 config, moe_layer_idx=moe_layer_idx)
+        self._stage_verify_experts = (
+            not plain_shortcut and self.tp_size == 2
+            and isinstance(self.experts, NemoChonkMxfp4Experts)
+            and self.experts.expert_store is None
+            and get_device_spec(self.gate_weight.device).is_ada)
         self.routed_expert_down_proj = linear(hidden, latent)
         self.routed_expert_norm = RMSNorm(latent, eps=config.rms_norm_eps)
         self.routed_expert_up_proj = linear(latent, hidden)
@@ -1838,12 +1846,11 @@ class NemoChonkMoE(nn.Module):
         return topk_ids, topk_w
 
     def begin_staged(self, shortcut: torch.Tensor):
-        """Route and project the next MoE input on the side stream.
+        """Start MoE work based on the shortcut before the attention mixer.
 
-        Mirrors vLLM's staged MoE: the router + routed latent down-projection
-        depend only on the shortcut input, so they are launched before the
-        mixer and overlap its kernels.  Returns the tensors plus the side
-        stream completion event (None when staging is disabled).
+        The router and latent down-projection use the side stream. Three-row
+        verification can also run the resident experts' rank-local compute
+        there. The completion event covers all work started on the stream.
         """
         # Decode-sized batches overlap routing with the mixer on every
         # topology (on a single GPU the side-stream kernels fill the mixer's
@@ -1854,19 +1861,24 @@ class NemoChonkMoE(nn.Module):
         if not stage:
             topk_ids, topk_w = self._route(shortcut)
             routed_in = self.routed_expert_down_proj(shortcut)
-            return topk_ids, topk_w, routed_in, None
+            return topk_ids, topk_w, routed_in, None, None
+        stage_experts = (self._stage_verify_experts and shortcut.shape[0] == 3
+                         and get_context().verify_tokens)
         stream, _, _, route_ready, route_done = _aux_stream(shortcut.device)
         main = torch.cuda.current_stream()
         route_ready.record(main)
+        routed = None
         with torch.cuda.stream(stream):
             stream.wait_event(route_ready)
             topk_ids, topk_w = self._route(shortcut)
             routed_in = self.routed_expert_down_proj(shortcut)      # [T, latent]
+            if stage_experts:
+                routed = self.experts(routed_in, topk_ids, topk_w, reduce_results=False)
         route_done.record(stream)
-        return topk_ids, topk_w, routed_in, route_done
+        return topk_ids, topk_w, routed_in, route_done, routed
 
     def finish_staged(self, ffn_input: torch.Tensor, staged):
-        topk_ids, topk_w, routed_in, route_done = staged
+        topk_ids, topk_w, routed_in, route_done, routed = staged
         # Shared expert runs on the side stream for decode-sized batches only;
         # for large prefills the serial path gives better tensor-core occupancy.
         use_shared_side = (ffn_input.is_cuda and ffn_input.shape[0] <= 64
@@ -1891,9 +1903,13 @@ class NemoChonkMoE(nn.Module):
             shared_work = dist.all_reduce(shared, async_op=True)
         if route_done is not None:
             main.wait_event(route_done)
-        routed = self.experts(
-            routed_in, topk_ids, topk_w,
-            route_ready_event=route_done)          # fp32 latent
+        if routed is None:
+            routed = self.experts(routed_in, topk_ids, topk_w, route_ready_event=route_done)
+        else:
+            # Preserve collective order across ranks by reducing on the main
+            # stream after the mixer, at the same point as the ordinary path.
+            routed.record_stream(main)
+            dist.all_reduce(routed)
         routed = routed.to(torch.bfloat16) if routed.dtype != torch.bfloat16 else routed
         if use_shared_side:
             main.wait_event(done)
@@ -2299,6 +2315,10 @@ class NemoChonkForCausalLM(nn.Module):
         self.model = NemoChonkTextModel(text_config, quant_config)
         self.lm_head = ParallelLMHead(
             text_config.vocab_size, text_config.hidden_size)
+        self.mtp_draft_context_seq_id: int | None = None
+        self.register_buffer("mtp_draft_token_ids", None, persistent=False)
+        self.register_buffer("_mtp_draft_weight", None, persistent=False)
+        self.register_buffer("_mtp_draft_scale", None, persistent=False)
         self._sublayer_blocks = blocks_of_sublayers(text_config.hybrid_layer_pattern)
         self.head_dtype_fp32 = getattr(text_config, "head_dtype", None) == "float32"
         base_dtype = getattr(text_config, "dtype", torch.bfloat16)
@@ -2476,6 +2496,64 @@ class NemoChonkForCausalLM(nn.Module):
         # The MTP head shares the target's LM head (checkpoint has no separate
         # MTP output projection).
         return self.compute_logits_all(hidden_states)
+
+    def mtp_compute_shortlist_logits(self, hidden_states: torch.Tensor, *,
+                                     out: torch.Tensor | None = None) -> torch.Tensor:
+        return decode_fp8_linear(
+            hidden_states, self._mtp_draft_weight, self._mtp_draft_scale,
+            out_dtype=torch.float32, out=out,
+            output_token_ids=(self.mtp_draft_token_ids
+                              if self.text_config.speculative_draft_context_blocks else None))
+
+    def _load_mtp_draft_head(self, output_weight: torch.Tensor) -> None:
+        size = getattr(self.text_config, "speculative_draft_vocab_size", 0)
+        if not size:
+            return
+        head = self.lm_head
+        rows = size // head.tp_size
+        start = head.tp_rank * rows
+        local = start - head.vocab_start_idx
+        if 0 <= local and local + rows <= head.num_embeddings_per_partition:
+            weight = head.weight.detach().narrow(0, local, rows)
+            scale = head._i8_scale.narrow(0, local // 128, rows // 128)
+        else:
+            # Balance the draft vocabulary independently of the full head.
+            source = output_weight.narrow(0, start, rows).to(head.weight.device)
+            weight, scale = quantize_weight_blocks_int8(source)
+        self._mtp_draft_weight = weight
+        self._mtp_draft_scale = scale
+        self.mtp_draft_token_ids = torch.arange(
+            start, start + rows, dtype=torch.int32, device=weight.device)
+        blocks = self.text_config.speculative_draft_context_blocks
+        if blocks:
+            self._mtp_draft_weight = F.pad(weight, (0, 0, 0, blocks * 128))
+            self._mtp_draft_scale = F.pad(scale, (0, 0, 0, blocks))
+            self.mtp_draft_token_ids = F.pad(
+                self.mtp_draft_token_ids, (0, blocks * 128), value=-1)
+
+    def mtp_prepare_shortlist(self, seq_id: int, prompt_ids: list[int]) -> None:
+        blocks = self.text_config.speculative_draft_context_blocks
+        head = self.lm_head
+        size = self.text_config.speculative_draft_vocab_size
+        rows = size // head.tp_size
+        low = max(size, head.vocab_start_idx)
+        high = head.vocab_end_idx
+        counts = Counter(token // 128 for token in prompt_ids if low <= token < high)
+        # Reuse the target's exact 128-row scale blocks. Padding stays masked
+        # to keep graph input sizes fixed even when few prompt blocks qualify.
+        picked = sorted(block for block, _ in counts.most_common(blocks))
+        self.mtp_draft_token_ids[rows:].fill_(-1)
+        if picked:
+            dev = head.weight.device
+            block_ids = torch.tensor(picked, dtype=torch.int64, device=dev)
+            ids = (block_ids[:, None] * 128 + torch.arange(128, device=dev)).flatten()
+            self._mtp_draft_weight[rows:rows + ids.numel()].copy_(
+                head.weight.index_select(0, ids - head.vocab_start_idx))
+            first_block = rows // 128
+            self._mtp_draft_scale[first_block:first_block + len(picked)].copy_(
+                head._i8_scale.index_select(0, block_ids - head.vocab_start_idx // 128))
+            self.mtp_draft_token_ids[rows:rows + ids.numel()].copy_(ids)
+        self.mtp_draft_context_seq_id = seq_id
 
     def setup_spec_capture(self, max_bs: int, max_spec_tokens: int):
         """Allocate verify capture buffers that hold the full fused qkvg rows."""
@@ -2776,11 +2854,12 @@ class NemoChonkForCausalLM(nn.Module):
                         src = loaded.narrow(
                             0, rank * local_rows, local_rows).to(
                                 model.lm_head.weight.device)
-                        del loaded
                         q, scale = quantize_weight_blocks_int8(src)
                         del src
                         model.lm_head.weight = nn.Parameter(q, requires_grad=False)
                         model.lm_head._i8_scale = scale
+                        model._load_mtp_draft_head(loaded)
+                        del loaded
                         loaded_names.add("lm_head.weight")
                         continue
                     if raw_name in ("tok_embeddings.weight", "output.weight", "norm.weight",

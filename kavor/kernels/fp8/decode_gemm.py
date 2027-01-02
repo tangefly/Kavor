@@ -27,9 +27,13 @@ def _w8a16_decode_gemm_kernel(
     stride_xm, stride_wn, stride_sn,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
     OUT_FP32: tl.constexpr = False,
+    output_token_ids=None,
 ):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
+    if output_token_ids is not None:
+        if tl.load(output_token_ids + pid_n * BLOCK_N) < 0:
+            return
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
@@ -70,8 +74,14 @@ def decode_fp8_linear(
     bias: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
     out: torch.Tensor | None = None,
+    *,
+    output_token_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """x [..., K] bf16 @ (W_fp8 * scale)^T -> bf16 (bias optional)."""
+    """Apply the block-INT8 projection to a small BF16 input batch.
+
+    When given, negative token IDs mark whole 128-column blocks whose output
+    is unused. These blocks are skipped and their output is undefined.
+    """
     orig_shape = x.shape[:-1]
     k = x.shape[-1]
     x2 = x.reshape(-1, k)
@@ -96,7 +106,7 @@ def decode_fp8_linear(
         m, n, k,
         x2.stride(0), weight.stride(0), scale.stride(0),
         BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=cfg.block_k,
-        OUT_FP32=out_fp32,
+        OUT_FP32=out_fp32, output_token_ids=output_token_ids,
         num_warps=cfg.num_warps, num_stages=cfg.num_stages)
     if bias is not None:
         out = out + bias
