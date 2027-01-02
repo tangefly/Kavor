@@ -612,6 +612,9 @@ class NemoChonkGDPAttention(nn.Module):
         self.conv_kernel_size = config.linear_conv_kernel_dim
         self.decay_lower_bound = config.linear_decay_lower_bound
         self.eps = config.rms_norm_eps
+        self._skip_decode_padding = (
+            getattr(config, "expert_offload", False)
+            and getattr(config, "expert_offload_mode", None) == "direct")
 
         tp_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
         tp_rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
@@ -737,6 +740,7 @@ class NemoChonkGDPAttention(nn.Module):
 
         prefill_path = context.is_prefill or context.verify_tokens
         slots = self._linear_slots()
+        active_rows = context.context_lens if self._skip_decode_padding else None
         if prefill_path:
             if verify_qkvg and slots is not None:
                 cu_q = context.cu_seqlens_q
@@ -754,7 +758,7 @@ class NemoChonkGDPAttention(nn.Module):
         else:
             conv_out = causal_conv1d_update_inplace(
                 mixed, self.conv_pool, slots, self.conv_weight, None, "silu",
-                round_before_act=False)
+                round_before_act=False, active_rows=active_rows)
 
         q_part, k_part, v_part = conv_out.split(
             [self.q_dim, self.k_dim, self.v_dim], dim=-1)
@@ -791,7 +795,7 @@ class NemoChonkGDPAttention(nn.Module):
             out = gdp_decode_fused(
                 qh, kh, vh, decay_in, beta_logits,
                 self.A_log, self.dt_bias, self.decay_lower_bound,
-                self.recurrent_pool, slots, scale)
+                self.recurrent_pool, slots, scale, active_rows=active_rows)
         out = out.reshape(T, self.output_dim)
         out = self.o_norm(out, gate_c)
         return self.o_proj(out)
@@ -1814,6 +1818,10 @@ class NemoChonkMoE(nn.Module):
             and isinstance(self.experts, NemoChonkMxfp4Experts)
             and self.experts.expert_store is None
             and get_device_spec(self.gate_weight.device).is_ada)
+        self._stable_decode_router = (
+            isinstance(self.experts, NemoChonkMxfp4Experts)
+            and self.experts.expert_store is not None
+            and getattr(config, "expert_offload_mode", None) == "direct")
         self.routed_expert_down_proj = linear(hidden, latent)
         self.routed_expert_norm = RMSNorm(latent, eps=config.rms_norm_eps)
         self.routed_expert_up_proj = linear(latent, hidden)
@@ -1828,11 +1836,23 @@ class NemoChonkMoE(nn.Module):
         if (self.router_bias_space == "score" and hidden.is_cuda
                 and self.gate_weight.dtype == torch.bfloat16
                 and self.scoring_func == "sigmoid"):
-            logits = torch.mm(hidden, self.gate_weight.t(),
-                              out_dtype=torch.float32)
-            return router_sigmoid_topk(
+            rows = hidden.shape[0]
+            router_input = hidden
+            context = get_context()
+            stable_decode = self._stable_decode_router and not context.is_prefill
+            if stable_decode and rows < 16:
+                # Keep cuBLAS's FP32 accumulation order independent of the
+                # small decode batch size. Only real rows enter top-k or MoE.
+                router_input = F.pad(hidden, (0, 0, 0, 16 - rows))
+            logits = torch.mm(router_input, self.gate_weight.t(), out_dtype=torch.float32)[:rows]
+            ids, weights = router_sigmoid_topk(
                 logits, self.router_biases, self.top_k,
                 self.routed_scaling_factor)
+            if stable_decode and context.context_lens is not None:
+                # The grouped pass can share the first live row's expert tiles
+                # with padded rows without fetching any additional experts.
+                ids = torch.where(context.context_lens[:, None] > 0, ids, ids[:1])
+            return ids, weights
         logits = F.linear(hidden.float(), self.gate_weight.float())  # [T, E] fp32
         scores = torch.sigmoid(logits)
         if self.router_bias_space == "logit":
@@ -2279,6 +2299,7 @@ class NemoChonkForCausalLM(nn.Module):
     needs_prefill_block_table = True
     supports_cuda_graph = True
     supports_direct_expert_offload = True
+    dense_decode_graph_max_bs = 16
     disable_decode_fp8 = True
     supports_mtp = True
     # The MTP head's logits are slightly sharper than the target's; softening

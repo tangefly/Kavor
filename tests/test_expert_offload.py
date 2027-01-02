@@ -544,12 +544,14 @@ def test_profile_prior_preserves_zero_heat_order():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("num_tokens", [4, 24], ids=["route", "grouped"])
-def test_direct_mode_gpu_parity_with_promotions_and_exchange(num_tokens):
+@pytest.mark.parametrize("shape", [(64, 64), (768, 2048)], ids=["small", "nemochonk"])
+def test_direct_mode_gpu_parity_with_promotions_and_exchange(num_tokens, shape):
     from kavor.kernels.mxfp4_moe import mxfp4_fused_moe, mxfp4_fused_moe_offload
 
     torch.manual_seed(0)
     torch.cuda.set_device(0)
-    E, latent, inter = 8, 64, 64
+    E = 8
+    latent, inter = shape
     comps = [
         ("w1_weight", (inter, latent // 2), torch.uint8),
         ("w1_scale", (inter, latent // 32), torch.uint8),
@@ -557,9 +559,9 @@ def test_direct_mode_gpu_parity_with_promotions_and_exchange(num_tokens):
         ("w2_scale", (latent, inter // 32), torch.uint8),
     ]
     w1 = torch.randint(0, 256, (E, inter, latent // 2), dtype=torch.uint8)
-    s1 = torch.full((E, inter, latent // 32), 127, dtype=torch.uint8)
+    s1 = torch.randint(117, 124, (E, inter, latent // 32), dtype=torch.uint8)
     w2 = torch.randint(0, 256, (E, latent, inter // 2), dtype=torch.uint8)
-    s2 = torch.full((E, latent, inter // 32), 127, dtype=torch.uint8)
+    s2 = torch.randint(117, 124, (E, latent, inter // 32), dtype=torch.uint8)
     resident = [0, 1, 2, 3]
     store = ExpertStore(
         E, comps, pin_memory=True, expert_ids=range(4, E), label="gpud")
@@ -594,9 +596,14 @@ def test_direct_mode_gpu_parity_with_promotions_and_exchange(num_tokens):
     def check():
         ref = mxfp4_fused_moe(x, ids, wts, w1g, s1g, w2g, s2g, clamp)
         out = mxfp4_fused_moe_offload(cache, x, ids, wts, clamp)
-        torch.testing.assert_close(out, ref, rtol=1e-6, atol=1e-5)
+        torch.testing.assert_close(out, ref, rtol=1e-6, atol=2e-4)
+        return out
 
-    check()
+    initial = check()
+    expected_heat = torch.bincount(ids.flatten().long(), minlength=E).float()
+    if num_tokens == 24:
+        expected_heat = (expected_heat / 16).ceil()
+    torch.testing.assert_close(cache.heat, expected_heat)
     cache.heat.zero_()
     cache._heat_ema = [0.0] * E
     cache._heat_pending = [0.0] * E
@@ -607,7 +614,7 @@ def test_direct_mode_gpu_parity_with_promotions_and_exchange(num_tokens):
     assert adaptive_update_experts(module) == 1
     cache.wait_pending_copy()
     torch.cuda.synchronize()
-    check()
+    torch.testing.assert_close(check(), initial, rtol=0, atol=0)
     # Mark the cache-slot occupants hot so the next swap must exchange a cold
     # resident expert; coverage is high, so only adapt_swaps (=1) applies.
     cache.heat.zero_()
@@ -619,7 +626,24 @@ def test_direct_mode_gpu_parity_with_promotions_and_exchange(num_tokens):
     cache.wait_pending_copy()
     torch.cuda.synchronize()
     assert store.has_expert(0) and not store.has_expert(7)
-    check()
+    torch.testing.assert_close(check(), initial, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_batched_direct_heat_delivers_each_layers_counts():
+    heat = torch.tensor([1., 3., 5., 7., 9.], device="cuda")
+    host = torch.empty(5, dtype=torch.float32, pin_memory=True, device="cpu")
+    received = []
+
+    def record(*, direct_delta):
+        received.append(direct_delta)
+        return 1
+
+    caches = [SimpleNamespace(num_experts=size, adaptive_round=record) for size in (2, 3)]
+    model = SimpleNamespace(_direct_expert_heat=(heat, host, caches))
+    assert adaptive_update_experts(model) == 2
+    assert received == [[1., 3.], [5., 7., 9.]]
+    assert heat.tolist() == [0.] * 5
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

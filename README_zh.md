@@ -99,6 +99,8 @@ CUDA_VISIBLE_DEVICES=0,1 kavor serve ~/models/NemoChonk-Nano-95B-A7B-Preview \
 
 需要为更多 KV 缓存腾出显存时，可加 `--cpu-offload-gb 12 --expert-offload-mode direct`。短提示词可试 `num_speculative_tokens=1`，减少草稿前向次数。
 
+`direct` 卸载用同一个专家计算内核读取 GPU 和 CPU 权重，确保专家在两者之间迁移时计算一致。NemoChonk 小批量解码会按当前请求组选定批形状，组内请求结束时继续复用该形状。填充行复用首条请求的专家，并跳过循环状态更新。`direct` 模式还会集中回传各层热度，按专家分组后的权重读取次数调整常驻专家。空闲时同时收到 4–16 路短请求，调度器会加快首批请求的合批，后续到达的请求进入原有的交错调度。
+
 双 Ada 显卡运行原版 checkpoint、专家常驻 GPU 时，MTP2 的目标验证会把本卡的路由专家计算提前，与注意力并行。跨卡规约在注意力之后执行。
 
 单请求贪心解码（`temperature=0`）可用 `--speculative-config '{"method":"mtp","num_speculative_tokens":2,"draft_vocab_size":65536,"draft_context_blocks":64}'`。草稿从 65,536 个基础候选和提示词选出的候选块中选 token，每个 TP rank 最多补 64 个 128-token 块。目标模型继续在完整词表上验证。

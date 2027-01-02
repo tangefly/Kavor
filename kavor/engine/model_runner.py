@@ -199,6 +199,12 @@ class ModelRunner:
             # MTP draft head has GPU-resident weights and can still run from
             # captured graphs (P3 partial graph support for eager offload).
             self.capture_spec_cudagraph(mtp_only=True)
+        if self.expert_offload:
+            # Eager forwards during profiling and graph warmup use synthetic
+            # tokens. Start serving with routing counters from real requests.
+            reset_expert_offload_stats(self.model)
+            self._expert_adapt_steps = 0
+            self._expert_profile_save_steps = 0
         # Clearing (None), rather than switching to "cpu", removes PyTorch's
         # DeviceContext torch_function wrapper; keeping a cpu DeviceContext
         # adds ~2us to every torch API call (50ms+ on a prefill step).
@@ -406,8 +412,8 @@ class ModelRunner:
             # also needs the ordinary decode graphs. When MTP is limited to
             # small batches, only those small-batch spec graphs are captured.
             cap = self._spec_capture_bs_cap()
-            spec_pool = sum(
-                p for (b, _), p in combo_peaks.items() if b <= cap)
+            spec_batches = {bs for bs in self.graph_batch_sizes() if bs <= cap}
+            spec_pool = sum(p for (b, _), p in combo_peaks.items() if b in spec_batches)
             spec_extra = spec_pool * (
                 1 if self.spec.max_spec_tokens <= 3 else 2)
             if getattr(self, "spec_fallback", False):
@@ -620,23 +626,14 @@ class ModelRunner:
                 or not seqs or not hasattr(self, "graphs")):
             return False, None
         bs = len(seqs)
-        if bs > self.graph_bs[-1]:
-            return False, None
-        bs_key = next((x for x in self.graph_bs if x >= bs), None)
-        if bs_key is None:
-            return False, None
-        widths = self.graph_widths_by_bs.get(bs_key)
-        if not widths:
-            return False, None
         needed_blocks = max(len(seq.block_table) for seq in seqs)
         if needed_blocks <= 0:
             return False, None
-        width = next((w for w in widths if w >= needed_blocks), None)
-        if width is None:
+        key = self._decode_graph_key(bs, needed_blocks)
+        if key is None:
             return False, None
-        graph = self.graphs.get((bs_key, width))
-        if graph is None:
-            return False, None
+        width = key[1]
+        graph = self.graphs[key]
 
         if self.cache is not None:
             self.cache.copy_linear_states(seqs)
@@ -722,19 +719,15 @@ class ModelRunner:
         else:
             bs = input_ids.size(0)
             context = get_context()
-            bs_key = next(x for x in self.graph_bs if x >= bs)
-            # Pick the narrowest block-table bucket that still fits this batch. The
-            # QSA indexer scores the whole static block-table width, so a narrower
-            # bucket directly cuts the wasted groups scored per decode step.
             needed_blocks = context.block_tables.size(1)
-            width = next(
-                (w for w in self.graph_widths_by_bs[bs_key] if w >= needed_blocks), None)
-            if width is None:
+            key = self._decode_graph_key(bs, needed_blocks)
+            if key is None:
                 # The pool should never allow a batch wider than its widest captured
                 # graph; fall back to eager instead of overrunning the buffer.
                 logits = self.model(input_ids, positions, **(mm_kwargs or {}))
                 return self.model.compute_logits(logits)
-            graph = self.graphs[(bs_key, width)]
+            width = key[1]
+            graph = self.graphs[key]
             # This legacy path writes the same static graph buffers; make the
             # fast-path signatures re-upload on their next use.
             self._graph_bt_sig = None
@@ -784,7 +777,8 @@ class ModelRunner:
 
     @torch.inference_mode()
     def run(self, seqs: list[Sequence], is_prefill: bool,
-            kv_offload_ops=()) -> list[int]:
+            kv_offload_ops=(), decode_graph_batch_target: int = 0) -> list[int]:
+        self._decode_graph_batch_target = decode_graph_batch_target
         if kv_offload_ops:
             if self.kv_offload is None:
                 raise RuntimeError(
@@ -956,7 +950,7 @@ class ModelRunner:
         self.spec_decode_context_lens = torch.ones(max_bs, dtype=torch.int32, device=dev)
         self.spec_decode_hidden_out = torch.zeros(max_bs, H, dtype=dtype, device=dev)
 
-        combos = [(bs, width) for bs, width in self.graph_combos()
+        combos = [(bs, width) for bs, width in self.graph_combos(include_exact=False)
                   if bs <= max_bs]
         spec_batch_sizes = sorted({bs for bs, _ in combos})
         widths = sorted({width for _, width in combos})
@@ -1240,7 +1234,6 @@ class ModelRunner:
                            .unsqueeze(0).expand(max_bs, -1).contiguous())
         self.padding_slot_row = (None if padding_slots is None else
                                  torch.tensor(padding_slots, dtype=torch.int64))
-        self.graph_bs = self.graph_batch_sizes()
         self.graphs = {}
         self.graph_pool = None
         # The QSA indexer scores the whole static block-table width, and CUDA graphs
@@ -1248,6 +1241,7 @@ class ModelRunner:
         # from graph_combos and replay the narrowest width that fits the batch, so a
         # short request on a long-context model does not score the full width.
         combos = self.graph_combos()
+        self.graph_bs = sorted({bs for bs, _ in combos})
         block_widths = sorted({width for _, width in combos})
         self.graph_block_tables: dict[int, torch.Tensor] = {
             width: torch.zeros(max_bs, width, dtype=torch.int32)
@@ -1360,13 +1354,33 @@ class ModelRunner:
             sizes.append(self.plan_bs)
         return sizes
 
+    def _decode_graph_key(self, bs: int, needed_blocks: int) -> tuple[int, int] | None:
+        """Select a graph bucket that covers the batch and its contexts."""
+        if getattr(self, "expert_offload_direct", False):
+            # Keep the shape for a cohort while its decode batch fills and
+            # drains. A wider context may still need a smaller batch bucket.
+            target = getattr(self, "_decode_graph_batch_target", 0)
+            target = min(max(bs, target), 16, self.graph_bs[-1])
+            stable_bs = next(b for b in self.graph_bs if b >= target)
+            if bs <= stable_bs:
+                for width in self.graph_widths_by_bs[stable_bs]:
+                    if width >= needed_blocks:
+                        return stable_bs, width
+        for captured_bs in self.graph_bs:
+            if captured_bs < bs:
+                continue
+            for width in self.graph_widths_by_bs[captured_bs]:
+                if width >= needed_blocks:
+                    return captured_bs, width
+        return None
+
     def max_blocks_for_bs(self, bs: int) -> int:
         """Most KV blocks one sequence can own when bs sequences share the pool."""
         groups = self.cache.layout.num_state_groups
         usable = self.plan_blocks - groups
         return max(1, usable // bs - groups)
 
-    def graph_combos(self) -> list[tuple[int, int]]:
+    def graph_combos(self, *, include_exact: bool = True) -> list[tuple[int, int]]:
         """(batch, block-table width) pairs to capture.
 
         The width is capped by what the pool can hold at that batch size. Without
@@ -1378,7 +1392,8 @@ class ModelRunner:
         coarse = self.cuda_graph_block_widths(max_num_blocks)
         fine = self.fine_cuda_graph_block_widths(max_num_blocks)
         combos = []
-        for bs in self.graph_batch_sizes():
+        batches = self.graph_batch_sizes()
+        for bs in batches:
             widths = fine if bs <= 4 else coarse
             cap = self.max_blocks_for_bs(bs)
             chosen = [w for w in widths if w <= cap]
@@ -1387,6 +1402,14 @@ class ModelRunner:
                 if wider not in chosen:
                     chosen.append(wider)
             combos.extend((bs, w) for w in chosen)
+        if include_exact and not getattr(self, "expert_offload_direct", False):
+            # Avoid routing padding rows while requests join and leave common
+            # small batches. Long contexts use the existing batch buckets.
+            dense_max = min(self.plan_bs, getattr(self.model, "dense_decode_graph_max_bs", 0))
+            for bs in range(1, dense_max + 1):
+                if bs not in batches:
+                    cap = min(max_num_blocks, self.max_blocks_for_bs(bs))
+                    combos.extend((bs, w) for w in sorted({min(cap, w) for w in (2, 4, 16)}))
         return combos
 
     def allocate_kv_cache(self):
@@ -1495,13 +1518,6 @@ class ModelRunner:
             self.config.max_num_seqs = capacity
         if self.enable_log:
             self.cache.log_summary()
-        if getattr(self, "expert_offload", False):
-            # Profiling runs eager forwards through the offload path; do not
-            # let those synthetic routes pollute serving hit/miss statistics.
-            reset_expert_offload_stats(self.model)
-            self._expert_adapt_steps = 0
-            self._expert_profile_save_steps = 0
-
     def _setup_kv_offload(self, layout):
         config = self.config
         self.kv_offload = None

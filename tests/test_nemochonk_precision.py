@@ -106,6 +106,68 @@ def test_verification_stages_experts_without_moving_collectives(monkeypatch, row
     torch.testing.assert_close(shared, hidden + 4)
 
 
+def test_offloaded_decode_router_preserves_topk_across_small_batches():
+    from kavor.models.nemochonk import NemoChonkMoE
+    from kavor.utils.context import reset_context, set_context
+
+    gen = torch.Generator(device="cuda").manual_seed(12)
+    gate = torch.randn(512, 2048, dtype=torch.bfloat16, device="cuda", generator=gen) * 0.02
+    inputs = torch.randn(16, 2048, dtype=torch.bfloat16, device="cuda", generator=gen)
+    router = SimpleNamespace(
+        router_bias_space="score", gate_weight=gate, scoring_func="sigmoid",
+        router_biases=torch.zeros(512, dtype=torch.float32, device="cuda"),
+        top_k=10, routed_scaling_factor=1.0, _stable_decode_router=True,
+    )
+    set_context(False)
+    try:
+        ids, weights = NemoChonkMoE._route(router, inputs)
+        for rows in (1, 3, 6, 8, 15):
+            actual_ids, actual_weights = NemoChonkMoE._route(router, inputs[:rows])
+            torch.testing.assert_close(actual_ids, ids[:rows], rtol=0, atol=0)
+            torch.testing.assert_close(actual_weights, weights[:rows], rtol=0, atol=0)
+        set_context(False, context_lens=torch.tensor([12, 12, 0, 0], device="cuda"))
+        padded_ids, padded_weights = NemoChonkMoE._route(router, inputs[:4])
+        torch.testing.assert_close(padded_ids[:2], ids[:2], rtol=0, atol=0)
+        torch.testing.assert_close(padded_ids[2:], ids[:1].expand(2, -1), rtol=0, atol=0)
+        torch.testing.assert_close(padded_weights[:2], weights[:2], rtol=0, atol=0)
+    finally:
+        reset_context()
+
+
+def test_decode_padding_leaves_recurrent_state_untouched():
+    from kavor.kernels.attention.causal_conv1d import causal_conv1d_update_inplace
+    from kavor.kernels.attention.gdp import gdp_decode_fused
+
+    def bf16(*shape):
+        return torch.randn(*shape, dtype=torch.bfloat16, device="cuda")
+
+    active = torch.tensor([1, 0, 1, 0], dtype=torch.int32, device="cuda")
+    live = active > 0
+    slots = torch.arange(4, dtype=torch.int32, device="cuda")
+    state = torch.randn(4, 2, 32, 32, dtype=torch.float32, device="cuda")
+    conv_state = bf16(4, 128, 2)
+    q, k, v, decay, beta = bf16(4, 2, 32), bf16(4, 2, 2, 32), bf16(4, 2, 2, 32), bf16(4, 2), bf16(4, 2, 2)
+    a_log = torch.rand(2, dtype=torch.float32, device="cuda")
+    dt_bias = torch.rand_like(a_log)
+    x, weight = bf16(4, 128), bf16(128, 3)
+
+    def gdp(pool, rows=None):
+        return gdp_decode_fused(q, k, v, decay, beta, a_log, dt_bias, None,
+                                pool, slots, 0.2, active_rows=rows)
+
+    def conv(pool, rows=None):
+        return causal_conv1d_update_inplace(x, pool, slots, weight, active_rows=rows)
+
+    for update, initial in ((gdp, state), (conv, conv_state)):
+        full_state, masked_state = initial.clone(), initial.clone()
+        expected = update(full_state)
+        actual = update(masked_state, active)
+        torch.testing.assert_close(actual[live], expected[live], rtol=0, atol=0)
+        torch.testing.assert_close(masked_state[live], full_state[live], rtol=0, atol=0)
+        torch.testing.assert_close(masked_state[~live], initial[~live], rtol=0, atol=0)
+        assert torch.count_nonzero(actual[~live]).item() == 0
+
+
 def test_mxfp8_linear_matches_dequant_reference():
     from kavor.kernels.fp8.mxfp8 import (
         dequantize_mxfp8_weight, mxfp8_w8a16_linear, quantize_weight_to_mxfp8,

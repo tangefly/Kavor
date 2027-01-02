@@ -1,4 +1,5 @@
 from collections import deque
+from itertools import islice
 
 from kavor.config import Config, normalize_eos_token_ids
 from kavor.engine.block_manager import BlockManager
@@ -21,6 +22,11 @@ class Scheduler:
         self.decode_steps_per_prefill = int(
             getattr(config, "decode_steps_per_prefill", 0) or 0)
         self._decode_steps_left = 0
+        self._direct_expert_offload = (
+            getattr(config, "expert_offload", False)
+            and getattr(config, "expert_offload_mode", None) == "direct")
+        self._initial_prefill_end: int | None = None
+        self.decode_graph_batch_target = 0
         eos_ids = normalize_eos_token_ids(getattr(config, "eos_token_ids", ()))
         if not eos_ids and getattr(config, "eos", -1) >= 0:
             eos_ids = [int(config.eos)]
@@ -89,6 +95,22 @@ class Scheduler:
         if self.disable_kv_cache:
             return self.schedule_cacheless()
         if self.config.has_linear_attention:
+            if self._direct_expert_offload:
+                pending = min(len(self.waiting) + len(self.running), self.max_num_seqs)
+                if not self.running and not any(s.num_completion_tokens for s in self.waiting):
+                    self.decode_graph_batch_target = pending
+                else:
+                    # Keep a cohort's graph shape as early requests finish.
+                    self.decode_graph_batch_target = max(self.decode_graph_batch_target, pending)
+            if not self.running and self._direct_expert_offload:
+                self._initial_prefill_end = None
+                if self.decode_steps_per_prefill > 1 and len(self.waiting) >= 4:
+                    cohort = list(islice(self.waiting, min(16, self.max_num_seqs)))
+                    short_prompt = min(self.max_num_batched_tokens, 2048)
+                    if len(cohort) >= 4 and all(
+                            seq.num_completion_tokens == 0 and seq.num_tokens <= short_prompt
+                            for seq in cohort):
+                        self._initial_prefill_end = cohort[-1].seq_id
             return self.schedule_linear_attention()
         else:
             return self.schedule_full_attention()
@@ -138,6 +160,14 @@ class Scheduler:
         if scheduled_seqs and self.decode_steps_per_prefill > 0 and (
                 self.running or self.waiting):
             self._decode_steps_left = self.decode_steps_per_prefill
+            if self._initial_prefill_end is not None:
+                if (self.waiting and self.waiting[0].seq_id <= self._initial_prefill_end
+                        and len(self.running) < self.max_num_seqs):
+                    # Keep one decode step between chunks while forming the
+                    # initial batch. Later arrivals use the configured quantum.
+                    self._decode_steps_left = 1
+                else:
+                    self._initial_prefill_end = None
         return scheduled_seqs, True
 
     def _maybe_disable_spec(self):

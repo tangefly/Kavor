@@ -37,11 +37,16 @@ def _causal_conv1d_update_kernel(
     HAS_BIAS: tl.constexpr,
     ACT: tl.constexpr,
     ROUND_ACT: tl.constexpr,
+    active_rows=None,
 ):
     i_n = tl.program_id(0)
     i_c = tl.program_id(1)
     c = i_c * BC + tl.arange(0, BC)
     mask_c = c < C
+    if active_rows is not None:
+        if tl.load(active_rows + i_n) <= 0:
+            tl.store(o_ptr + i_n * stride_o_b + c, 0.0, mask=mask_c)
+            return
     # int64:状态池可超 2^31 元素
     idx = tl.load(state_indices + i_n * stride_idx).to(tl.int64)
     p_s = state_ptr + idx * stride_state_slot + c * (K - 1)
@@ -85,6 +90,8 @@ def causal_conv1d_update_inplace(
     bias: torch.Tensor | None = None,
     activation: str | None = "silu",
     round_before_act: bool = True,
+    *,
+    active_rows: torch.Tensor | None = None,
 ):
     """decode 单步:输入 [B, C],状态在池内原地前移,返回卷积输出 [B, C]。"""
     B, C = x.shape
@@ -94,6 +101,8 @@ def causal_conv1d_update_inplace(
     has_bias = bias is not None
     if bias is None:
         bias = x  # HAS_BIAS=False: pointer is never read
+    if active_rows is not None:
+        active_rows = active_rows.contiguous()
     o = torch.empty((B, C), dtype=x.dtype, device=x.device)
     BC = 128
     _causal_conv1d_update_kernel[(B, triton.cdiv(C, BC))](
@@ -104,6 +113,7 @@ def causal_conv1d_update_inplace(
         HAS_BIAS=has_bias,
         ACT=activation is not None,
         ROUND_ACT=round_before_act,
+        active_rows=active_rows,
         num_warps=1, num_stages=2,
     )
     return o

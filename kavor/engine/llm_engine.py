@@ -185,7 +185,7 @@ class LLMEngine:
         kv_ops = self.scheduler.take_kv_offload_ops()
         forward_start = perf_counter()
         token_ids = self.model_runner.call(
-            "run", scheduled_seqs, is_prefill, kv_ops)
+            "run", scheduled_seqs, is_prefill, kv_ops, self.scheduler.decode_graph_batch_target)
         forward_time = perf_counter() - forward_start
         self.scheduler.commit_kv_offload_ops()
         if is_prefill:
@@ -274,7 +274,7 @@ class LLMEngine:
         forward = perf_counter()
         kv_ops = self.scheduler.take_kv_offload_ops()
         token_ids = self.model_runner.call(
-            "run", scheduled_seqs, is_prefill, kv_ops)
+            "run", scheduled_seqs, is_prefill, kv_ops, self.scheduler.decode_graph_batch_target)
         self.scheduler.commit_kv_offload_ops()
         forward_time = perf_counter() - forward
         if is_prefill:

@@ -214,6 +214,7 @@ if HAS_TRITON:
         K: tl.constexpr, V: tl.constexpr,
         BLOCK_K: tl.constexpr, BLOCK_V: tl.constexpr,
         HAS_LOWER: tl.constexpr,
+        active_rows=None,
     ):
         """Decode without materializing decay/beta: reads bf16 projections."""
         pid = tl.program_id(0).to(tl.int64)
@@ -224,6 +225,10 @@ if HAS_TRITON:
         ov = tl.arange(0, BLOCK_V)
         mk = ok < K
         mv = ov < V
+        if active_rows is not None:
+            if tl.load(active_rows + n) <= 0:
+                tl.store(out_ptr + pid * V + ov, 0.0, mask=mv)
+                return
         mkv = mk[:, None] & mv[None, :]
 
         slot = tl.load(state_indices_ptr + n * stride_idx).to(tl.int64)
@@ -464,18 +469,28 @@ def gdp_decode_fused(
     state_pool: torch.Tensor,
     state_indices: torch.Tensor,
     scale: float,
+    *,
+    active_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Single-token decode fusing decay/beta projection post-processing.
 
     q: [B, H, K]; k: [B, H, n, K]; v: [B, H, n, V];
     decay_in: [B, H] bf16 projection output; beta_logits: [B, H, n] bf16;
     a_log/dt_bias: [H] fp32; state_pool [..., H, K, V] fp32 strided view.
+    Nonpositive entries in active_rows mark padding, with zero output and
+    no state update.
     """
     B, H, n, K = k.shape
     V = v.shape[-1]
     if not (HAS_TRITON and q.is_cuda):
         g = compute_log_decay(a_log, decay_in, dt_bias, lower_bound)
         beta = torch.sigmoid(beta_logits.float())
+        if active_rows is not None:
+            active = active_rows > 0
+            out = q.new_zeros((B, H, V))
+            out[active] = _torch_decode(q[active], k[active], v[active], g[active],
+                                        beta[active], state_pool, state_indices[active], scale)
+            return out
         return _torch_decode(q, k, v, g, beta, state_pool, state_indices, scale)
     out = torch.empty(B, H, V, dtype=q.dtype, device=q.device)
     if B == 0:
@@ -488,6 +503,8 @@ def gdp_decode_fused(
         beta_logits = beta_logits.contiguous()
     if decay_in.stride(-1) != 1:
         decay_in = decay_in.contiguous()
+    if active_rows is not None:
+        active_rows = active_rows.contiguous()
     BK = triton.next_power_of_2(K)
     BV = triton.next_power_of_2(V)
     _gdp_decode_raw_kernel[(B * H,)](
@@ -499,6 +516,7 @@ def gdp_decode_fused(
         state_pool.stride(0), state_indices.stride(0),
         H=H, N=n, K=K, V=V, BLOCK_K=BK, BLOCK_V=BV,
         HAS_LOWER=lower_bound is not None,
+        active_rows=active_rows,
         num_warps=4, num_stages=2,
     )
     return out

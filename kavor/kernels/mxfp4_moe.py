@@ -998,17 +998,14 @@ def mxfp4_fused_moe_direct(
         force_grouped=force_grouped)
     heat = getattr(cache, "heat", None)
     if heat is not None:
-        ids_flat = plan.ids_flat
-        if ids_flat is None:
-            ids_flat = topk_ids.reshape(-1).contiguous()
-        _mxfp4_heat_kernel[(triton.cdiv(num_slots, 128),)](
-            ids_flat, heat, num_slots, cache.num_experts, BLOCK=128,
+        # A grouped tile reads the expert weights once for all of its rows.
+        # Count weight accesses so prefill repetition does not inflate heat.
+        loads = plan.ids_flat if plan.route_path else plan.expert_ids
+        _mxfp4_heat_kernel[(triton.cdiv(loads.numel(), 128),)](
+            loads, heat, loads.numel(), cache.num_experts, BLOCK=128,
             num_warps=4)
-    # GPU-resident/cached experts use the fully vectorized slot-map kernel;
-    # host-resident experts use the zero-copy pointer-table kernel (its table
-    # has 0 for GPU experts so those blocks/routes return immediately).
-    launch_mxfp4_moe_wave(
-        plan, w1, s1, w2, s2, expert_slot_map=cache.slot_map)
+    # Use the same arithmetic for both addresses so moving an expert between
+    # host memory and a GPU slot cannot change the result.
     launch_mxfp4_moe_wave(
         plan, w1, s1, w2, s2, pointer_tables=cache.pointer_tables)
     return finish_mxfp4_moe_plan(plan, topk_weights)

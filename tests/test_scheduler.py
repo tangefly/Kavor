@@ -590,6 +590,34 @@ def test_fair_scheduler_interleaves_prefill_and_decode_linear(make_seq, make_con
     assert prefill_seq.status == SequenceStatus.RUNNING
 
 
+def test_direct_offload_forms_initial_short_batch_without_absorbing_late_arrivals(
+        make_seq, make_config):
+    sched = linear_scheduler(
+        make_config, max_num_batched_tokens=4, decode_steps_per_prefill=3,
+        expert_offload=True, expert_offload_mode="direct")
+    seqs = [make_seq([i] * 4, max_tokens=12) for i in range(1, 5)]
+    for seq in seqs:
+        sched.add(seq)
+
+    for index, seq in enumerate(seqs):
+        batch, is_prefill = sched.schedule()
+        assert is_prefill and batch == [seq]
+        sched.postprocess(batch, [5], True)
+        if index == 0:
+            late = make_seq([9] * 4, max_tokens=12)
+            sched.add(late)
+        if index < len(seqs) - 1:
+            batch, is_prefill = sched.schedule()
+            assert not is_prefill and batch == seqs[:index + 1]
+            sched.postprocess(batch, [5] * len(batch), False)
+
+    for _ in range(3):
+        batch, is_prefill = sched.schedule()
+        assert not is_prefill and batch == seqs
+        sched.postprocess(batch, [5] * len(batch), False)
+    assert sched.schedule() == ([late], True)
+
+
 def test_fair_scheduler_interleaves_prefill_and_decode_full(make_seq, make_config):
     sched = Scheduler(make_config(
         max_num_batched_tokens=4, num_kvcache_blocks=64,

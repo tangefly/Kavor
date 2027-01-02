@@ -661,6 +661,7 @@ class ExpertCache:
         adapt_margin: float = 1.5,
         adapt_min_heat: float = 1.0,
         record_heat: bool | None = None,
+        direct_heat: torch.Tensor | None = None,
     ):
         if policy not in ("lru", "adaptive", "static"):
             raise ValueError(f"unsupported expert cache policy: {policy!r}")
@@ -762,8 +763,8 @@ class ExpertCache:
             (self.num_experts,), -1, dtype=torch.int32, device=self.device
         )
         self._route_host: torch.Tensor | None = None
-        # Direct-mode kernels read the slot-map and pinned-host addresses
-        # from separate rows of a single stable device buffer.
+        # Keep the slot map and each expert's current weight addresses in one
+        # stable device buffer so CUDA graphs can replay after cache moves.
         self.pointer_tables: dict[str, torch.Tensor] | None = None
         self._ptr_table_host: torch.Tensor | None = None
         self._ptr_table_device: torch.Tensor | None = None
@@ -797,7 +798,7 @@ class ExpertCache:
             self.slot_map, *pointer_rows = self._ptr_table_device.unbind()
             self.pointer_tables = dict(zip(store.specs, pointer_rows))
             if self.record_heat:
-                self.heat = torch.zeros(
+                self.heat = direct_heat if direct_heat is not None else torch.zeros(
                     self.num_experts, dtype=torch.float32, device=self.device)
             self.refresh_pointer_tables()
 
@@ -807,7 +808,7 @@ class ExpertCache:
         *,
         changed_experts: Sequence[int] | None = None,
     ) -> None:
-        """Update the direct-mode slot map and host addresses in one copy.
+        """Update the direct-mode slots and GPU or pinned-host addresses.
 
         ``stream`` defaults to the current stream; callers that mutate slots
         on a background copy stream must issue the table copy after the slot
@@ -818,12 +819,19 @@ class ExpertCache:
         if host is None or device is None:
             return
         experts = changed_experts if changed_experts is not None else range(self.num_experts)
-        pointer_rows = tuple(zip(self.store.specs, self._ptr_table_rows[1:]))
+        pointer_rows = [
+            (name, values, tensor.data_ptr(), tensor.stride(0) * tensor.element_size())
+            for (name, tensor), values in zip(self.slot_tensors.items(), self._ptr_table_rows[1:])
+        ]
         for expert in experts:
-            on_host = (self.slot_of_expert[expert] < 0
-                       and self.store.has_expert(expert))
-            for name, values in pointer_rows:
-                values[expert] = self.store.component_ptr(expert, name) if on_host else 0
+            slot = self.slot_of_expert[expert]
+            if slot >= 0:
+                for _, values, base, stride in pointer_rows:
+                    values[expert] = base + slot * stride
+            else:
+                stored = self.store.has_expert(expert)
+                for name, values, _, _ in pointer_rows:
+                    values[expert] = self.store.component_ptr(expert, name) if stored else 0
         host.copy_(torch.tensor(self._ptr_table_rows, dtype=torch.int64, device="cpu"))
         if stream is not None:
             with torch.cuda.stream(stream):
@@ -1664,6 +1672,15 @@ def setup_expert_offload(
     record_heat = (
         policy == "adaptive"
         or bool(getattr(config, "expert_profile_save", None)))
+    # All direct caches on this rank can share one heat snapshot transfer.
+    heat_pool = heat_host = None
+    heat_views = (None,) * len(pending)
+    if (offload_mode == "direct" and policy == "adaptive" and dev.type == "cuda"
+            and len(pending) == len(modules)):
+        sizes = [module.expert_store.num_experts for module in pending]
+        heat_pool = torch.zeros(sum(sizes), dtype=torch.float32, device=dev)
+        heat_host = torch.empty(sum(sizes), dtype=torch.float32, device="cpu", pin_memory=True)
+        heat_views = heat_pool.split(sizes)
     total_host = 0
     total_gpu = 0
     backing_types: set[str] = set()
@@ -1683,7 +1700,7 @@ def setup_expert_offload(
                 adapt_decay=adapt_decay, adapt_swaps=adapt_swaps,
                 adapt_burst_swaps=adapt_burst_swaps,
                 adapt_margin=adapt_margin, adapt_min_heat=adapt_min_heat,
-                record_heat=record_heat,
+                record_heat=record_heat, direct_heat=heat_views[idx],
             )
             preload_range = (
                 plan.preload_ids if plan.preload_ids else range(min(
@@ -1698,7 +1715,7 @@ def setup_expert_offload(
                 adapt_decay=adapt_decay, adapt_swaps=adapt_swaps,
                 adapt_burst_swaps=adapt_burst_swaps,
                 adapt_margin=adapt_margin, adapt_min_heat=adapt_min_heat,
-                record_heat=record_heat,
+                record_heat=record_heat, direct_heat=heat_views[idx],
             )
             preload_range = range(min(num_slots, store.num_experts))
         if profile is not None and idx < len(profile):
@@ -1742,7 +1759,10 @@ def setup_expert_offload(
             "/".join(sorted(backing_types)), total_gpu / 2**30, policy,
             offload_mode, cpu_threads, graph_note,
         )
-    return [m.expert_cache for m in modules]
+    caches = [m.expert_cache for m in modules]
+    if heat_pool is not None:
+        model._direct_expert_heat = (heat_pool, heat_host, tuple(caches))
+    return caches
 
 
 def reset_expert_offload_stats(model: nn.Module) -> None:
@@ -1822,6 +1842,21 @@ def wait_pending_expert_copies(model: nn.Module) -> None:
 
 def adaptive_update_experts(model: nn.Module) -> int:
     """Run one adaptive round for every layer; returns swaps applied."""
+    batched = getattr(model, "_direct_expert_heat", None)
+    if batched is not None:
+        heat, host, caches = batched
+        host.copy_(heat, non_blocking=True)
+        heat.zero_()
+        torch.cuda.current_stream(heat.device).synchronize()
+        counts = host.tolist()
+        offset = 0
+        applied = 0
+        for cache in caches:
+            end = offset + cache.num_experts
+            applied += cache.adaptive_round(direct_delta=counts[offset:end])
+            offset = end
+        return applied
+
     caches = [
         getattr(module, "expert_cache", None)
         for module in model.modules()
