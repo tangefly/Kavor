@@ -1818,9 +1818,8 @@ class ModelRunner:
                 seq, list(range(start, start + L)), self.block_size)
             lens_cpu[base:base + L] = [start + t + 1 for t in range(L)]
             last_indices.append(base + L - 1)
-        last_t = torch.tensor(
-            last_indices, dtype=torch.int64, pin_memory=True).to(
-            dev, non_blocking=True)
+        last_t = (torch.tensor(last_indices, dtype=torch.int64, pin_memory=True).to(
+            dev, non_blocking=True) if bs > 1 else None)
         linear_slots = (None if self.cache is None
                         else self.cache.prepare_linear_slot_ids(seqs))
 
@@ -1836,21 +1835,23 @@ class ModelRunner:
             sl = self.spec_refresh_slots[:rows_key]
             ln = self.spec_refresh_context_lens[:rows_key]
             bt = self.spec_refresh_bt[width][:rows_key]
-            hi.zero_()
-            ii.zero_()
-            sl.fill_(-1)
-            ln.zero_()
+            if rows < rows_key:
+                hi[rows:].zero_()
+                ii[rows:].zero_()
+                sl[rows:].fill_(-1)
+                ln[rows:].zero_()
             for i, seq in enumerate(seqs):
                 L = int(hidden_list[i].shape[0])
                 base = i * W
                 hi[base:base + L].copy_(hidden_list[i].to(torch.bfloat16))
                 ii[base:base + L].copy_(input_list[i].to(torch.int64))
+                if L < W:
+                    hi[base + L:base + W].zero_()
+                    ii[base + L:base + W].zero_()
             sl[:rows].copy_(torch.tensor(
-                slots_cpu, dtype=torch.int32, pin_memory=True).to(
-                dev, non_blocking=True))
+                slots_cpu, dtype=torch.int32, pin_memory=True), non_blocking=True)
             ln[:rows].copy_(torch.tensor(
-                lens_cpu, dtype=torch.int32, pin_memory=True).to(
-                dev, non_blocking=True))
+                lens_cpu, dtype=torch.int32, pin_memory=True), non_blocking=True)
             bt_sig = (
                 "refresh", width, W, rows_key,
                 tuple((seq.seq_id, len(seq.block_table),
@@ -1863,10 +1864,8 @@ class ModelRunner:
                     bt_cpu.extend([row] * W)
                 while len(bt_cpu) < rows_key:
                     bt_cpu.append([-1] * width)
-                bt.fill_(-1)
                 bt.copy_(torch.tensor(
-                    bt_cpu, dtype=torch.int32, pin_memory=True).to(
-                    dev, non_blocking=True))
+                    bt_cpu, dtype=torch.int32, pin_memory=True), non_blocking=True)
                 self._spec_bt_sig["refresh"] = bt_sig
             if self.spec_refresh_linear_slots is not None and linear_slots is not None:
                 buf = self.spec_refresh_linear_slots[:bs_key]
@@ -1875,6 +1874,9 @@ class ModelRunner:
                         bs_key, -1))
                 buf[:bs].copy_(linear_slots)
             graph.replay()
+            if last_t is None:
+                last = last_indices[0]
+                return self.spec_refresh_hidden_out[last:last + 1]
             return self.spec_refresh_hidden_out[:rows].index_select(0, last_t)
 
         # Eager fallback (variable/full-width or non-graph mode).
@@ -1902,6 +1904,9 @@ class ModelRunner:
                     decode_group_size=W)
         try:
             out = self.spec.adapter.mtp_forward(hidden, input_ids, layer_idx)
+            if last_t is None:
+                last = last_indices[0]
+                return out[last:last + 1]
             return out.index_select(0, last_t)
         finally:
             reset_context()
@@ -1928,18 +1933,17 @@ class ModelRunner:
             sl = self.spec_decode_slots[:bs_key]
             ln = self.spec_decode_context_lens[:bs_key]
             bt = self.spec_decode_bt[width][:bs_key]
-            hi.zero_()
-            ii.zero_()
-            sl.fill_(-1)
-            ln.zero_()
+            if bs < bs_key:
+                hi[bs:].zero_()
+                ii[bs:].zero_()
+                sl[bs:].fill_(-1)
+                ln[bs:].zero_()
             hi[:bs].copy_(hidden.to(torch.bfloat16).contiguous())
             ii[:bs].copy_(input_ids.to(dev).to(torch.int64).contiguous())
             sl[:bs].copy_(torch.tensor(
-                slots, dtype=torch.int32, pin_memory=True).to(
-                dev, non_blocking=True))
+                slots, dtype=torch.int32, pin_memory=True), non_blocking=True)
             ln[:bs].copy_(torch.tensor(
-                context_lens, dtype=torch.int32, pin_memory=True).to(
-                dev, non_blocking=True))
+                context_lens, dtype=torch.int32, pin_memory=True), non_blocking=True)
             bt_sig = (
                 "decode", width, bs_key,
                 tuple((seq.seq_id, len(seq.block_table),
@@ -2067,7 +2071,7 @@ class ModelRunner:
     @torch.inference_mode()
     def _spec_verify_forward(self, seqs, W, input_ids, positions, slot_mapping,
                              context_lens, cu_q, cu_k, linear_slots,
-                             block_tables_expanded, dev):
+                             block_tables_expanded, dev, *, draft_tokens=None):
         if self.expert_offload:
             wait_pending_expert_copies(self.model)
         bs = len(seqs)
@@ -2086,22 +2090,21 @@ class ModelRunner:
             sl = self.spec_verify_slots[:rows_key]
             ln = self.spec_verify_context_lens[:rows_key]
             bt = self.spec_verify_bt[width][:rows_key]
-            inp.zero_()
-            pos.zero_()
-            sl.fill_(-1)
-            ln.zero_()
-            inp[:rows].copy_(torch.tensor(
-                input_ids, dtype=torch.int64, pin_memory=True).to(
-                dev, non_blocking=True))
+            if rows < rows_key:
+                inp[rows:].zero_()
+                pos[rows:].zero_()
+                sl[rows:].fill_(-1)
+                ln[rows:].zero_()
+            inp[:len(input_ids)].copy_(torch.tensor(
+                input_ids, dtype=torch.int64, pin_memory=True), non_blocking=True)
+            if draft_tokens is not None:
+                inp[len(input_ids):rows].copy_(draft_tokens)
             pos[:rows].copy_(torch.tensor(
-                positions, dtype=torch.int64, pin_memory=True).to(
-                dev, non_blocking=True))
+                positions, dtype=torch.int64, pin_memory=True), non_blocking=True)
             sl[:rows].copy_(torch.tensor(
-                slot_mapping, dtype=torch.int32, pin_memory=True).to(
-                dev, non_blocking=True))
+                slot_mapping, dtype=torch.int32, pin_memory=True), non_blocking=True)
             ln[:rows].copy_(torch.tensor(
-                context_lens, dtype=torch.int32, pin_memory=True).to(
-                dev, non_blocking=True))
+                context_lens, dtype=torch.int32, pin_memory=True), non_blocking=True)
             bt_sig = (
                 "verify", width, rows_key,
                 tuple((seq.seq_id, len(seq.block_table),
@@ -2114,10 +2117,8 @@ class ModelRunner:
                     bt_cpu.extend([row] * W)
                 while len(bt_cpu) < rows_key:
                     bt_cpu.append([-1] * width)
-                bt.fill_(-1)
                 bt.copy_(torch.tensor(
-                    bt_cpu, dtype=torch.int32, pin_memory=True).to(
-                    dev, non_blocking=True))
+                    bt_cpu, dtype=torch.int32, pin_memory=True), non_blocking=True)
                 self._spec_bt_sig["verify"] = bt_sig
             if linear_slots is not None:
                 self.spec_verify_linear_slots[:bs].copy_(linear_slots)
@@ -2131,8 +2132,7 @@ class ModelRunner:
             while len(cu_k_full) < bs_key + 1:
                 cu_k_full.append(cu_k_full[-1] + W)
             self.spec_verify_cu_k[:bs_key + 1].copy_(torch.tensor(
-                cu_k_full, dtype=torch.int32, pin_memory=True).to(
-                dev, non_blocking=True))
+                cu_k_full, dtype=torch.int32, pin_memory=True), non_blocking=True)
             if self.prepare_ple_verify is not None and linear_slots is not None:
                 self.prepare_ple_verify(input_ids, bs, W, linear_slots)
             graph.replay()
@@ -2145,6 +2145,8 @@ class ModelRunner:
         input_ids_t = torch.tensor(
             input_ids, dtype=torch.int64, pin_memory=True).to(
             dev, non_blocking=True)
+        if draft_tokens is not None:
+            input_ids_t = torch.cat((input_ids_t, draft_tokens))
         positions_t = torch.tensor(
             positions, dtype=torch.int64, pin_memory=True).to(
             dev, non_blocking=True)
@@ -2197,13 +2199,18 @@ class ModelRunner:
             self.cache.copy_linear_states(seqs)
             self.cache.check_linear_states(seqs)
         old_cached = [seq.num_cached_tokens for seq in seqs]
-        drafts, draft_logits = self.spec.propose(seqs)
+        keep_drafts_on_device = (len(seqs) == 1 and seqs[0].temperature <= 0
+                                 and self.prepare_ple_verify is None)
+        drafts, draft_logits = self.spec.propose(
+            seqs, keep_drafts_on_device=keep_drafts_on_device)
 
         try:
             # Uniform suffix width across the batch (the scheduler clamps it);
             # one decode-style row per verified token lets attention/MoE use
             # the fast decode kernels and makes the forward graph-capturable.
-            seq_widths = [len(dr) + 1 for dr in drafts]
+            draft_tokens = drafts if isinstance(drafts, torch.Tensor) else None
+            seq_widths = ([draft_tokens.numel() + 1] if draft_tokens is not None
+                          else [len(dr) + 1 for dr in drafts])
             assert seq_widths and all(w == seq_widths[0] for w in seq_widths), (
                 f"speculative verify requires uniform suffix width, got {seq_widths}")
             W = seq_widths[0]
@@ -2216,9 +2223,10 @@ class ModelRunner:
             cu_k = [0]
             for i, seq in enumerate(seqs):
                 old = old_cached[i]
-                toks = [int(seq.last_token)] + [int(t) for t in drafts[i]]
                 pos = list(range(old, old + W))
-                input_ids.extend(toks)
+                input_ids.append(int(seq.last_token))
+                if draft_tokens is None:
+                    input_ids.extend(drafts[i])
                 positions.extend(pos)
                 context_lens.extend(old + t + 1 for t in range(W))
                 slot_mapping.extend(
@@ -2230,7 +2238,7 @@ class ModelRunner:
                             else self.cache.prepare_linear_slot_ids(seqs))
             hidden = self._spec_verify_forward(
                 seqs, W, input_ids, positions, slot_mapping, context_lens,
-                cu_q, cu_k, linear_slots, None, dev)
+                cu_q, cu_k, linear_slots, None, dev, draft_tokens=draft_tokens)
             logits_all_fn = getattr(self.model, "compute_logits_all", None)
             target_logits = (logits_all_fn(hidden) if logits_all_fn is not None
                              else self.model.compute_logits(hidden))
@@ -2281,9 +2289,7 @@ class ModelRunner:
                     if seq.state_block_ids:
                         for block_id in seq.state_block_ids:
                             self.cache.linear_state_len[block_id] = old + n
-            self.spec.commit_states(
-                seqs, old_cached, result.new_tokens, result.accept_lengths,
-                result.row_indices, hidden)
+            self.spec.commit_states(seqs, old_cached, result, hidden)
             self._maybe_adaptive_experts()
             return result.new_tokens if self.rank == 0 else None
         finally:

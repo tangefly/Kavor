@@ -84,6 +84,23 @@ modelscope download --model Qwen/Qwen3-0.6B --local_dir ~/models/Qwen3-0.6B
 
 ## 启动方法
 
+### 原版 NemoChonk Nano 95B 单请求 MTP
+
+双 32 GiB 显卡有足够空闲显存时，以下纯文本配置让专家常驻 GPU，并用原版 checkpoint 自带的 MTP 草稿层加速生成。每轮最多尝试两个草稿 token。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 kavor serve ~/models/NemoChonk-Nano-95B-A7B-Preview \
+  --served-model-name nemochonk --tp 2 --host 127.0.0.1 \
+  --language-model-only --gpu-memory-utilization 0.94 \
+  --max-model-len 66048 --max-num-batched-tokens 2048 --max-num-seqs 2 \
+  --speculative-max-batch-size 1 \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":2}'
+```
+
+需要为更多 KV 缓存腾出显存时，可加 `--cpu-offload-gb 12 --expert-offload-mode direct`。短提示词可试 `num_speculative_tokens=1`，减少草稿前向次数。
+
+活跃请求超过一条时，Kavor 会切回普通解码。加速幅度取决于草稿接受率。若应用需要逐 token 复现普通贪心解码的输出，省略 `--speculative-config`。
+
 ### NemoChonk Nano 95B IQ3_S 单文件
 
 安装 Kavor 后，直接传入 `.gguf` **文件**（不是目录）。以下配置适用于两张 32 GiB 显卡：

@@ -27,6 +27,7 @@ def _sample_partial_kernel(
     col_start,
     row_stride,
     CHUNK: tl.constexpr,
+    GREEDY: tl.constexpr = False,
 ):
     """第一阶段:每个 (row, chunk) 写一个局部 max 和它的最小下标。
 
@@ -40,18 +41,16 @@ def _sample_partial_kernel(
     """
     row = tl.program_id(0)
     chunk = tl.program_id(1)
-    temp = tl.load(temps_ptr + row)
-    seed = tl.load(seed_ptr)
-
     offs = chunk * CHUNK + tl.arange(0, CHUNK)
     mask = offs < vocab_size
-    lg = tl.load(logits_ptr + row.to(tl.int64) * vocab_size + offs,
-                 mask=mask, other=-float("inf")).to(tl.float32)
-    if temp > 0.0:
-        u = tl.rand(seed, offs + col_start + row * row_stride)
-        val = lg / temp + (-tl.log(-tl.log(u)))
-    else:
-        val = lg
+    val = tl.load(logits_ptr + row.to(tl.int64) * vocab_size + offs,
+                  mask=mask, other=-float("inf")).to(tl.float32)
+    if not GREEDY:
+        temp = tl.load(temps_ptr + row)
+        if temp > 0.0:
+            seed = tl.load(seed_ptr)
+            u = tl.rand(seed, offs + col_start + row * row_stride)
+            val = val / temp + (-tl.log(-tl.log(u)))
 
     chunk_max = tl.max(val, axis=0)
     chunk_idx = tl.min(tl.where(val == chunk_max, offs, vocab_size), axis=0) + col_start
@@ -174,8 +173,7 @@ def _sample_reduce_kernel(
 
 @triton.jit
 def _sample_tp_reduce_kernel(
-    vals_ptr,
-    idxs_ptr,
+    candidates_ptr,
     out_ptr,
     rows,
     TP: tl.constexpr,
@@ -183,15 +181,16 @@ def _sample_tp_reduce_kernel(
 ):
     """第三阶段(仅 TP>1):在 rank 候选里取全局 max。
 
-    ``all_gather`` 的结果是 rank-major 的 ``[TP * rows]``,rank 0..TP-1 的词表
-    分片正好按列号升序排列;平局取 rank 号最小的那个,与不分片时"平局取最小
-    下标"逐位一致。
+    Each rank contributes consecutive rows of FP32 value bits and int32 token
+    IDs. Vocabulary shards are ordered by rank, so ties favor the earliest ID.
     """
     row = tl.program_id(0)
     kk = tl.arange(0, BLOCK_TP)
     mask = kk < TP
-    vals = tl.load(vals_ptr + kk * rows + row, mask=mask, other=-float("inf"))
-    idxs = tl.load(idxs_ptr + kk * rows + row, mask=mask, other=0)
+    base = candidates_ptr + (kk * 2) * rows + row
+    bits = tl.load(base, mask=mask, other=0)
+    vals = tl.where(mask, bits.to(tl.float32, bitcast=True), -float("inf"))
+    idxs = tl.load(base + rows, mask=mask, other=0)
     best = tl.max(vals, 0)
     first = tl.min(tl.where(vals == best, kk, TP), 0)
     idx = tl.sum(tl.where(kk == first, idxs, 0), 0)
@@ -374,7 +373,7 @@ class Sampler(nn.Module):
     def _sample_local(
         self,
         logits: torch.Tensor,
-        temperatures: torch.Tensor,
+        temperatures: torch.Tensor | None,
         out: torch.Tensor | None,
         *,
         tp_size: int,
@@ -384,36 +383,45 @@ class Sampler(nn.Module):
         rows, local_vocab = logits.shape
         if out is None:
             out = torch.empty(rows, dtype=torch.int64, device=logits.device)
-        assert logits.is_contiguous() and temperatures.is_contiguous()
+        assert logits.is_contiguous()
+        assert temperatures is None or temperatures.is_contiguous()
 
         num_chunks = (local_vocab + _CHUNK - 1) // _CHUNK
         vals = torch.empty((rows, num_chunks), dtype=torch.float32, device=logits.device)
         idxs = torch.empty((rows, num_chunks), dtype=torch.int32, device=logits.device)
         _sample_partial_kernel[(rows, num_chunks)](
-            logits, temperatures, self.seed, vals, idxs,
+            logits, self.seed if temperatures is None else temperatures,
+            self.seed, vals, idxs,
             local_vocab, num_chunks, vocab_start, row_stride,
-            CHUNK=_CHUNK, num_warps=4)
+            CHUNK=_CHUNK, GREEDY=temperatures is None, num_warps=4)
 
-        best_val = torch.empty(rows, dtype=torch.float32, device=logits.device)
         if tp_size == 1:
+            best_val = torch.empty(rows, dtype=torch.float32, device=logits.device)
             _sample_reduce_kernel[(rows,)](
                 vals, idxs, out, best_val, num_chunks,
                 BLOCK_R=triton.next_power_of_2(num_chunks), num_warps=1)
             return out
 
-        best_idx = torch.empty(rows, dtype=torch.int32, device=logits.device)
+        candidates = torch.empty((2, rows), dtype=torch.int32, device=logits.device)
+        best_val = candidates[0].view(torch.float32)
+        best_idx = candidates[1]
         _sample_reduce_kernel[(rows,)](
             vals, idxs, best_idx, best_val, num_chunks,
             BLOCK_R=triton.next_power_of_2(num_chunks), num_warps=1)
-        all_val = best_val.new_empty(rows * tp_size)
-        all_idx = best_idx.new_empty(rows * tp_size)
-        _all_gather_into_tensor(all_val, best_val)
-        _all_gather_into_tensor(all_idx, best_idx)
+        gathered = candidates.new_empty((2 * tp_size, rows))
+        _all_gather_into_tensor(gathered, candidates)
         _sample_tp_reduce_kernel[(rows,)](
-            all_val, all_idx, out, rows,
+            gathered, out, rows,
             TP=tp_size, BLOCK_TP=triton.next_power_of_2(tp_size),
             num_warps=1)
         return out
+
+    def greedy(self, logits: torch.Tensor) -> torch.Tensor:
+        """Sample known greedy rows directly from the vocabulary shards."""
+        self.seed.add_(1)
+        return self._sample_local(
+            logits, None, None, tp_size=self.tp_size, vocab_start=self.vocab_start,
+            row_stride=self.total_vocab_size or logits.shape[1])
 
     def forward(
         self,

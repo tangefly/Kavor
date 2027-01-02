@@ -9,6 +9,40 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="需要 CUDA")
 
 
+@pytest.mark.parametrize("predictions", [[0, 2, 3], [1, 0, 3], [1, 2, 3]])
+def test_single_greedy_device_drafts_match_host_verification(predictions):
+    from kavor.spec_decode.engine import SpeculativeEngine
+
+    engine = SpeculativeEngine.__new__(SpeculativeEngine)
+    engine.runner = SimpleNamespace(_penalty_active=lambda seq: False)
+    engine.states = {}
+    seqs = [SimpleNamespace(seq_id=17, temperature=0, top_p=1, top_k=0)]
+    logits = torch.zeros((3, 4), device="cuda")
+    logits[range(3), predictions] = 1.0
+    host = engine.verify(seqs, [[1, 2]], {}, logits, [5])
+    device = engine.verify(seqs, torch.tensor([1, 2], device="cuda"), {}, logits, [5])
+    assert device.new_tokens == host.new_tokens
+    assert device.accept_lengths == host.accept_lengths
+    hidden = torch.randn(3, 8, device="cuda")
+    engine.commit_states(seqs, [5], device, hidden)
+    state = engine.states[17]
+    torch.testing.assert_close(state.hidden, hidden.index_select(0, host.row_indices))
+    assert state.input_ids.tolist() == host.new_tokens[0]
+
+
+def test_direct_greedy_sampler_preserves_chunk_ties_and_seed():
+    from kavor.kernels.sampler import Sampler
+
+    logits = torch.full((2, 2050), -1.0, device="cuda", dtype=torch.bfloat16)
+    logits[0, [3, 2049]] = 1.0
+    logits[1, 2048] = 2.0
+    sampler = Sampler()
+    expected = sampler(logits, torch.zeros(2, device="cuda"))
+    result = sampler.greedy(logits)
+    assert result.tolist() == expected.tolist() == [3, 2048]
+    assert sampler.seed.item() == 2
+
+
 def test_residual_sampling_distribution():
     from kavor.spec_decode.sampler import sample_residual_rows
 

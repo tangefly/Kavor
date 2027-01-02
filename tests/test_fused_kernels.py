@@ -157,11 +157,11 @@ def _merge_candidates(cands, rows):
 
     from kavor.kernels.sampler import _sample_tp_reduce_kernel
 
-    all_val = torch.stack([c[0] for c in cands], 0).reshape(-1)
-    all_idx = torch.stack([c[1] for c in cands], 0).reshape(-1)
-    out = torch.empty(rows, dtype=torch.int64, device=all_val.device)
+    gathered = torch.stack([torch.stack((val.view(torch.int32), idx))
+                            for val, idx in cands]).view(-1, rows)
+    out = torch.empty(rows, dtype=torch.int64, device=gathered.device)
     _sample_tp_reduce_kernel[(rows,)](
-        all_val, all_idx, out, rows,
+        gathered, out, rows,
         TP=len(cands), BLOCK_TP=triton.next_power_of_2(len(cands)), num_warps=1)
     return out
 

@@ -24,8 +24,16 @@ from .sampler import (
 @dataclass
 class VerifyResult:
     new_tokens: list[list[int]]
-    row_indices: torch.Tensor
+    row_indices: torch.Tensor | None
     accept_lengths: list[int]
+    device_tokens: torch.Tensor | None = None
+
+
+def _greedy_accepted_tokens(drafts: list[int], predictions: list[int]) -> list[int]:
+    accepted = 0
+    while accepted < len(drafts) and drafts[accepted] == predictions[accepted]:
+        accepted += 1
+    return predictions[:accepted + 1]
 
 
 class SpeculativeEngine:
@@ -141,6 +149,8 @@ class SpeculativeEngine:
 
     def _sample_draft_rows(self, logits: torch.Tensor, seqs,
                            tensors: dict | None = None) -> torch.Tensor:
+        if all(seq.temperature <= 0 for seq in seqs):
+            return self.runner.sampler.greedy(logits)
         if tensors is None:
             tensors = self._prepare_sample_cached(seqs)
         return self.runner.sampler(
@@ -154,12 +164,15 @@ class SpeculativeEngine:
         )
 
     @torch.inference_mode()
-    def propose(self, seqs: list) -> tuple[list[list[int]], dict]:
+    def propose(
+        self, seqs: list, *, keep_drafts_on_device: bool = False,
+    ) -> tuple[list[list[int]] | torch.Tensor, dict]:
         """Refresh MTP context for all seqs and draft up to K tokens per seq.
 
         Returns ``(draft_tokens, draft_logits)`` where ``draft_logits`` maps
         seq_id -> ``[K_i, V_local]`` local-shard logits for stochastic
-        verification. (Greedy rows do not need cached proposal logits.)
+        verification. A single greedy sequence can keep its draft IDs on
+        device until the target completes verification.
         """
         drafts: list[list[int]] = [[] for _ in seqs]
         # Per-step logits row views; upstream copies them into a stacked
@@ -211,7 +224,8 @@ class SpeculativeEngine:
             state_backup = snap_fn(slots)
         # Sampling parameters are constant across all recursive draft steps of
         # this proposal (and usually across steps); reuse cached GPU tensors.
-        active_tensors = self._prepare_sample_cached(active_seqs)
+        active_tensors = (self._prepare_sample_cached(active_seqs)
+                          if any(seq.temperature > 0 for seq in active_seqs) else None)
         v_local = None
         # Per-seq draft token storage (GPU scalars) and slot position cursor.
         token_rows: dict[int, list[torch.Tensor]] = {
@@ -291,6 +305,10 @@ class SpeculativeEngine:
         finally:
             if state_backup is not None and restore_fn is not None:
                 restore_fn(state_backup)
+
+        if keep_drafts_on_device:
+            assert len(seqs) == 1 and seqs[0].temperature <= 0
+            return torch.cat(token_rows[seqs[0].seq_id]).to(torch.int64), draft_logits
 
         # One D2H sync for all drafted tokens across all seqs.
         flat_tokens = []
@@ -440,10 +458,17 @@ class SpeculativeEngine:
         )
 
     @torch.inference_mode()
-    def verify(self, seqs: list, drafts: list[list[int]],
+    def verify(self, seqs: list, drafts: list[list[int]] | torch.Tensor,
                draft_logits: dict, target_logits: torch.Tensor,
                old_cached: list[int]) -> VerifyResult:
         """Accept/reject drafts and return accepted output tokens per seq."""
+        if isinstance(drafts, torch.Tensor):
+            predictions = sharded_argmax(target_logits, target_logits.shape[1])
+            k = drafts.numel()
+            tokens = torch.cat((drafts, predictions)).tolist()
+            accepted = _greedy_accepted_tokens(tokens[:k], tokens[k:])
+            n = len(accepted)
+            return VerifyResult([accepted], None, [n], predictions[:n])
         if self._fast_minp_verify_eligible(seqs, drafts, draft_logits):
             return self._verify_minp_single(
                 seqs[0], drafts[0], draft_logits[seqs[0].seq_id],
@@ -480,21 +505,19 @@ class SpeculativeEngine:
             for i in greedy_idxs:
                 base = row_bases[i]
                 rows.extend(range(base, base + len(drafts[i]) + 1))
-            row_idx = torch.tensor(rows, dtype=torch.long,
-                                   device=target_logits.device)
-            argmax = sharded_argmax(
-                target_logits.index_select(0, row_idx),
-                target_logits.shape[1]).tolist()
+            greedy_logits = target_logits
+            if len(rows) != acc:
+                row_idx = torch.tensor(rows, dtype=torch.long,
+                                       device=target_logits.device)
+                greedy_logits = target_logits.index_select(0, row_idx)
+            argmax = sharded_argmax(greedy_logits, target_logits.shape[1]).tolist()
             pos = 0
             for i in greedy_idxs:
                 k = len(drafts[i])
                 am = argmax[pos:pos + k + 1]
                 pos += k + 1
-                a = 0
-                while a < k and drafts[i][a] == am[a]:
-                    a += 1
-                new_tokens[i] = drafts[i][:a] + [am[a]]
-                accept_lengths[i] = a + 1
+                new_tokens[i] = _greedy_accepted_tokens(drafts[i], am)
+                accept_lengths[i] = len(new_tokens[i])
 
         # ---- stochastic verification (probability-ratio rejection) ----
         if stoch_idxs:
@@ -641,14 +664,17 @@ class SpeculativeEngine:
             accept_lengths=accept_lengths,
         )
 
-    def commit_states(self, seqs, old_cached: list[int],
-                      new_tokens: list[list[int]], accept_lengths: list[int],
-                      row_indices: torch.Tensor,
+    def commit_states(self, seqs, old_cached: list[int], result: VerifyResult,
                       target_hidden: torch.Tensor) -> None:
-        selected = target_hidden.index_select(0, row_indices)
+        if result.device_tokens is not None:
+            hidden = target_hidden[:result.accept_lengths[0]].clone().contiguous()
+            self.set_state(seqs[0].seq_id, hidden, result.device_tokens, old_cached[0])
+            return
+        assert result.row_indices is not None
+        selected = target_hidden.index_select(0, result.row_indices)
         offset = 0
         for seq, old_c, toks, n in zip(
-                seqs, old_cached, new_tokens, accept_lengths):
+                seqs, old_cached, result.new_tokens, result.accept_lengths):
             hidden = selected[offset:offset + n].clone().contiguous()
             offset += n
             tokens = torch.tensor(

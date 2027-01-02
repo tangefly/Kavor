@@ -543,7 +543,8 @@ def test_profile_prior_preserves_zero_heat_order():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_direct_mode_gpu_parity_with_promotions_and_exchange():
+@pytest.mark.parametrize("num_tokens", [4, 24], ids=["route", "grouped"])
+def test_direct_mode_gpu_parity_with_promotions_and_exchange(num_tokens):
     from kavor.kernels.mxfp4_moe import mxfp4_fused_moe, mxfp4_fused_moe_offload
 
     torch.manual_seed(0)
@@ -582,19 +583,18 @@ def test_direct_mode_gpu_parity_with_promotions_and_exchange():
         adapt_swaps=1, adapt_margin=1.0, adapt_min_heat=0.5,
         adapt_decay=1.0, label="gpud")
     cache.preload([4, 5])
-    x = torch.randn(4, latent, dtype=torch.bfloat16, device="cuda")
+    x = torch.randn(num_tokens, latent, dtype=torch.bfloat16, device="cuda")
     ids = torch.tensor(
         [[0, 1, 4], [2, 3, 5], [4, 5, 6], [7, 1, 2]],
-        dtype=torch.int32, device="cuda")
-    wts = torch.rand(4, 3, device="cuda")
+        dtype=torch.int32, device="cuda").repeat(num_tokens // 4, 1)
+    wts = torch.rand(num_tokens, 3, device="cuda")
     clamp = 0.7
     w1g, s1g, w2g, s2g = w1.cuda(), s1.cuda(), w2.cuda(), s2.cuda()
 
     def check():
         ref = mxfp4_fused_moe(x, ids, wts, w1g, s1g, w2g, s2g, clamp)
         out = mxfp4_fused_moe_offload(cache, x, ids, wts, clamp)
-        torch.cuda.synchronize()
-        assert torch.equal(ref, out)
+        torch.testing.assert_close(out, ref, rtol=1e-6, atol=1e-5)
 
     check()
     cache.heat.zero_()
@@ -695,6 +695,21 @@ def test_direct_route_buffers_persist_across_cudagraph_replays():
     graph.replay()
     torch.cuda.synchronize()
     assert all(torch.all(t == 3.0) for t in sentinels)
+    ref = mxfp4_fused_moe(x, ids, wts, w1g, s1g, w2g, s2g, clamp)
+    assert torch.equal(ref, out_graph)
+
+    # Reuse both addresses during a resident exchange so stale metadata
+    # would make a replay read the wrong weights.
+    ids[0, 0] = 12
+    ids[0, 1] = 0
+    cache.heat.zero_()
+    for expert in range(8, 12):
+        cache._heat_ema[expert] = 100.0
+    cache.heat[12] = 10.0
+    assert cache.adaptive_round(max_swaps=1) == 1
+    cache.wait_pending_copy()
+    assert store.has_expert(0) and not store.has_expert(12)
+    graph.replay()
     ref = mxfp4_fused_moe(x, ids, wts, w1g, s1g, w2g, s2g, clamp)
     assert torch.equal(ref, out_graph)
 

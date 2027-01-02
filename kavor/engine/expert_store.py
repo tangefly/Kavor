@@ -276,13 +276,11 @@ class ExpertStore:
         self.expert_ids = tuple(
             new_expert if i == old_idx else e
             for i, e in enumerate(self.expert_ids))
-        # Backing pointer for old_expert changes and new_expert loses its cache.
-        self._view_cache = {
-            k: v for k, v in self._view_cache.items()
-            if k[0] not in (old_expert, new_expert)}
+        # Only the experts sharing this blob changed addresses.
         for name in self.specs:
-            self._ptr_cache.pop((old_expert, name), None)
-            self._ptr_cache.pop((new_expert, name), None)
+            for expert in (old_expert, new_expert):
+                self._view_cache.pop((expert, name), None)
+                self._ptr_cache.pop((expert, name), None)
 
     def load_component(self, expert: int, name: str, data: torch.Tensor) -> None:
         """Copy one checkpoint tensor into the host store (CPU-side copy)."""
@@ -764,12 +762,12 @@ class ExpertCache:
             (self.num_experts,), -1, dtype=torch.int32, device=self.device
         )
         self._route_host: torch.Tensor | None = None
-        # P3 direct mode: per-expert device-side pointer tables.  Each entry is
-        # either the GPU slot address (resident/cached expert) or the pinned
-        # host address of the expert store blob (zero-copy over PCIe/UVA).
+        # Direct-mode kernels read the slot-map and pinned-host addresses
+        # from separate rows of a single stable device buffer.
         self.pointer_tables: dict[str, torch.Tensor] | None = None
-        self._ptr_table_host: dict[str, torch.Tensor] = {}
-        self._slot_ptr_base: dict[str, tuple[int, int]] = {}
+        self._ptr_table_host: torch.Tensor | None = None
+        self._ptr_table_device: torch.Tensor | None = None
+        self._ptr_table_rows: list[list[int]] = []
         self.heat: torch.Tensor | None = None
         # P3 profile prior: previous profile order used to rank zero-heat
         # experts so a short new session cannot erase learned hot experts.
@@ -785,62 +783,53 @@ class ExpertCache:
                 raise ValueError(
                     "expert_offload_mode='direct' requires pinned host expert "
                     "memory (enable --pin-host-experts and free pinned memory)")
-            self.pointer_tables = {}
-            for name, spec in store.specs.items():
-                t = self.slot_tensors[name]
+            for name, t in self.slot_tensors.items():
                 if not t.is_contiguous():
                     raise ValueError(
                         f"slot tensor {name} must be contiguous for direct mode")
-                # spec.nbytes already includes element size.
-                self._slot_ptr_base[name] = (t.data_ptr(), spec.nbytes)
-                self.pointer_tables[name] = torch.zeros(
-                    self.num_experts, dtype=torch.int64, device=self.device)
-                self._ptr_table_host[name] = torch.empty(
-                    self.num_experts, dtype=torch.int64,
-                    device="cpu", pin_memory=True)
+            shape = (1 + len(store.specs), self.num_experts)
+            self._ptr_table_device = torch.empty(
+                shape, dtype=torch.int64, device=self.device)
+            self._ptr_table_host = torch.empty(
+                shape, dtype=torch.int64, device="cpu", pin_memory=True)
+            self._ptr_table_rows = [self.slot_of_expert] + [
+                [0] * self.num_experts for _ in store.specs]
+            self.slot_map, *pointer_rows = self._ptr_table_device.unbind()
+            self.pointer_tables = dict(zip(store.specs, pointer_rows))
             if self.record_heat:
                 self.heat = torch.zeros(
                     self.num_experts, dtype=torch.float32, device=self.device)
             self.refresh_pointer_tables()
 
-    def refresh_pointer_tables(self, stream: torch.cuda.Stream | None = None) -> None:
-        """Sync host pointer tables to device after placement changes.
+    def refresh_pointer_tables(
+        self,
+        stream: torch.cuda.Stream | None = None,
+        *,
+        changed_experts: Sequence[int] | None = None,
+    ) -> None:
+        """Update the direct-mode slot map and host addresses in one copy.
 
         ``stream`` defaults to the current stream; callers that mutate slots
         on a background copy stream must issue the table copy after the slot
         copies complete on that stream.
         """
-        if self.pointer_tables is None:
+        host = self._ptr_table_host
+        device = self._ptr_table_device
+        if host is None or device is None:
             return
-        values = [0] * self.num_experts
-        for name in self.store.specs:
-            for expert in range(self.num_experts):
-                slot = self.slot_of_expert[expert]
-                if slot >= 0:
-                    # GPU-resident/cached experts are handled by the fast
-                    # slot-map kernel; pointer table entry stays zero.
-                    values[expert] = 0
-                elif self.store.has_expert(expert):
-                    values[expert] = self.store.component_ptr(expert, name)
-                else:
-                    values[expert] = 0
-            host = self._ptr_table_host[name]
-            host.copy_(torch.tensor(values, dtype=torch.int64, device="cpu"))
-            if stream is not None:
-                with torch.cuda.stream(stream):
-                    self.pointer_tables[name].copy_(host, non_blocking=True)
-            else:
-                self.pointer_tables[name].copy_(host, non_blocking=True)
-        self.refresh_slot_map(stream)
-
-    def refresh_slot_map(self, stream: torch.cuda.Stream | None = None) -> None:
+        experts = changed_experts if changed_experts is not None else range(self.num_experts)
+        pointer_rows = tuple(zip(self.store.specs, self._ptr_table_rows[1:]))
+        for expert in experts:
+            on_host = (self.slot_of_expert[expert] < 0
+                       and self.store.has_expert(expert))
+            for name, values in pointer_rows:
+                values[expert] = self.store.component_ptr(expert, name) if on_host else 0
+        host.copy_(torch.tensor(self._ptr_table_rows, dtype=torch.int64, device="cpu"))
         if stream is not None:
             with torch.cuda.stream(stream):
-                self.slot_map.copy_(torch.tensor(
-                    self.slot_of_expert, dtype=torch.int32, device="cpu"))
+                device.copy_(host, non_blocking=True)
         else:
-            self.slot_map.copy_(torch.tensor(
-                self.slot_of_expert, dtype=torch.int32, device="cpu"))
+            device.copy_(host, non_blocking=True)
 
     # ---------------- P3 adaptive tier ----------------
 
@@ -1045,7 +1034,9 @@ class ExpertCache:
                 self.stats.expert_loads += 1
                 self.stats.h2d_bytes += self.store.expert_bytes
                 applied += 1
-        self.refresh_pointer_tables(stream=stream)
+        changed_experts = [expert for hot, victim, _, _ in swaps
+                           for expert in (hot, victim)]
+        self.refresh_pointer_tables(stream=stream, changed_experts=changed_experts)
         event = torch.cuda.Event()
         event.record(stream)
         self._pending_event = event

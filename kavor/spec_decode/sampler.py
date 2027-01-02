@@ -32,25 +32,19 @@ def _tp_size() -> int:
 def sharded_argmax(logits: torch.Tensor, local_vocab: int) -> torch.Tensor:
     """Global argmax token ids for ``[R, V_local]`` fp32/bf16 logits."""
     rows = logits.shape[0]
-    if _tp_size() == 1:
+    tp = _tp_size()
+    if tp == 1:
         return logits.argmax(dim=-1).to(torch.int64)
-    vals_f = logits.float()
-    vals, idx = vals_f.max(dim=-1)
-    all_vals = vals.new_empty(rows * _tp_size())
-    all_idx = torch.empty(rows * _tp_size(), dtype=torch.int64, device=logits.device)
-    _all_gather_into_tensor(all_vals, vals.contiguous())
-    _all_gather_into_tensor(all_idx, idx.to(torch.int64).contiguous())
-    vals2 = all_vals.view(_tp_size(), rows)
-    idx2 = all_idx.view(_tp_size(), rows)
+    vals, idx = logits.max(dim=-1)
+    candidates = torch.stack((vals.float().view(torch.int32), idx.to(torch.int32)))
+    gathered = candidates.new_empty((tp * 2, rows))
+    _all_gather_into_tensor(gathered, candidates)
+    shards = gathered.view(tp, 2, rows)
     # Earliest rank wins ties: vocab shards are rank-ordered contiguous blocks,
     # so this matches global smallest-token-id tie breaking.
-    best_rank = vals2.argmax(dim=0)
-    best_val = vals2.gather(0, best_rank.unsqueeze(0)).squeeze(0)
-    best_local = idx2.gather(0, best_rank.unsqueeze(0)).squeeze(0)
-    _ = best_val
-    rank_offsets = torch.arange(
-        _tp_size(), device=logits.device, dtype=torch.int64) * local_vocab
-    return best_local + rank_offsets[best_rank]
+    best_rank = shards[:, 0].view(torch.float32).argmax(dim=0)
+    best_local = shards[:, 1].gather(0, best_rank.unsqueeze(0)).squeeze(0)
+    return best_local + best_rank * local_vocab
 
 
 def filtered_probabilities(
